@@ -5,7 +5,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use iceberg_lite::scan::FileScanTask;
 use iceberg_lite::spec::DataFileFormat;
-use lagodb_arrow::scan::WeightedBinPacker;
+use lagodb_core::parallel_scan::WeightedBinPacker;
 use serde::{Deserialize, Serialize};
 
 use super::super::ScanError;

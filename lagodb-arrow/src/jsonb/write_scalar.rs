@@ -14,8 +14,8 @@ use arrow_schema::DataType;
 use lagodb_core::datum::{Decimal128NumericCodec, JsonbRef, JsonbTemporalParser};
 use uuid::Uuid;
 
-use super::NestedJsonbDefault;
-use super::scalar::ScalarPlan;
+use super::JsonbWriteDefault;
+use super::schema::JsonbScalarKind;
 use crate::{ArrowConversionError, ArrowConversionResult};
 
 pub(super) enum ScalarWriter {
@@ -62,65 +62,73 @@ macro_rules! scalar_builder {
 
 impl ScalarWriter {
     pub(super) fn new(
-        plan: &ScalarPlan,
+        kind: &JsonbScalarKind,
         dt: &DataType,
         capacity: usize,
     ) -> ArrowConversionResult<Self> {
-        Ok(match plan {
-            ScalarPlan::Bool => Self::Bool(BooleanBuilder::with_capacity(capacity)),
-            ScalarPlan::I32 => Self::Int(
+        Ok(match kind {
+            JsonbScalarKind::Bool => {
+                Self::Bool(BooleanBuilder::with_capacity(capacity))
+            }
+            JsonbScalarKind::I32 => Self::Int(
                 Int32Builder::with_capacity(capacity),
                 Decimal128NumericCodec::new(10, 0)?,
             ),
-            ScalarPlan::I64 => Self::Long(
+            JsonbScalarKind::I64 => Self::Long(
                 Int64Builder::with_capacity(capacity),
                 Decimal128NumericCodec::new(19, 0)?,
             ),
-            ScalarPlan::F32 => Self::Float(Float32Builder::with_capacity(capacity)),
-            ScalarPlan::F64 => Self::Double(Float64Builder::with_capacity(capacity)),
-            ScalarPlan::String if matches!(dt, DataType::LargeUtf8) => {
+            JsonbScalarKind::F32 => {
+                Self::Float(Float32Builder::with_capacity(capacity))
+            }
+            JsonbScalarKind::F64 => {
+                Self::Double(Float64Builder::with_capacity(capacity))
+            }
+            JsonbScalarKind::String if matches!(dt, DataType::LargeUtf8) => {
                 Self::LargeString(LargeStringBuilder::with_capacity(
                     capacity,
                     capacity * 16,
                 ))
             }
-            ScalarPlan::String => {
+            JsonbScalarKind::String => {
                 Self::String(StringBuilder::with_capacity(capacity, capacity * 16))
             }
-            ScalarPlan::Binary if matches!(dt, DataType::LargeBinary) => {
+            JsonbScalarKind::Binary if matches!(dt, DataType::LargeBinary) => {
                 Self::LargeBinary(
                     LargeBinaryBuilder::with_capacity(capacity, capacity * 16),
                     Vec::new(),
                 )
             }
-            ScalarPlan::Binary => Self::Binary(
+            JsonbScalarKind::Binary => Self::Binary(
                 BinaryBuilder::with_capacity(capacity, capacity * 16),
                 Vec::new(),
             ),
-            ScalarPlan::FixedBinary(len) => Self::Fixed(
+            JsonbScalarKind::FixedBinary(len) => Self::Fixed(
                 FixedSizeBinaryBuilder::with_capacity(capacity, *len as i32),
                 Vec::new(),
             ),
-            ScalarPlan::Uuid => {
+            JsonbScalarKind::Uuid => {
                 Self::Uuid(FixedSizeBinaryBuilder::with_capacity(capacity, 16))
             }
-            ScalarPlan::Decimal(codec) => Self::Decimal(
+            JsonbScalarKind::Decimal(codec) => Self::Decimal(
                 Decimal128Builder::with_capacity(capacity).with_precision_and_scale(
                     codec.precision() as u8,
                     codec.scale() as i8,
                 )?,
                 *codec,
             ),
-            ScalarPlan::Date => Self::Date(Date32Builder::with_capacity(capacity)),
-            ScalarPlan::Time => {
+            JsonbScalarKind::Date => {
+                Self::Date(Date32Builder::with_capacity(capacity))
+            }
+            JsonbScalarKind::Time => {
                 Self::Time(Time64MicrosecondBuilder::with_capacity(capacity))
             }
-            ScalarPlan::Timestamp { nanos: false, tz } => Self::Timestamp(
+            JsonbScalarKind::Timestamp { nanos: false, tz } => Self::Timestamp(
                 TimestampMicrosecondBuilder::with_capacity(capacity)
                     .with_data_type(dt.clone()),
                 *tz,
             ),
-            ScalarPlan::Timestamp { nanos: true, tz } => Self::TimestampNs(
+            JsonbScalarKind::Timestamp { nanos: true, tz } => Self::TimestampNs(
                 TimestampNanosecondBuilder::with_capacity(capacity)
                     .with_data_type(dt.clone()),
                 *tz,
@@ -230,17 +238,17 @@ impl ScalarWriter {
                 });
                 Ok(8)
             }
-            _ => Err(ArrowConversionError::InvalidInput(
-                "JSONB leaf does not match its target type".into(),
+            _ => Err(ArrowConversionError::invalid_input(
+                "JSONB leaf does not match its target type",
             )),
         }
     }
 
     pub(super) fn append_default(
         &mut self,
-        value: &NestedJsonbDefault,
+        value: &JsonbWriteDefault,
     ) -> ArrowConversionResult<usize> {
-        use NestedJsonbDefault as D;
+        use JsonbWriteDefault as D;
         match (self, value) {
             (Self::Bool(b), D::Boolean(v)) => b.append_value(*v),
             (Self::Int(b, _), D::Int(v)) => b.append_value(*v),
@@ -274,7 +282,7 @@ impl ScalarWriter {
             (Self::Decimal(b, _), D::Decimal(v)) => b.append_value(*v),
             _ => {
                 return Err(ArrowConversionError::InvariantViolated(
-                    "write default does not match its scalar plan",
+                    "write default does not match its scalar kind",
                 ));
             }
         }
@@ -282,29 +290,25 @@ impl ScalarWriter {
     }
 
     fn range(target: &str) -> ArrowConversionError {
-        ArrowConversionError::ValueOutOfRange(format!("JSONB value exceeds {target}"))
+        ArrowConversionError::data_exception(format!("JSONB value exceeds {target}"))
     }
 
     fn special_float(value: &str) -> ArrowConversionResult<f64> {
-        // Paired with JsonbBuilder::float: PG Numeric cannot retain negative
-        // zero. Only schema-bound float/double writers interpret these strings;
-        // ordinary string fields keep their contents unchanged. Casting this
-        // exact zero to float4 preserves its sign as well.
         match value {
             "-0.0" => Ok(-0.0),
             "NaN" => Ok(f64::NAN),
             "Infinity" => Ok(f64::INFINITY),
             "-Infinity" => Ok(f64::NEG_INFINITY),
-            _ => Err(ArrowConversionError::InvalidInput(
-                "expected a JSON number or -0.0/NaN/Infinity/-Infinity string".into(),
+            _ => Err(ArrowConversionError::invalid_input(
+                "expected a JSON number or -0.0/NaN/Infinity/-Infinity string",
             )),
         }
     }
 
     fn hex(value: &str, scratch: &mut Vec<u8>) -> ArrowConversionResult<()> {
         let invalid = || {
-            ArrowConversionError::InvalidInput(
-                "expected an even-length hexadecimal binary string".into(),
+            ArrowConversionError::invalid_input(
+                "expected an even-length hexadecimal binary string",
             )
         };
         if !value.len().is_multiple_of(2) {
@@ -325,6 +329,11 @@ impl ScalarWriter {
     }
     pub(super) fn len(&self) -> usize {
         scalar_builder!(self, b => b.len())
+    }
+    pub(super) fn clear(&mut self) {
+        scalar_builder!(self, b => {
+            b.finish();
+        });
     }
     pub(super) fn finish(&mut self) -> ArrayRef {
         scalar_builder!(self, b => Arc::new(b.finish()))

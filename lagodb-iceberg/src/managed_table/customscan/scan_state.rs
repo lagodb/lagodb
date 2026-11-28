@@ -12,7 +12,7 @@ use crate::predicate::IcebergBoundPredicate;
 use crate::scan::{
     PreparedRowScan, ReaderPredicate, ScanPredicates, StablePruningPredicate,
 };
-use crate::schema::RelationLayout;
+use crate::schema::{IcebergTableKind, RelationLayout};
 use iceberg_lite::expr::Predicate;
 use lagodb_core::customscan::modify::ModifyBindContext;
 use lagodb_core::customscan::provider::{
@@ -80,8 +80,14 @@ impl IcebergScanState {
         );
 
         let prepared = match projection {
-            None => PreparedRowScan::full(snapshot, predicates, &layout)?,
+            None => PreparedRowScan::full(
+                IcebergTableKind::Managed,
+                snapshot,
+                predicates,
+                &layout,
+            )?,
             Some(projection) => PreparedRowScan::projected(
+                IcebergTableKind::Managed,
                 snapshot,
                 projection,
                 predicates,

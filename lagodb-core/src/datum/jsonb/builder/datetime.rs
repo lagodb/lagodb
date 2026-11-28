@@ -4,32 +4,29 @@ use std::ffi::CStr;
 use std::io::Write;
 use std::ptr;
 
-use pgrx::IntoDatum;
 use pgrx::pg_sys::{self, Datum};
 
 use super::{JsonbBuilder, JsonbPosition};
 use crate::datum::{JsonValueError, PG_EPOCH_USECS_DIFF};
 
 impl JsonbBuilder<'_> {
-    /// Append a PostgreSQL date/time using its ISO JSON formatter, in UTC for
-    /// timestamptz. This preserves PostgreSQL's full date/time range.
+    /// Append a PostgreSQL date/time datum using its ISO JSON formatter, in UTC
+    /// for timestamptz. This preserves PostgreSQL's full date/time range.
     ///
     /// # Safety
-    /// Has `string`'s token/backend requirements. `value` must be a finite,
-    /// non-null date, time, timestamp or timestamptz.
-    pub unsafe fn datetime<T: IntoDatum>(
+    /// Has `string`'s token/backend requirements. `datum` must be a finite,
+    /// non-null date, time, timestamp or timestamptz matching `type_oid`.
+    pub unsafe fn datetime(
         &mut self,
         position: JsonbPosition,
-        value: T,
+        datum: Datum,
+        type_oid: pg_sys::Oid,
     ) {
-        let datum = value
-            .into_datum()
-            .expect("finite date/time returns a datum");
         let utc = 0;
         // SAFETY: the caller supplies the matching PG date/time datum. Passing
         // UTC explicitly avoids dependence on the session TimeZone setting.
         let text = unsafe {
-            pg_sys::JsonEncodeDateTime(ptr::null_mut(), datum, T::type_oid(), &utc)
+            pg_sys::JsonEncodeDateTime(ptr::null_mut(), datum, type_oid, &utc)
         };
         // SAFETY: PG returns a NUL-terminated string in the current context.
         let len = unsafe { CStr::from_ptr(text) }.to_bytes().len();

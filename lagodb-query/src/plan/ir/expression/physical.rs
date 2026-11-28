@@ -7,7 +7,9 @@
 //! semantics.
 
 use arrow_schema::{DataType, TimeUnit};
-use lagodb_arrow::{pg_epoch_days_to_unix_days, pg_epoch_micros_to_unix_micros};
+use lagodb_core::datum::{
+    pg_epoch_days_to_unix_days, pg_epoch_micros_to_unix_micros,
+};
 use lagodb_core::expr::ExprType;
 use pgrx::pg_sys;
 

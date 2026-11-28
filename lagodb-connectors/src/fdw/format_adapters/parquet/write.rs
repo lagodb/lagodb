@@ -3,7 +3,7 @@
 use core::ffi::c_int;
 use std::sync::Arc;
 
-use lagodb_arrow::BoundWriteBuffer;
+use lagodb_arrow::SlotWriteBuffer;
 use lagodb_core::batch::BatchBuffer;
 use lagodb_core::datum::PgType;
 use lagodb_core::handles::RelationHandle;
@@ -19,7 +19,7 @@ const INSERT_BATCH_SIZE: i32 = 1_000;
 const BUFFER_FLUSH_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct ParquetFdwWriteState {
-    buffer: BoundWriteBuffer,
+    buffer: SlotWriteBuffer,
     writer: ParquetOutputWriter,
 }
 

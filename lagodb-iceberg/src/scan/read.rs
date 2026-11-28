@@ -14,7 +14,9 @@ use lagodb_core::runtime_api::TableScanTaskMetrics;
 use pgrx::pg_sys;
 
 use crate::error::{IcebergError, IcebergResult};
-use crate::schema::{PgReadPlan, RelationLayout, SlotProjection, StorageProjection};
+use crate::schema::{
+    IcebergTableKind, PgReadPlan, RelationLayout, SlotProjection, StorageProjection,
+};
 
 use super::batch::{ArrowBatches, InterruptibleArrowBatches};
 use super::columnar::{ScanSourceBinding, ScanTaskPlanner};
@@ -335,21 +337,24 @@ pub(crate) struct PreparedRowScan {
 
 impl PreparedRowScan {
     pub(crate) fn full(
+        kind: IcebergTableKind,
         snapshot: IcebergReadSnapshot,
         predicates: ScanPredicates,
         layout: &RelationLayout,
     ) -> IcebergResult<Self> {
-        let plan = PgReadPlan::bind_full(snapshot.schema().clone(), layout)?;
+        let plan = PgReadPlan::bind_full(kind, snapshot.schema().clone(), layout)?;
         Ok(Self::from_plan(snapshot, plan, predicates))
     }
 
     pub(crate) fn projected_relation(
+        kind: IcebergTableKind,
         snapshot: IcebergReadSnapshot,
         attnos: &[pg_sys::AttrNumber],
         predicates: ScanPredicates,
         layout: &RelationLayout,
     ) -> IcebergResult<Self> {
         let plan = PgReadPlan::bind_relation_projection(
+            kind,
             snapshot.schema().clone(),
             layout,
             attnos,
@@ -358,6 +363,7 @@ impl PreparedRowScan {
     }
 
     pub(crate) fn projected(
+        kind: IcebergTableKind,
         snapshot: IcebergReadSnapshot,
         projection: SlotProjection,
         predicates: ScanPredicates,
@@ -365,6 +371,7 @@ impl PreparedRowScan {
         scan_attr_types: &[(pg_sys::Oid, i32)],
     ) -> IcebergResult<Self> {
         let plan = PgReadPlan::bind_projection(
+            kind,
             snapshot.schema().clone(),
             layout,
             &projection,

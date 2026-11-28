@@ -4,7 +4,7 @@ use std::ffi::CStr;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use lagodb_arrow::{ArrowColumnDecoder, BoundBatch, DecodedColumn};
+use lagodb_arrow::{ArrowColumnDecoder, BoundBatch, ReadColumnBinding};
 use lagodb_core::datum::PgType;
 
 use crate::error::ConnectorError;
@@ -43,8 +43,9 @@ impl ParquetReadPlan {
                     format!("column {name:?} is missing from the Parquet schema"),
                 )
             })?;
-            let plan = ParquetTypeMapping::bind(schema.field(source), target, mode)?;
-            pending.push((source, destination, plan));
+            let binding =
+                ParquetTypeMapping::bind(&schema.fields()[source], target, mode)?;
+            pending.push((source, destination, binding));
         }
         let mut roots = pending
             .iter()
@@ -54,7 +55,7 @@ impl ParquetReadPlan {
         roots.dedup();
         let columns = pending
             .into_iter()
-            .map(|(source, destination, plan)| {
+            .map(|(source, destination, binding)| {
                 let source = roots
                     .binary_search(&source)
                     .expect("projected Parquet source was retained");
@@ -64,7 +65,7 @@ impl ParquetReadPlan {
                 // COPY uses the validating codec, including recursive leaves.
                 // String/temporal typmods follow the bound mode's producer
                 // contract or COPY assignment, not a per-value decoder check.
-                unsafe { DecodedColumn::bind(plan, source, destination) }
+                unsafe { ReadColumnBinding::bind(binding, source, destination) }
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {

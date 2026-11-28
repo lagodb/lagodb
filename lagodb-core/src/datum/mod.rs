@@ -40,6 +40,9 @@ pub use numeric::{
     numeric_precision_scale, numeric_typmod,
 };
 pub use pg_type::{PgCompositeField, PgType};
-pub use temporal::{PG_EPOCH_DAYS_DIFF, PG_EPOCH_USECS_DIFF};
+pub use temporal::{
+    PG_EPOCH_DAYS_DIFF, PG_EPOCH_USECS_DIFF, pg_epoch_days_to_unix_days,
+    pg_epoch_micros_to_unix_micros,
+};
 pub use text_io::{PgTextIo, SoftErrorContext};
 pub use varlena::{DetoastedVarlena, PackedDetoastedVarlena};

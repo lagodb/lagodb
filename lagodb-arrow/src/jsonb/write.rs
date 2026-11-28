@@ -1,4 +1,4 @@
-//! Recursive JSONB writers sharing the existing column/batch write lifecycle.
+//! Recursive JSONB writers sharing the column/batch write lifecycle.
 
 use std::mem;
 use std::sync::Arc;
@@ -9,12 +9,13 @@ use arrow_schema::{DataType, FieldRef, Fields};
 use lagodb_core::datum::{JsonbReader, JsonbRef};
 use pgrx::pg_sys;
 
+use super::schema::{JsonbLayout, JsonbLayoutNode};
 use super::write_map::MapWriter;
 use super::write_scalar::ScalarWriter;
-use super::{NestedJsonbDefault, NestedJsonbPlan, NodePlan};
+use super::{JsonbWriteBinding, JsonbWriteDefault, JsonbWriteDefaults};
 use crate::{ArrowConversionError, ArrowConversionResult};
 
-pub(crate) struct NestedJsonbEncoder {
+pub(crate) struct JsonbColumnWriter {
     root: ValueWriter,
 }
 
@@ -22,7 +23,7 @@ pub(super) struct ValueWriter {
     pub(super) node: WriteNode,
     nullable: bool,
     name: Arc<str>,
-    default: Option<NestedJsonbDefault>,
+    default: Option<JsonbWriteDefault>,
 }
 
 pub(super) enum WriteNode {
@@ -41,13 +42,18 @@ pub(super) enum WriteNode {
     Map(MapWriter),
 }
 
-impl NestedJsonbEncoder {
+impl JsonbColumnWriter {
     pub(crate) fn new(
-        plan: &NestedJsonbPlan,
+        binding: &JsonbWriteBinding,
         capacity: usize,
     ) -> ArrowConversionResult<Self> {
         Ok(Self {
-            root: ValueWriter::new(plan, capacity, false)?,
+            root: ValueWriter::new(
+                binding.layout(),
+                binding.defaults(),
+                capacity,
+                false,
+            )?,
         })
     }
 
@@ -65,64 +71,86 @@ impl NestedJsonbEncoder {
         self.root.clear();
     }
 
+    pub(crate) fn append_null(&mut self) {
+        self.root.append_null();
+    }
+
+    pub(crate) fn finish(&mut self) -> ArrowConversionResult<ArrayRef> {
+        self.root.finish()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.root.len()
+    }
+
     fn append_root(&mut self, value: JsonbRef<'_>) -> ArrowConversionResult<usize> {
         if matches!(value, JsonbRef::Null) {
-            return Err(ArrowConversionError::InvalidInput(
-                "use SQL NULL for a null nested column, not JSON null".into(),
+            return Err(ArrowConversionError::invalid_input(
+                "use SQL NULL for a null nested column, not JSON null",
             ));
         }
         self.root.append(value)
     }
 }
 
-impl NestedJsonbEncoder {
-    pub(crate) fn append_null(&mut self) {
-        self.root.append_null();
-    }
-    pub(crate) fn finish(&mut self) -> ArrowConversionResult<ArrayRef> {
-        self.root.finish()
-    }
-    pub(crate) fn len(&self) -> usize {
-        self.root.len()
-    }
-}
-
 impl ValueWriter {
     pub(super) fn new(
-        plan: &NestedJsonbPlan,
+        layout: &JsonbLayout,
+        defaults: Option<&JsonbWriteDefaults>,
         capacity: usize,
         map_key: bool,
     ) -> ArrowConversionResult<Self> {
-        let node = match (&plan.node, plan.field.data_type()) {
-            (NodePlan::Scalar(scalar), dt) => {
+        let mut child_defaults = defaults.map(|d| d.children.iter());
+        let node = match (&layout.node, layout.field.data_type()) {
+            (JsonbLayoutNode::Scalar(scalar), dt) => {
                 WriteNode::Scalar(ScalarWriter::new(scalar, dt, capacity)?)
             }
-            (NodePlan::Struct(children), DataType::Struct(fields)) => {
+            (JsonbLayoutNode::Struct(children), DataType::Struct(fields)) => {
                 WriteNode::Struct {
                     fields: fields.clone(),
                     children: children
                         .iter()
-                        .map(|f| Self::new(&f.value, capacity, map_key))
+                        .map(|f| {
+                            let child_default =
+                                child_defaults.as_mut().and_then(Iterator::next);
+                            Self::new(&f.value, child_default, capacity, map_key)
+                        })
                         .collect::<ArrowConversionResult<Box<[_]>>>()?,
                     nulls: NullBufferBuilder::new(capacity),
                 }
             }
-            (NodePlan::List(child), DataType::List(field)) => WriteNode::List {
-                field: Arc::clone(field),
-                child: Box::new(Self::new(child, capacity, map_key)?),
-                offsets: vec![0],
-                nulls: NullBufferBuilder::new(capacity),
-            },
-            (NodePlan::Map { .. }, DataType::Map(_, _)) => {
-                WriteNode::Map(MapWriter::new(plan, capacity, map_key)?)
+            (JsonbLayoutNode::List(child), DataType::List(field)) => {
+                let child_default = child_defaults.as_mut().and_then(Iterator::next);
+                WriteNode::List {
+                    field: Arc::clone(field),
+                    child: Box::new(Self::new(
+                        child,
+                        child_default,
+                        capacity,
+                        map_key,
+                    )?),
+                    offsets: vec![0],
+                    nulls: NullBufferBuilder::new(capacity),
+                }
             }
-            _ => unreachable!("nested plan and its field are compiled together"),
+            (JsonbLayoutNode::Map { .. }, DataType::Map(_, _)) => {
+                let key_default = child_defaults.as_mut().and_then(Iterator::next);
+                let val_default = child_defaults.as_mut().and_then(Iterator::next);
+                WriteNode::Map(MapWriter::new(
+                    layout,
+                    key_default,
+                    val_default,
+                    capacity,
+                    map_key,
+                )?)
+            }
+            _ => unreachable!("nested layout and its field are compiled together"),
         };
         Ok(Self {
             node,
-            nullable: plan.field.is_nullable(),
-            name: plan.field.name().as_str().into(),
-            default: plan.default.clone(),
+            nullable: layout.field.is_nullable(),
+            name: layout.field.name().as_str().into(),
+            default: defaults.and_then(|d| d.value.clone()),
         })
     }
 
@@ -156,9 +184,8 @@ impl ValueWriter {
                     }
                 }
                 if matched != object.len() {
-                    return Err(ArrowConversionError::InvalidInput(
-                        "JSONB object contains fields absent from the target struct"
-                            .into(),
+                    return Err(ArrowConversionError::invalid_input(
+                        "JSONB object contains fields absent from the target struct",
                     ));
                 }
                 nulls.append_non_null();
@@ -182,7 +209,7 @@ impl ValueWriter {
                 Ok(bytes)
             }
             (WriteNode::Map(map), value) => map.append(value),
-            _ => Err(ArrowConversionError::InvalidInput(format!(
+            _ => Err(ArrowConversionError::invalid_input(format!(
                 "JSONB container does not match target field {}",
                 self.name
             ))),
@@ -190,7 +217,7 @@ impl ValueWriter {
     }
 
     fn required(&self) -> ArrowConversionError {
-        ArrowConversionError::InvalidInput(format!(
+        ArrowConversionError::invalid_input(format!(
             "required nested field {} cannot be null or missing",
             self.name
         ))
@@ -206,7 +233,7 @@ impl ValueWriter {
 
     pub(super) fn append_default(
         &mut self,
-        value: Option<&NestedJsonbDefault>,
+        value: Option<&JsonbWriteDefault>,
     ) -> ArrowConversionResult<usize> {
         match value {
             Some(value) => self.node.append_default(value),
@@ -237,8 +264,8 @@ impl ValueWriter {
 
     pub(super) fn offset(len: usize) -> ArrowConversionResult<i32> {
         i32::try_from(len).map_err(|_| {
-            ArrowConversionError::ValueOutOfRange(
-                "nested array exceeds Arrow's i32 offset range".into(),
+            ArrowConversionError::data_exception(
+                "nested array exceeds Arrow's i32 offset range",
             )
         })
     }
@@ -258,7 +285,7 @@ impl ValueWriter {
         // directly; constructing an array here would validate a partial row.
         match &mut self.node {
             WriteNode::Scalar(scalar) => {
-                scalar.finish();
+                scalar.clear();
             }
             WriteNode::Struct {
                 children, nulls, ..
@@ -326,7 +353,7 @@ impl ValueWriter {
 impl WriteNode {
     fn append_default(
         &mut self,
-        value: &NestedJsonbDefault,
+        value: &JsonbWriteDefault,
     ) -> ArrowConversionResult<usize> {
         match (self, value) {
             (Self::Scalar(scalar), value) => scalar.append_default(value),
@@ -334,7 +361,7 @@ impl WriteNode {
                 Self::Struct {
                     children, nulls, ..
                 },
-                NestedJsonbDefault::Struct(values),
+                JsonbWriteDefault::Struct(values),
             ) => {
                 let mut bytes = 1;
                 if values.is_empty() {
@@ -356,7 +383,7 @@ impl WriteNode {
                     nulls,
                     ..
                 },
-                NestedJsonbDefault::List(values),
+                JsonbWriteDefault::List(values),
             ) => {
                 let mut bytes = 5;
                 for value in values {
@@ -366,11 +393,11 @@ impl WriteNode {
                 nulls.append_non_null();
                 Ok(bytes)
             }
-            (Self::Map(map), NestedJsonbDefault::Map(values)) => {
+            (Self::Map(map), JsonbWriteDefault::Map(values)) => {
                 map.append_default(values)
             }
             _ => Err(ArrowConversionError::InvariantViolated(
-                "write default does not match its container plan",
+                "write default does not match its container layout",
             )),
         }
     }

@@ -36,6 +36,9 @@ impl PgType {
     }
 
     pub fn base(self) -> Self {
+        if self.is_builtin_non_domain() {
+            return self;
+        }
         let mut typmod = self.typmod;
         // SAFETY: the caller supplies a catalog type on the backend thread.
         let oid = unsafe { pg_sys::getBaseTypeAndTypmod(self.oid, &mut typmod) };
@@ -44,14 +47,22 @@ impl PgType {
 
     pub fn element(self) -> Option<Self> {
         let base = self.base();
+        if let Some(elem_oid) = base.builtin_array_element_oid() {
+            return Some(Self::new(elem_oid, base.typmod));
+        }
+        if base.is_builtin_non_domain() {
+            return None;
+        }
         let oid = unsafe { pg_sys::get_element_type(base.oid) };
         (oid != pg_sys::InvalidOid).then_some(Self::new(oid, base.typmod))
     }
 
     pub fn is_composite(self) -> bool {
-        unsafe {
-            pg_sys::get_typtype(self.base().oid) as u8 == pg_sys::TYPTYPE_COMPOSITE
+        let base = self.base();
+        if base.is_builtin_non_domain() {
+            return false;
         }
+        unsafe { pg_sys::get_typtype(base.oid) as u8 == pg_sys::TYPTYPE_COMPOSITE }
     }
 
     pub fn is_enum(self) -> bool {
@@ -99,5 +110,67 @@ impl PgType {
                 pg_type: Self::new(attr.atttypid, attr.atttypmod),
             })
             .collect()
+    }
+
+    /// Bootstrap scalar and true-array OIDs have `typtype = TYPTYPE_BASE` and
+    /// fixed `typelem` mappings in `pg_type.dat`, so resolving them directly
+    /// avoids `SearchSysCache` calls on the backend and requires no live
+    /// backend in host unit tests. Domains, user arrays, and composites fall
+    /// back to PostgreSQL's syscache functions.
+    #[inline]
+    fn is_builtin_non_domain(self) -> bool {
+        matches!(
+            self.oid,
+            pg_sys::BOOLOID
+                | pg_sys::CHAROID
+                | pg_sys::INT2OID
+                | pg_sys::INT4OID
+                | pg_sys::INT8OID
+                | pg_sys::FLOAT4OID
+                | pg_sys::FLOAT8OID
+                | pg_sys::TEXTOID
+                | pg_sys::VARCHAROID
+                | pg_sys::BPCHAROID
+                | pg_sys::NAMEOID
+                | pg_sys::JSONOID
+                | pg_sys::JSONBOID
+                | pg_sys::BYTEAOID
+                | pg_sys::UUIDOID
+                | pg_sys::NUMERICOID
+                | pg_sys::DATEOID
+                | pg_sys::TIMEOID
+                | pg_sys::TIMESTAMPOID
+                | pg_sys::TIMESTAMPTZOID
+                | pg_sys::INTERVALOID
+        ) || self.is_object_id()
+            || self.builtin_array_element_oid().is_some()
+    }
+
+    #[inline]
+    fn builtin_array_element_oid(self) -> Option<pg_sys::Oid> {
+        Some(match self.oid {
+            pg_sys::BOOLARRAYOID => pg_sys::BOOLOID,
+            pg_sys::INT2ARRAYOID => pg_sys::INT2OID,
+            pg_sys::INT4ARRAYOID => pg_sys::INT4OID,
+            pg_sys::INT8ARRAYOID => pg_sys::INT8OID,
+            pg_sys::FLOAT4ARRAYOID => pg_sys::FLOAT4OID,
+            pg_sys::FLOAT8ARRAYOID => pg_sys::FLOAT8OID,
+            pg_sys::TEXTARRAYOID => pg_sys::TEXTOID,
+            pg_sys::VARCHARARRAYOID => pg_sys::VARCHAROID,
+            pg_sys::BPCHARARRAYOID => pg_sys::BPCHAROID,
+            pg_sys::NAMEARRAYOID => pg_sys::NAMEOID,
+            pg_sys::JSONARRAYOID => pg_sys::JSONOID,
+            pg_sys::JSONBARRAYOID => pg_sys::JSONBOID,
+            pg_sys::BYTEAARRAYOID => pg_sys::BYTEAOID,
+            pg_sys::UUIDARRAYOID => pg_sys::UUIDOID,
+            pg_sys::NUMERICARRAYOID => pg_sys::NUMERICOID,
+            pg_sys::DATEARRAYOID => pg_sys::DATEOID,
+            pg_sys::TIMEARRAYOID => pg_sys::TIMEOID,
+            pg_sys::TIMESTAMPARRAYOID => pg_sys::TIMESTAMPOID,
+            pg_sys::TIMESTAMPTZARRAYOID => pg_sys::TIMESTAMPTZOID,
+            pg_sys::INTERVALARRAYOID => pg_sys::INTERVALOID,
+            pg_sys::OIDARRAYOID => pg_sys::OIDOID,
+            _ => return None,
+        })
     }
 }

@@ -3,8 +3,9 @@
 use core::str;
 
 use iceberg_lite::spec::Datum;
-use lagodb_arrow::pg_epoch_days_to_unix_days;
-use lagodb_core::datum::{Decimal128ComparisonValue, PackedDetoastedVarlena};
+use lagodb_core::datum::{
+    Decimal128ComparisonValue, PackedDetoastedVarlena, pg_epoch_days_to_unix_days,
+};
 use lagodb_core::expr::{PgBpcharValue, RuntimeValue};
 use pgrx::{FromDatum, datum::Uuid as PgUuid, pg_sys};
 use uuid::Uuid;

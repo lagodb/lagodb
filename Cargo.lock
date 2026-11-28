@@ -3709,7 +3709,6 @@ dependencies = [
  "lagodb-core",
  "libc",
  "pgrx",
- "proptest",
  "thiserror 1.0.69",
  "uuid",
 ]

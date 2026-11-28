@@ -201,7 +201,7 @@ impl ConnectorError {
                     Self::is_data_exception(error.sql_error_code())
                 }
                 ArrowConversionError::InvalidInput(_)
-                | ArrowConversionError::ValueOutOfRange(_)
+                | ArrowConversionError::DataException(_)
                 | ArrowConversionError::DatetimeValueOutOfRange(_)
                 | ArrowConversionError::NumericError(_)
                 | ArrowConversionError::UuidConversionError(_)
@@ -211,8 +211,8 @@ impl ConnectorError {
                 ArrowConversionError::UnsupportedColumnType(_)
                 | ArrowConversionError::IncompatibleColumnType(_, _)
                 | ArrowConversionError::ArrowTypeMismatch(_)
+                | ArrowConversionError::UnsupportedFeature(_)
                 | ArrowConversionError::ArrowError(_)
-                | ArrowConversionError::Postgres(_)
                 | ArrowConversionError::InvariantViolated(_)
                 | ArrowConversionError::DecimalCodec(_) => false,
             },

@@ -17,7 +17,7 @@ use crate::managed_table::ManagedResult;
 use crate::managed_table::options::IcebergTableOptions;
 use crate::managed_table::storage::StorageContext;
 use crate::managed_table::transaction::ManagedTransaction;
-use crate::schema::RelationLayout;
+use crate::schema::{IcebergTableKind, RelationLayout};
 use crate::write::PgTransactionIsolation;
 use crate::write::{
     DataFileSink, IcebergRowIdentity, MutationSinks, RowDeleteClaim, RowDeleteOutput,
@@ -245,6 +245,7 @@ impl IcebergModifyState {
             // consistent. DELETE-only sessions do not allocate it.
             let relation_layout = RelationLayout::from_relation(rel)?;
             Some(DataFileSink::new(
+                IcebergTableKind::Managed,
                 &file_io,
                 &iceberg_schema,
                 &relation_layout,

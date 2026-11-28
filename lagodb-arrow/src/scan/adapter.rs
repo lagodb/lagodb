@@ -20,7 +20,6 @@ use lagodb_core::runtime_api::{
     TableScanRuntimePredicate, TableScanStreamRequest, TableScanTaskPlanningRequest,
 };
 use pgrx::pg_sys;
-use pgrx::prelude::PgSqlErrorCode;
 
 use super::export;
 use super::provider::{
@@ -287,16 +286,9 @@ impl<P: TableScanProvider> TableScanAdapter<P> {
         let operation = || {
             let provider = unsafe { Self::provider(context) };
             let scan = unsafe { &*bound.cast::<P::BoundScan>() };
-            // SAFETY: the engine lends the predicate slot for this synchronous
-            // negotiation callback.
-            let &slot = unsafe { predicate.as_ref() }.ok_or_else(|| {
-                PgReportError::from_message(
-                    PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                    "table scan received a null predicate negotiation request",
-                )
-            })?;
-            // SAFETY: the lent slot's non-null data/count pair stays live for
-            // this synchronous callback.
+            // SAFETY: the engine lends the non-null predicate slot and its
+            // data/count pair for this synchronous negotiation callback.
+            let slot = unsafe { &*predicate };
             let predicate = unsafe { slot.decode_replacement() }
                 .map_err(P::Error::from)
                 .map_err(PgReportError::from_domain_error)?;

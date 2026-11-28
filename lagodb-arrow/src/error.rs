@@ -2,12 +2,15 @@
 
 use std::borrow::Cow;
 
+use arrow_schema::ArrowError;
 use lagodb_core::datum::{
     DatumConversionError, DecimalCodecError, JsonValueError, Utf8ServerEncodingError,
 };
-use lagodb_core::diag::{PgError, PgReportError, SqlStateError};
+use lagodb_core::diag::{PgReportError, SqlStateError};
+use pgrx::datum::numeric_support::error::Error as PgNumericError;
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
+use uuid::Error as UuidError;
 
 /// Format-neutral conversion error, classified for SQLSTATE reporting through
 /// [`SqlStateError`].
@@ -19,20 +22,25 @@ pub enum ArrowConversionError {
 
     /// The column's Arrow `DataType` is not one this layer can materialize.
     #[error("column data type is not supported: {0}")]
-    UnsupportedColumnType(String),
+    UnsupportedColumnType(Cow<'static, str>),
 
     /// The column's Arrow `DataType` is recognized but incompatible with the
     /// target PostgreSQL type (or the requested precision/scale/width).
     #[error("column data type '{0}' is incompatible: {1}")]
-    IncompatibleColumnType(String, String),
+    IncompatibleColumnType(Cow<'static, str>, Cow<'static, str>),
 
-    /// The physical Arrow array did not match the resolved column rule.
+    /// The physical Arrow array did not match the resolved column binding.
     #[error("arrow type mismatch: expected {0}")]
     ArrowTypeMismatch(Cow<'static, str>),
 
+    /// A valid PostgreSQL value uses a feature this Arrow mapping does not
+    /// support (such as multidimensional or non-1 lower-bound PostgreSQL arrays).
+    #[error("unsupported conversion feature: {0}")]
+    UnsupportedFeature(Cow<'static, str>),
+
     /// An error originating from the Arrow library itself.
     #[error("arrow error: {0}")]
-    ArrowError(#[from] arrow_schema::ArrowError),
+    ArrowError(#[from] ArrowError),
 
     /// A value could not be converted to/from its PostgreSQL datum form.
     #[error("datum conversion error: {0}")]
@@ -40,29 +48,18 @@ pub enum ArrowConversionError {
 
     /// Arrow or PostgreSQL input rejected a semantic value.
     #[error("invalid conversion input: {0}")]
-    InvalidInput(String),
+    InvalidInput(Cow<'static, str>),
 
-    /// A value exceeded a conversion range without a more specific domain
-    /// error. Numeric codec ranges use [`Self::DecimalCodec`] so they can
-    /// retain PostgreSQL's numeric SQLSTATE.
-    #[error("conversion value is out of range: {0}")]
-    ValueOutOfRange(String),
+    /// A runtime value violated a data-domain constraint (such as fixed-binary
+    /// byte length, varlena allocation limit, or list offset bounds). Numeric
+    /// codec ranges use [`Self::DecimalCodec`] to retain PostgreSQL's numeric
+    /// SQLSTATE.
+    #[error("conversion data exception: {0}")]
+    DataException(Cow<'static, str>),
 
-    /// A PostgreSQL ERROR raised while allocating or constructing a Datum.
-    /// Preserve its SQLSTATE for the callback boundary.
-    #[error("PostgreSQL error: {0}")]
-    Postgres(#[from] PgError),
-
-    /// A conversion-layer invariant violation. Used for "cannot happen"
-    /// branches where a runtime guard remains because the type system does not
-    /// yet encode the invariant — for example an encoder receiving a datum
-    /// whose source type does not match the column rule the schema validator
-    /// already resolved. Surfacing one of these in production is a bug in
-    /// `lagodb_arrow`, not a user error.
-    ///
-    /// Prefer expressing invariants directly in the type system over guarding
-    /// with this variant when the unreachable case can be made
-    /// unrepresentable.
+    /// A conversion-layer invariant violation. Surfacing one of these in
+    /// production is a bug in `lagodb_arrow` or an unchecked caller contract
+    /// violation, not a user data error.
     #[error("invariant violation in lagodb-arrow: {0}")]
     InvariantViolated(&'static str),
 
@@ -75,51 +72,81 @@ pub enum ArrowConversionError {
     /// PostgreSQL's range, outside the Arrow range, or an infinity. Reported
     /// with PostgreSQL's datetime out-of-range SQLSTATE.
     #[error("datetime value out of range: {0}")]
-    DatetimeValueOutOfRange(String),
+    DatetimeValueOutOfRange(Cow<'static, str>),
 
     /// A NUMERIC value could not be parsed or constructed.
     #[error("numeric error: {0}")]
-    NumericError(#[from] pgrx::datum::numeric_support::error::Error),
+    NumericError(#[from] PgNumericError),
 
     /// A UUID value could not be constructed from its bytes.
     #[error("uuid error: {0}")]
-    UuidConversionError(#[from] uuid::Error),
+    UuidConversionError(#[from] UuidError),
 }
 
 /// Result alias for the conversion surface.
 pub type ArrowConversionResult<T> = Result<T, ArrowConversionError>;
 
+impl ArrowConversionError {
+    #[inline]
+    pub(crate) fn unsupported_column(msg: impl Into<Cow<'static, str>>) -> Self {
+        Self::UnsupportedColumnType(msg.into())
+    }
+
+    #[inline]
+    pub(crate) fn incompatible_column(
+        arrow_type: impl Into<Cow<'static, str>>,
+        reason: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::IncompatibleColumnType(arrow_type.into(), reason.into())
+    }
+
+    #[inline]
+    pub(crate) fn unsupported_feature(msg: impl Into<Cow<'static, str>>) -> Self {
+        Self::UnsupportedFeature(msg.into())
+    }
+
+    #[inline]
+    pub(crate) fn invalid_input(msg: impl Into<Cow<'static, str>>) -> Self {
+        Self::InvalidInput(msg.into())
+    }
+
+    #[inline]
+    pub(crate) fn data_exception(msg: impl Into<Cow<'static, str>>) -> Self {
+        Self::DataException(msg.into())
+    }
+
+    #[inline]
+    pub(crate) fn datetime_out_of_range(msg: impl Into<Cow<'static, str>>) -> Self {
+        Self::DatetimeValueOutOfRange(msg.into())
+    }
+}
+
 impl SqlStateError for ArrowConversionError {
     fn sql_error_code(&self) -> PgSqlErrorCode {
         match self {
             Self::JsonValue(error) => error.sql_error_code(),
-            ArrowConversionError::UnsupportedColumnType(_)
-            | ArrowConversionError::IncompatibleColumnType(_, _)
-            | ArrowConversionError::ArrowTypeMismatch(_) => {
-                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH
+            Self::UnsupportedColumnType(_)
+            | Self::IncompatibleColumnType(_, _)
+            | Self::ArrowTypeMismatch(_) => PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            Self::UnsupportedFeature(_) => {
+                PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED
             }
-            ArrowConversionError::DatumConversion(source) => source.sql_error_code(),
-            ArrowConversionError::InvalidInput(_) => {
+            Self::DatumConversion(source) => source.sql_error_code(),
+            Self::InvalidInput(_) => {
                 PgSqlErrorCode::ERRCODE_INVALID_TEXT_REPRESENTATION
             }
-            ArrowConversionError::ValueOutOfRange(_) => {
-                PgSqlErrorCode::ERRCODE_DATA_EXCEPTION
-            }
+            Self::DataException(_)
+            | Self::NumericError(_)
+            | Self::UuidConversionError(_) => PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
             // 22008, which PostgreSQL also names
             // ERRCODE_DATETIME_VALUE_OUT_OF_RANGE; pgrx keeps one name per code.
-            ArrowConversionError::DatetimeValueOutOfRange(_) => {
+            Self::DatetimeValueOutOfRange(_) => {
                 PgSqlErrorCode::ERRCODE_DATETIME_FIELD_OVERFLOW
             }
-            ArrowConversionError::NumericError(_)
-            | ArrowConversionError::UuidConversionError(_) => {
-                PgSqlErrorCode::ERRCODE_DATA_EXCEPTION
-            }
-            ArrowConversionError::Postgres(error) => error.sql_error_code(),
-            ArrowConversionError::ArrowError(_)
-            | ArrowConversionError::InvariantViolated(_) => {
+            Self::ArrowError(_) | Self::InvariantViolated(_) => {
                 PgSqlErrorCode::ERRCODE_INTERNAL_ERROR
             }
-            ArrowConversionError::DecimalCodec(error) => match error {
+            Self::DecimalCodec(error) => match error {
                 DecimalCodecError::ValueOutOfRange { .. } => {
                     PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
                 }
@@ -140,8 +167,6 @@ impl SqlStateError for ArrowConversionError {
                 .try_into_pg_report()
                 .map(|report| report.contextualize("datum conversion error", None))
                 .map_err(Self::DatumConversion),
-            Self::Postgres(error) => Ok(PgReportError::from_pg_error(error)
-                .contextualize("PostgreSQL error", None)),
             error => Err(error),
         }
     }
@@ -167,20 +192,20 @@ impl From<DecimalCodecError> for ArrowConversionError {
     fn from(err: DecimalCodecError) -> Self {
         match err {
             error @ DecimalCodecError::PrecisionOutOfRange { precision } => {
-                ArrowConversionError::IncompatibleColumnType(
+                Self::incompatible_column(
                     format!("decimal(precision={precision})"),
                     error.to_string(),
                 )
             }
             error @ DecimalCodecError::ScaleOutOfRange { precision, scale } => {
-                ArrowConversionError::IncompatibleColumnType(
+                Self::incompatible_column(
                     format!("decimal({precision}, {scale})"),
                     error.to_string(),
                 )
             }
             error @ (DecimalCodecError::ValueOutOfRange { .. }
             | DecimalCodecError::InvalidBinaryRepresentation { .. }) => {
-                ArrowConversionError::DecimalCodec(error)
+                Self::DecimalCodec(error)
             }
         }
     }

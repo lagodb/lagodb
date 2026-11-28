@@ -138,9 +138,8 @@ impl BoundColumnDatumCodec {
     /// PostgreSQL must be running on the current backend thread, and the
     /// caller must have selected the memory context that owns any returned
     /// by-reference Datum.
-    /// An I32 cell targeting int2 must retain the range of a PG int2 value
-    /// widened by its producer. This is representation recovery, not an SQL
-    /// integer cast; external providers must establish that contract at admission.
+    /// Integer narrowing (such as `Cell::I32` targeting `int2`) is range-checked
+    /// and returns `DatumConversionError::OutOfRange` when out of bounds.
     pub unsafe fn cell_to_datum(
         self,
         cell: Cell,
@@ -437,7 +436,8 @@ impl Cell {
                 Cell::I16(value) => value
                     .into_datum()
                     .ok_or(DatumConversionError::invalid_input(target)),
-                Cell::I32(value) => (value as i16)
+                Cell::I32(value) => i16::try_from(value)
+                    .map_err(|_| DatumConversionError::out_of_range(target))?
                     .into_datum()
                     .ok_or(DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),

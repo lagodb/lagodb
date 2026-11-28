@@ -18,7 +18,9 @@ use crate::scan::{
     IcebergReadSnapshot, PreparedRowScan, ReaderPredicate, ScanPredicates,
     StablePruningPredicate,
 };
-use crate::schema::{ProjectedAttribute, RelationLayout, SlotProjection};
+use crate::schema::{
+    IcebergTableKind, ProjectedAttribute, RelationLayout, SlotProjection,
+};
 
 impl IcebergFdwScanState {
     pub(crate) fn begin(
@@ -138,6 +140,7 @@ impl IcebergFdwScanState {
             )),
         );
         Ok(PreparedRowScan::projected(
+            IcebergTableKind::Foreign,
             snapshot,
             projection,
             predicates,

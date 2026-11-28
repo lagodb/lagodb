@@ -8,44 +8,49 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use lagodb_core::datum::{JsonbBuilder, JsonbPosition};
 use pgrx::pg_sys;
 
-use super::scalar::ScalarReader;
-use super::{NestedJsonbPlan, NodePlan};
+use super::JsonbReadBinding;
+use super::read_scalar::ScalarReader;
+use super::schema::{JsonbLayout, JsonbLayoutNode};
 use crate::ArrowConversionResult;
 
-pub(crate) struct BoundNestedJsonb {
+pub(crate) struct JsonbArrayReader {
     nulls: Option<NullBuffer>,
     value: BoundValue,
 }
 
 enum BoundValue {
     Scalar(ScalarReader),
-    Struct(Box<[(Arc<str>, BoundNestedJsonb)]>),
+    Struct(Box<[(Arc<str>, JsonbArrayReader)]>),
     List {
         offsets: OffsetBuffer<i32>,
-        element: Box<BoundNestedJsonb>,
+        element: Box<JsonbArrayReader>,
     },
     Map {
         offsets: OffsetBuffer<i32>,
-        key: Box<BoundNestedJsonb>,
-        value: Box<BoundNestedJsonb>,
+        key: Box<JsonbArrayReader>,
+        value: Box<JsonbArrayReader>,
         object: bool,
     },
 }
 
-impl BoundNestedJsonb {
+impl JsonbArrayReader {
     /// # Safety
-    /// `array` must have the Arrow type `plan` was bound from, for the complete
-    /// tree, as established by the producer's fixed projection schema. The
-    /// concrete array kind alone does not establish decimal scale or fixed
-    /// binary UUID width.
+    /// `array` must have the Arrow type `binding` was compiled from, for the
+    /// complete tree, as established by the producer's fixed projection schema.
     pub(crate) unsafe fn bind_unchecked(
-        plan: &NestedJsonbPlan,
+        binding: &JsonbReadBinding,
         array: &dyn Array,
     ) -> Self {
-        let value = match &plan.node {
+        unsafe { Self::bind_layout_unchecked(binding.layout(), array) }
+    }
+
+    unsafe fn bind_layout_unchecked(layout: &JsonbLayout, array: &dyn Array) -> Self {
+        let value = match &layout.node {
             // SAFETY: the parent contract includes this leaf's type.
-            NodePlan::Scalar(plan) => BoundValue::Scalar(unsafe { plan.bind(array) }),
-            NodePlan::Struct(fields) => {
+            JsonbLayoutNode::Scalar(kind) => {
+                BoundValue::Scalar(unsafe { kind.bind_reader(array) })
+            }
+            JsonbLayoutNode::Struct(fields) => {
                 let array = array.as_struct();
                 let fields = fields
                     .iter()
@@ -56,34 +61,37 @@ impl BoundNestedJsonb {
                             // SAFETY: the parent contract includes field order
                             // and all child types.
                             unsafe {
-                                Self::bind_unchecked(&field.value, column.as_ref())
+                                Self::bind_layout_unchecked(
+                                    &field.value,
+                                    column.as_ref(),
+                                )
                             },
                         )
                     })
                     .collect();
                 BoundValue::Struct(fields)
             }
-            NodePlan::List(element) => {
+            JsonbLayoutNode::List(element) => {
                 let array = array.as_list::<i32>();
                 BoundValue::List {
                     offsets: array.offsets().clone(),
                     // SAFETY: the parent contract includes the element type.
                     element: Box::new(unsafe {
-                        Self::bind_unchecked(element, array.values().as_ref())
+                        Self::bind_layout_unchecked(element, array.values().as_ref())
                     }),
                 }
             }
-            NodePlan::Map { key, value, object } => {
+            JsonbLayoutNode::Map { key, value, object } => {
                 let array = array.as_map();
                 BoundValue::Map {
                     offsets: array.offsets().clone(),
                     // SAFETY: the map contract includes key and value types.
                     key: Box::new(unsafe {
-                        Self::bind_unchecked(key, array.keys().as_ref())
+                        Self::bind_layout_unchecked(key, array.keys().as_ref())
                     }),
                     // SAFETY: the map contract includes key and value types.
                     value: Box::new(unsafe {
-                        Self::bind_unchecked(value, array.values().as_ref())
+                        Self::bind_layout_unchecked(value, array.values().as_ref())
                     }),
                     object: *object,
                 }

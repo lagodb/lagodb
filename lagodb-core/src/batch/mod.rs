@@ -8,11 +8,11 @@
 //! A provider-owned relation-bound writer consumes `TupleSlotRow` views
 //! *during* the callback and copies what it needs straight into its column
 //! builders, so no owned row outlives the callback. `lagodb-arrow` provides the
-//! `BoundWriteBuffer` implementation, which validates source codecs during
-//! planning, and `BoundDatumBuffer` for slot-free datum streams. Core does not
-//! provide a `Cell`-based columnar buffer: on a mutation hot path, materializing
-//! `Cell` first would add the intermediate allocations the slot/datum path is
-//! designed to avoid.
+//! `SlotWriteBuffer` implementation, which validates source bindings during
+//! construction. `DatumWriteBuffer` handles slot-free datum streams. Core does
+//! not provide a `Cell`-based columnar buffer: on a mutation hot path,
+//! materializing `Cell` first would add the intermediate allocations that the
+//! slot/datum path is designed to avoid.
 //!
 //! The read path has no core contract: the provider that produces column
 //! batches also owns the slot layout its decoder writes.

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use lagodb_arrow::BoundDatumBuffer;
+use lagodb_arrow::DatumWriteBuffer;
 use lagodb_core::batch::BatchBuffer;
 use lagodb_core::copy::{
     CopyColumnLayout, CopyError, CopyOutputRow, CopyTupleDestination,
@@ -19,7 +19,7 @@ use super::super::{FormatCopyDestination, FormatCopyOutput};
 const COPY_TO_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 struct ReadyParquetCopyDestination {
-    buffer: BoundDatumBuffer,
+    buffer: DatumWriteBuffer,
     writer: ParquetOutputWriter,
 }
 

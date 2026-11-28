@@ -1,38 +1,37 @@
-//! Bound PostgreSQL-datum write buffers.
+//! Bound PostgreSQL-datum write buffers and single-array expression builder.
 //!
 //! Callers validate both their source layout and source OIDs; the buffers bind
-//! every column's source codec and Arrow encoder once, then append rows
-//! through a single bound-encoder slice.
+//! every column's [`WriteBinding`] and [`ColumnWriter`] once, then append rows
+//! through a single bound-writer slice. If a row append returns an error, the
+//! buffer may hold partial column progress for that aborted row and must be
+//! discarded or reset via [`BatchBuffer::clear`] before any further use.
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use arrow_schema::Schema;
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
 use lagodb_core::batch::BatchBuffer;
-use lagodb_core::datum::ColumnDatumTarget;
+use lagodb_core::datum::{ColumnDatumTarget, PgType};
 use lagodb_core::tuple::{SlotDatumIndex, TupleSlotRow};
 use pgrx::pg_sys;
 
-use super::{BoundDatumPlan, DatumEncoder};
+use super::binding::{WriteBinding, WriteNodeKind, WriteRepresentation};
+use super::writer::ColumnWriter;
 use crate::error::{ArrowConversionError, ArrowConversionResult};
 
 const DEFAULT_ROW_CAPACITY: usize = 1024;
-// Payload estimates omit offsets and validity buffers. Bound the row count
-// independently so NULL and empty values cannot accumulate until statement end.
-// Both flush checks use existing counters, without inspecting column builders.
 const MAX_BUFFERED_ROWS: usize = 65_536;
 
-/// A declared Datum plan bound to one mandatory source slot.
-/// Providers establish complete output-field coverage before constructing it.
-pub struct BoundWriteColumnPlan {
+/// A [`WriteBinding`] bound to one mandatory source slot position.
+pub struct SlotWriteColumnBinding {
     index: SlotDatumIndex,
-    plan: BoundDatumPlan,
+    binding: WriteBinding,
 }
 
-impl BoundWriteColumnPlan {
+impl SlotWriteColumnBinding {
     /// Bind a mandatory source position, checked once against the slot width.
     pub fn bind(
-        plan: BoundDatumPlan,
+        binding: WriteBinding,
         source_slot: usize,
         slot_width: usize,
     ) -> ArrowConversionResult<Self> {
@@ -41,64 +40,58 @@ impl BoundWriteColumnPlan {
                 "bound write source index is outside the relation slot width",
             ),
         )?;
-        Ok(Self { index, plan })
+        Ok(Self { index, binding })
     }
 }
 
-/// Arrow encoders and flush accounting shared by the bound datum buffers.
 struct DatumColumnBatch {
     schema: Arc<Schema>,
-    encoders: Box<[DatumEncoder]>,
+    writers: Box<[ColumnWriter]>,
     rows: usize,
     estimated_bytes: usize,
 }
 
 impl DatumColumnBatch {
-    /// Bind one encoder per schema field. The schema-wide capability is
-    /// validated before any Arrow builder is allocated, so a writer that
-    /// cannot accept rows never materializes runtime column state.
     fn bind(
         schema: Arc<Schema>,
-        plans: &[BoundDatumPlan],
+        bindings: &[WriteBinding],
     ) -> ArrowConversionResult<Self> {
-        if plans.len() != schema.fields().len() {
+        if bindings.len() != schema.fields().len() {
             return Err(ArrowConversionError::InvariantViolated(
                 "bound datum column and Arrow schema counts differ",
             ));
         }
-        if plans
+        if bindings
             .iter()
-            .any(BoundDatumPlan::requires_utf8_server_encoding)
+            .any(WriteBinding::requires_utf8_server_encoding)
         {
             ColumnDatumTarget::validate_utf8_server_encoding()?;
         }
-        let encoders = plans
+        let writers = bindings
             .iter()
-            .map(|plan| plan.encoder(DEFAULT_ROW_CAPACITY))
+            .map(|binding| ColumnWriter::from_binding(binding, DEFAULT_ROW_CAPACITY))
             .collect::<ArrowConversionResult<_>>()?;
         Ok(Self {
             schema,
-            encoders,
+            writers,
             rows: 0,
             estimated_bytes: 0,
         })
     }
 
     /// # Safety
-    /// `values` yields one value per encoder; each non-NULL datum is valid for
+    /// `values` yields one value per writer; each non-NULL datum is valid for
     /// its bound source OID and remains valid until this call returns.
     unsafe fn append_row(
         &mut self,
         values: impl Iterator<Item = Option<pg_sys::Datum>>,
     ) -> ArrowConversionResult<()> {
-        for (encoder, value) in self.encoders.iter_mut().zip(values) {
-            // Keep the estimate in partial-progress state if a later column
-            // reports an invariant/value error during this row.
+        for (writer, value) in self.writers.iter_mut().zip(values) {
             match value {
                 Some(datum) => {
-                    self.estimated_bytes += unsafe { encoder.append(datum) }?;
+                    self.estimated_bytes += unsafe { writer.append(datum) }?;
                 }
-                None => encoder.append_null(),
+                None => writer.append_null(),
             }
         }
         self.rows += 1;
@@ -116,11 +109,11 @@ impl BatchBuffer for DatumColumnBatch {
         }
         let rows = self.rows;
         let arrays = self
-            .encoders
+            .writers
             .iter_mut()
-            .map(|encoder| {
-                assert_eq!(encoder.len(), rows);
-                encoder.finish()
+            .map(|writer| {
+                assert_eq!(writer.len(), rows);
+                writer.finish()
             })
             .collect::<ArrowConversionResult<Vec<_>>>()?;
         self.rows = 0;
@@ -129,8 +122,8 @@ impl BatchBuffer for DatumColumnBatch {
     }
 
     fn clear(&mut self) {
-        for encoder in &mut self.encoders {
-            encoder.clear();
+        for writer in &mut self.writers {
+            writer.clear();
         }
         self.rows = 0;
         self.estimated_bytes = 0;
@@ -150,54 +143,39 @@ impl BatchBuffer for DatumColumnBatch {
 }
 
 /// A relation-bound Arrow batch buffer for tuple-slot mutation writes.
-pub struct BoundWriteBuffer {
+pub struct SlotWriteBuffer {
     batch: DatumColumnBatch,
-    /// Source slot position of each encoder, in schema order.
     sources: Box<[SlotDatumIndex]>,
 }
 
-impl BoundWriteBuffer {
-    /// Build a buffer from already-bound output columns in schema order.
+impl SlotWriteBuffer {
     pub fn new(
         schema: Arc<Schema>,
-        columns: Box<[BoundWriteColumnPlan]>,
+        columns: Box<[SlotWriteColumnBinding]>,
     ) -> ArrowConversionResult<Self> {
-        let (sources, plans): (Vec<_>, Vec<_>) = columns
+        let (sources, bindings): (Vec<_>, Vec<_>) = columns
             .into_vec()
             .into_iter()
-            .map(|column| (column.index, column.plan))
+            .map(|column| (column.index, column.binding))
             .unzip();
         Ok(Self {
-            batch: DatumColumnBatch::bind(schema, &plans)?,
+            batch: DatumColumnBatch::bind(schema, &bindings)?,
             sources: sources.into_boxed_slice(),
         })
     }
 
-    /// Append one row through the fixed bound-column plan.
-    ///
     /// # Safety
-    ///
     /// `row` must come from the same relation tuple layout used to create the
-    /// plans: its tuple width and every source attribute OID must match the
-    /// bound relation. The callback-scoped row must also remain valid for the
-    /// duration of this call. The plan deliberately omits a per-row descriptor
-    /// identity check so the validated relation invariant stays out of the
-    /// hot path.
-    ///
-    /// Every non-NULL source datum must be a valid PostgreSQL internal value
-    /// for its bound source OID. For text/name values and string-array
-    /// elements, the validated PG_UTF8 server-encoding invariant must hold.
-    /// The bound codecs rely on these conditions when they construct UTF-8
-    /// string views without rescanning each value.
+    /// column bindings, and remain valid for this call. If an error is
+    /// returned, this buffer must be discarded or cleared via
+    /// [`BatchBuffer::clear`] before further appends or
+    /// [`BatchBuffer::finish_batch`].
     pub unsafe fn append_slot_row(
         &mut self,
         row: TupleSlotRow<'_>,
     ) -> ArrowConversionResult<()> {
         let datums = row.datums();
         let values = self.sources.iter().map(|&index| {
-            // SAFETY: binding establishes the slot index and declared datum
-            // type; the caller supplies that same layout for the buffer's
-            // lifetime.
             let (raw, is_null) = unsafe { datums.datum_at_bound(index) };
             (!is_null).then_some(raw)
         });
@@ -206,34 +184,24 @@ impl BoundWriteBuffer {
 }
 
 /// Arrow batch buffer for an already-bound stream of PostgreSQL datums.
-///
-/// Unlike [`BoundWriteBuffer`], this buffer is not tied to a relation slot.
-/// Callers establish the row width and datum OIDs while binding the
-/// [`BoundDatumPlan`] values, then append callback-scoped datums without
-/// constructing an intermediate slot or owned row.
-pub struct BoundDatumBuffer {
+pub struct DatumWriteBuffer {
     batch: DatumColumnBatch,
 }
 
-impl BoundDatumBuffer {
+impl DatumWriteBuffer {
     pub fn new(
         schema: Arc<Schema>,
-        plans: Box<[BoundDatumPlan]>,
+        bindings: Box<[WriteBinding]>,
     ) -> ArrowConversionResult<Self> {
         Ok(Self {
-            batch: DatumColumnBatch::bind(schema, &plans)?,
+            batch: DatumColumnBatch::bind(schema, &bindings)?,
         })
     }
 
-    /// Append one row through the fixed column plan.
-    ///
     /// # Safety
-    ///
-    /// `values` must yield exactly one value per bound column. Every non-NULL
-    /// datum must be valid for the source OID of the corresponding
-    /// [`BoundDatumPlan`]. Any referenced memory must remain valid until this
-    /// call returns. The unchecked width contract keeps a duplicate row
-    /// validation out of adapters that already parse a fixed-width protocol.
+    /// `values` must yield one value per bound column matching its source OID.
+    /// If an error is returned, this buffer must be discarded or cleared via
+    /// [`BatchBuffer::clear`] before further use.
     pub unsafe fn append_row_unchecked(
         &mut self,
         values: impl Iterator<Item = Option<pg_sys::Datum>>,
@@ -242,7 +210,6 @@ impl BoundDatumBuffer {
     }
 }
 
-/// Both public buffers expose the shared batch lifecycle unchanged.
 macro_rules! delegate_batch_buffer {
     ($($buffer:ty),+) => {$(
         impl BatchBuffer for $buffer {
@@ -272,4 +239,55 @@ macro_rules! delegate_batch_buffer {
     )+};
 }
 
-delegate_batch_buffer!(BoundWriteBuffer, BoundDatumBuffer);
+delegate_batch_buffer!(SlotWriteBuffer, DatumWriteBuffer);
+
+/// An Arrow output builder bound to a PostgreSQL scalar expression result type.
+pub struct PgDatumArrayBuilder {
+    writer: ColumnWriter,
+}
+
+impl PgDatumArrayBuilder {
+    pub fn bind(
+        data_type: &DataType,
+        type_oid: pg_sys::Oid,
+        representation: WriteRepresentation,
+        capacity: usize,
+    ) -> ArrowConversionResult<Self> {
+        let field = Arc::new(Field::new("item", data_type.clone(), true));
+        let binding =
+            WriteBinding::bind(field, PgType::new(type_oid, -1), representation)?;
+        if !matches!(binding.node, WriteNodeKind::Scalar(_)) {
+            return Err(ArrowConversionError::unsupported_column(format!(
+                "non-scalar expression result type {data_type:?}"
+            )));
+        }
+        if binding.requires_utf8_server_encoding() {
+            ColumnDatumTarget::validate_utf8_server_encoding()?;
+        }
+        Ok(Self {
+            writer: ColumnWriter::from_binding(&binding, capacity)?,
+        })
+    }
+
+    /// # Safety
+    /// A present datum must be valid for the PostgreSQL OID supplied to
+    /// [`Self::bind`], and any referenced storage must remain live until this
+    /// call returns.
+    #[inline]
+    pub unsafe fn append(
+        &mut self,
+        value: Option<pg_sys::Datum>,
+    ) -> ArrowConversionResult<()> {
+        match value {
+            Some(datum) => {
+                unsafe { self.writer.append(datum) }?;
+            }
+            None => self.writer.append_null(),
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> ArrowConversionResult<ArrayRef> {
+        self.writer.finish()
+    }
+}

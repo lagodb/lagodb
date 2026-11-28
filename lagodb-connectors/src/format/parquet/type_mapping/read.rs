@@ -1,7 +1,9 @@
 //! Read admission before binding Arrow's representation codecs.
 
-use arrow_schema::{DataType, Field};
-use lagodb_arrow::{BoundDatumPlan, CellRule, PgColumnType};
+use std::sync::Arc;
+
+use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
+use lagodb_arrow::{ReadBinding, ReadRepresentation};
 use lagodb_core::datum::{PgType, numeric_typmod};
 use pgrx::pg_sys;
 
@@ -14,18 +16,6 @@ use crate::format::FormatKind;
 pub(crate) enum ParquetReadMode {
     /// Scans and ANALYZE restore values using the foreign table's established
     /// PG column types, whether explicitly supplied or inferred from Parquet.
-    /// Inference maps strings to text; a json/jsonb target is explicitly declared.
-    ///
-    /// This mode intentionally adopts a producer contract: files must preserve
-    /// declared string lengths, `character(n)` values blank-padded to `n`
-    /// characters as PostgreSQL stores them, temporal precision and valid,
-    /// NUL-free json/jsonb text, including recursive members. Query offload
-    /// exposes such values to the query engine as declared, and bpchar
-    /// predicates assume the padding. Neither a declaration nor schema
-    /// admission validates existing file contents. Supplying violating data is
-    /// outside this contract; reads do not promise to detect it. Do not add
-    /// per-value validation solely because the file is external. COPY has a
-    /// separate checked-input contract below.
     Declared,
     /// COPY validates JSON input and applies a top-level scalar/array typmod
     /// coercion after decoding.
@@ -36,28 +26,77 @@ pub(crate) enum ParquetReadMode {
 
 impl ParquetTypeMapping {
     pub(in crate::format::parquet) fn bind(
-        field: &Field,
+        field: &FieldRef,
         target: PgType,
         mode: ParquetReadMode,
-    ) -> Result<BoundDatumPlan, ConnectorError> {
-        Self::check_read_field(field, target, mode)?;
-        let plan = match mode {
-            ParquetReadMode::Declared => {
-                // SAFETY: the foreign-table contract requires producers to
-                // supply valid, NUL-free json/jsonb text, including array and
-                // composite leaves. This guarantee is a prerequisite of the
-                // Declared mode documented above, not a fact established by
-                // check_read_field or by an Arrow string type. Keep validation
-                // for COPY input; foreign scans intentionally trust producers.
-                unsafe {
-                    BoundDatumPlan::bind_with_prevalidated_json_text(field, target)
+    ) -> Result<ReadBinding, ConnectorError> {
+        Self::check_read_field(field.as_ref(), target, mode)?;
+        Self::build_read_binding(Arc::clone(field), target, mode)
+    }
+
+    fn build_read_binding(
+        field: FieldRef,
+        target: PgType,
+        mode: ParquetReadMode,
+    ) -> Result<ReadBinding, ConnectorError> {
+        if let Some(element) = target.element() {
+            let DataType::List(child) = field.data_type() else {
+                return Err(Self::incompatible(&field, target));
+            };
+            let child_binding =
+                Self::build_read_binding(Arc::clone(child), element, mode)?;
+            return Ok(ReadBinding::list(field, target, child_binding)?);
+        }
+        if target.is_composite() {
+            let DataType::Struct(children) = field.data_type() else {
+                return Err(Self::incompatible(&field, target));
+            };
+            let attributes = target.composite_fields();
+            let member_mode = match mode {
+                ParquetReadMode::Declared => ParquetReadMode::Declared,
+                ParquetReadMode::Copy | ParquetReadMode::CopyMember => {
+                    ParquetReadMode::CopyMember
                 }
+            };
+            let members = children
+                .iter()
+                .zip(attributes)
+                .map(|(child, attr)| {
+                    Ok((
+                        attr.index,
+                        Self::build_read_binding(
+                            Arc::clone(child),
+                            attr.pg_type,
+                            member_mode,
+                        )?,
+                    ))
+                })
+                .collect::<Result<Box<[_]>, ConnectorError>>()?;
+            return Ok(ReadBinding::composite(field, target, members)?);
+        }
+        Self::bind_leaf_read(field, target, mode)
+    }
+
+    fn bind_leaf_read(
+        field: FieldRef,
+        target: PgType,
+        mode: ParquetReadMode,
+    ) -> Result<ReadBinding, ConnectorError> {
+        let repr = match (target.oid, field.data_type(), mode) {
+            (pg_sys::JSONOID | pg_sys::JSONBOID, _, ParquetReadMode::Declared) => {
+                ReadRepresentation::PrevalidatedJsonText
             }
-            ParquetReadMode::Copy | ParquetReadMode::CopyMember => {
-                BoundDatumPlan::bind(field, target)
+            (
+                pg_sys::JSONOID | pg_sys::JSONBOID,
+                _,
+                ParquetReadMode::Copy | ParquetReadMode::CopyMember,
+            ) => ReadRepresentation::ValidatedJsonText,
+            (_, DataType::Timestamp(TimeUnit::Nanosecond, _), _) => {
+                ReadRepresentation::TimestampNanosFloor
             }
-        }?;
-        Ok(plan)
+            _ => ReadRepresentation::Canonical,
+        };
+        Ok(ReadBinding::bind(field, target, repr)?)
     }
 
     pub(in crate::format::parquet) fn check_read_field(
@@ -65,8 +104,6 @@ impl ParquetTypeMapping {
         target: PgType,
         mode: ParquetReadMode,
     ) -> Result<(), ConnectorError> {
-        // Inspect the declaration before resolving its representation: neither
-        // Arrow decoding nor COPY's typmod coercion checks domain constraints.
         if target.oid != target.base().oid {
             return Err(ConnectorError::invalid_object_schema(
                 FormatKind::Parquet,
@@ -81,8 +118,6 @@ impl ParquetTypeMapping {
             let DataType::List(child) = field.data_type() else {
                 return Err(Self::incompatible(field, target));
             };
-            // Arrays retain the enclosing contract. COPY's top-level array
-            // coercion handles scalar elements, not members of composite elements.
             return Self::check_read_field(child, element, mode);
         }
         if target.is_composite() {
@@ -107,34 +142,12 @@ impl ParquetTypeMapping {
             }
             return Ok(());
         }
-        // Map, direct nested List and container-to-JSONB have no representation
-        // in Parquet's declared-type contract.
         if field.data_type().is_nested() {
             return Err(Self::incompatible(field, target));
         }
         Self::canonical(field)?;
-        if let Some(primitive) = Self::primitive_storage_type(target.oid)
-            && field.data_type() != &primitive
-        {
-            return Err(Self::incompatible(field, target));
-        }
-        let Some(column_type) = PgColumnType::from_pg_type(target.oid) else {
-            return Err(Self::incompatible(field, target));
-        };
-        // Datum and columnar reads admit one leaf pairing. jsonb text is a
-        // provider representation the datum codec reads through text I/O;
-        // every other leaf follows Arrow's (Arrow, PostgreSQL) rule, which
-        // also pairs zone-aware timestamps with timestamptz only.
-        if column_type == PgColumnType::Jsonb {
-            if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
-                return Err(Self::incompatible(field, target));
-            }
-        } else {
-            CellRule::resolve(field.data_type(), column_type)?;
-        }
-        // Declared scans restore producer-constrained strings and timestamps;
-        // COPY members cannot inherit that foreign-table contract. Decimal
-        // precision/scale remains an explicit storage-schema requirement.
+        Self::bind_leaf_read(Arc::new(field.clone()), target, mode)?;
+
         let requires_schema_typmod = match mode {
             ParquetReadMode::Declared => !matches!(
                 target.oid,

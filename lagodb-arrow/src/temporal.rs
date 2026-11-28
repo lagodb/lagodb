@@ -1,159 +1,127 @@
 //! PostgreSQL ⇄ Arrow temporal value math.
 //!
-//! These are stateless conversions shared by the datum readers, the encoders
-//! and nested JSONB. The two epoch helpers are public so every PostgreSQL to
-//! Unix-epoch conversion outside this crate (predicate pushdown, Parquet
-//! filters, the Avro writer and offloaded query constants) uses the same
-//! shift and the same infinity rejection as stored values; the rest are
-//! crate-internal.
+//! Stateless conversions shared by the scalar/container readers, writers, and
+//! nested JSONB codecs. Shared PG↔Unix epoch shifts live in
+//! `lagodb_core::datum`.
 
-use lagodb_core::datum::{PG_EPOCH_DAYS_DIFF, PG_EPOCH_USECS_DIFF};
+use lagodb_core::datum::{
+    PG_EPOCH_DAYS_DIFF, PG_EPOCH_USECS_DIFF, pg_epoch_days_to_unix_days,
+    pg_epoch_micros_to_unix_micros,
+};
 use pgrx::datum::USECS_PER_DAY;
 use pgrx::pg_sys;
-use pgrx::prelude::{Date, Time, Timestamp, TimestampWithTimeZone};
 
 use crate::error::{ArrowConversionError, ArrowConversionResult};
 
-// PostgreSQL's `-infinity`/`infinity` sentinels are the extremes of their
-// typedefs (`DT_NOBEGIN`/`DT_NOEND` in `datatype/timestamp.h`,
-// `DATEVAL_NOBEGIN`/`DATEVAL_NOEND` in `utils/date.h`). They are spelled as
-// `pg_sys::Timestamp::MIN`/`MAX` and `pg_sys::DateADT::MIN`/`MAX` because
-// bindgen types those macro constants per platform (`DT_NOEND` is `u64` on
-// macOS, `i64` on Linux).
-//
-// Arrow has no infinity, so reads reject the one Arrow value that the epoch
-// shift maps onto the `-infinity` sentinel, as the Avro reader does; pgrx's
-// `try_from` alone would accept it. The shift cannot reach `infinity`.
+// Finite PostgreSQL date/timestamp bounds (`IS_VALID_DATE` and
+// `IS_VALID_TIMESTAMP` in `datatype/timestamp.h`), shifted into Unix-epoch
+// Arrow units so each read performs a single range check without calling
+// `pgrx`'s `DATE_NOT_FINITE!`/`TIMESTAMP_NOT_FINITE!` + `IS_VALID_*!` wrappers.
+const PG_MIN_DATE: pg_sys::DateADT =
+    pg_sys::DATETIME_MIN_JULIAN as i32 - pg_sys::POSTGRES_EPOCH_JDATE as i32;
+const PG_END_DATE: pg_sys::DateADT =
+    (pg_sys::DATE_END_JULIAN - pg_sys::POSTGRES_EPOCH_JDATE) as i32;
 
-/// Convert PostgreSQL-epoch days (since 2000-01-01) to Unix-epoch days (since
-/// 1970-01-01). Shared by the write side and the predicate translators so a
-/// pushed `date` bound uses the same offset as the stored manifest bounds.
-/// Returns `None` for PostgreSQL's `-infinity` and `infinity`
-/// (`DATE_NOT_FINITE` in `utils/date.h`), which have no Unix-epoch day, and
-/// on `i32` overflow: `infinity` overflows the shift, and `-infinity` would
-/// otherwise become a finite day about 5.9 million years BC.
-pub fn pg_epoch_days_to_unix_days(pg_days: i32) -> Option<i32> {
-    if pg_days == pg_sys::DateADT::MIN {
-        return None;
-    }
-    pg_days.checked_add(PG_EPOCH_DAYS_DIFF)
-}
+const ARROW_MIN_DATE: i32 = PG_MIN_DATE + PG_EPOCH_DAYS_DIFF;
+const ARROW_END_DATE: i32 = PG_END_DATE + PG_EPOCH_DAYS_DIFF;
 
-/// Convert PostgreSQL-epoch microseconds (since 2000-01-01) to Unix-epoch
-/// microseconds (since 1970-01-01). Shared by the write side and the predicate
-/// translators. Returns `None` for PostgreSQL's `-infinity` and `infinity`
-/// (`TIMESTAMP_NOT_FINITE` in `datatype/timestamp.h`), which have no
-/// Unix-epoch instant, and on `i64` overflow: `infinity` overflows the shift,
-/// and `-infinity` would otherwise become an instant about 290,000 years BC.
-pub fn pg_epoch_micros_to_unix_micros(pg_micros: i64) -> Option<i64> {
-    if pg_micros == pg_sys::Timestamp::MIN {
-        return None;
-    }
-    pg_micros.checked_add(PG_EPOCH_USECS_DIFF)
-}
+const ARROW_MIN_TIMESTAMP_MICROS: i64 = pg_sys::MIN_TIMESTAMP + PG_EPOCH_USECS_DIFF;
+const _: () = assert!(i64::MAX - PG_EPOCH_USECS_DIFF < pg_sys::END_TIMESTAMP);
 
+#[inline]
 pub(crate) fn pg_date_from_arrow_days(
     arrow_days: i32,
-) -> ArrowConversionResult<Date> {
-    arrow_days
-        .checked_sub(PG_EPOCH_DAYS_DIFF)
-        .filter(|&pg_days| pg_days != pg_sys::DateADT::MIN)
-        .and_then(|pg_days| Date::try_from(pg_days).ok())
-        .ok_or_else(|| {
-            ArrowConversionError::DatetimeValueOutOfRange(format!(
-                "date value {arrow_days} days is outside PostgreSQL date range"
-            ))
-        })
+) -> ArrowConversionResult<pg_sys::DateADT> {
+    if !(ARROW_MIN_DATE..ARROW_END_DATE).contains(&arrow_days) {
+        return Err(ArrowConversionError::datetime_out_of_range(format!(
+            "date value {arrow_days} days is outside PostgreSQL date range"
+        )));
+    }
+    Ok(arrow_days - PG_EPOCH_DAYS_DIFF)
 }
 
-/// PostgreSQL's `-infinity` and `infinity` dates have no Arrow date, as at
-/// the query and predicate boundaries ([`pg_epoch_days_to_unix_days`]). Every
+/// PostgreSQL's `-infinity` and `infinity` dates have no Arrow date. Every
 /// finite PostgreSQL date fits the shifted `i32`, so a valid `DateADT` fails
 /// only as an infinity.
+#[inline]
 pub(crate) fn arrow_days_from_pg_date(
     pg_days: pg_sys::DateADT,
 ) -> ArrowConversionResult<i32> {
     pg_epoch_days_to_unix_days(pg_days).ok_or_else(|| {
-        ArrowConversionError::DatetimeValueOutOfRange(
-            "PostgreSQL date infinity has no Arrow date value".to_owned(),
+        ArrowConversionError::datetime_out_of_range(
+            "PostgreSQL date infinity has no Arrow date value",
         )
     })
 }
 
-pub(crate) fn time_from_micros(micros: i64) -> ArrowConversionResult<Time> {
-    Time::try_from(micros).map_err(|_| {
-        ArrowConversionError::DatetimeValueOutOfRange(format!(
-            "time value {micros} microseconds is outside PostgreSQL time range"
-        ))
-    })
+/// Arrow `Time64(Microsecond)` requires `[0, USECS_PER_DAY)` (`Schema.fbs`),
+/// whereas PostgreSQL `time` also admits `24:00:00` (`USECS_PER_DAY`). Enforce
+/// the half-open Arrow domain explicitly so read and write boundaries agree.
+#[inline]
+pub(crate) fn pg_time_micros_from_arrow(
+    micros: i64,
+) -> ArrowConversionResult<pg_sys::TimeADT> {
+    if !(0..USECS_PER_DAY).contains(&micros) {
+        return Err(ArrowConversionError::datetime_out_of_range(format!(
+            "time value {micros} microseconds is outside the Arrow time range"
+        )));
+    }
+    Ok(micros)
 }
 
-/// PG includes 24:00:00; Arrow Time excludes the end-of-day boundary.
+/// PG includes `24:00:00`; Arrow `Time64` excludes the end-of-day boundary.
 /// All other PG time values already satisfy the Arrow range.
+#[inline]
 pub(crate) fn arrow_time_from_pg_time(
     micros: pg_sys::TimeADT,
 ) -> ArrowConversionResult<i64> {
     if micros == USECS_PER_DAY {
-        return Err(ArrowConversionError::DatetimeValueOutOfRange(
-            "PostgreSQL time 24:00:00 is outside the Arrow time range".to_owned(),
+        return Err(ArrowConversionError::datetime_out_of_range(
+            "PostgreSQL time 24:00:00 is outside the Arrow time range",
         ));
     }
     Ok(micros)
 }
 
-pub(crate) fn timestamp_from_unix_micros(
+#[inline]
+pub(crate) fn pg_timestamp_from_unix_micros(
     unix_micros: i64,
-) -> ArrowConversionResult<Timestamp> {
-    unix_micros_to_pg_micros(unix_micros)
-        .and_then(|pg_micros| Timestamp::try_from(pg_micros).ok())
-        .ok_or_else(|| {
-            ArrowConversionError::DatetimeValueOutOfRange(format!(
-                "timestamp value {unix_micros} microseconds is outside PostgreSQL range"
-            ))
-        })
+) -> ArrowConversionResult<pg_sys::Timestamp> {
+    if unix_micros < ARROW_MIN_TIMESTAMP_MICROS {
+        return Err(ArrowConversionError::datetime_out_of_range(format!(
+            "timestamp value {unix_micros} microseconds is outside PostgreSQL range"
+        )));
+    }
+    Ok(unix_micros - PG_EPOCH_USECS_DIFF)
 }
 
-pub(crate) fn timestamptz_from_unix_micros(
-    unix_micros: i64,
-) -> ArrowConversionResult<TimestampWithTimeZone> {
-    unix_micros_to_pg_micros(unix_micros)
-        .and_then(|pg_micros| TimestampWithTimeZone::try_from(pg_micros).ok())
-        .ok_or_else(|| {
-            ArrowConversionError::DatetimeValueOutOfRange(format!(
-                "timestamptz value {unix_micros} microseconds is outside PostgreSQL range"
-            ))
-        })
-}
-
-/// PostgreSQL's `-infinity` and `infinity` timestamps have no Arrow
-/// timestamp, as at the query and predicate boundaries and in the Avro writer
-/// ([`pg_epoch_micros_to_unix_micros`]). The nanosecond conversion goes
-/// through this check.
+/// PostgreSQL's `-infinity` and `infinity` timestamps have no Arrow timestamp.
+#[inline]
 pub(crate) fn unix_micros_from_timestamp(
     pg_micros: i64,
 ) -> ArrowConversionResult<i64> {
     pg_epoch_micros_to_unix_micros(pg_micros).ok_or_else(|| {
-        ArrowConversionError::DatetimeValueOutOfRange(
-            if matches!(pg_micros, pg_sys::Timestamp::MIN | pg_sys::Timestamp::MAX) {
-                "PostgreSQL timestamp infinity has no Arrow timestamp value".to_owned()
-            } else {
-                format!(
-                    "PostgreSQL timestamp value {pg_micros} microseconds overflows Unix epoch"
-                )
-            },
-        )
+        if matches!(pg_micros, pg_sys::Timestamp::MIN | pg_sys::Timestamp::MAX) {
+            ArrowConversionError::datetime_out_of_range(
+                "PostgreSQL timestamp infinity has no Arrow timestamp value",
+            )
+        } else {
+            ArrowConversionError::datetime_out_of_range(format!(
+                "PostgreSQL timestamp value {pg_micros} microseconds overflows Unix epoch"
+            ))
+        }
     })
 }
 
-/// Convert PG-epoch microseconds to Unix-epoch nanoseconds. PostgreSQL only
-/// stores microsecond resolution, so the result is always a multiple of 1000 —
-/// no precision is lost.
+/// Convert PG-epoch microseconds to Unix-epoch nanoseconds. PostgreSQL stores
+/// microsecond resolution, so the result is always a multiple of 1000.
+#[inline]
 pub(crate) fn unix_nanos_from_timestamp(
     pg_micros: i64,
 ) -> ArrowConversionResult<i64> {
     let unix_micros = unix_micros_from_timestamp(pg_micros)?;
     unix_micros.checked_mul(1_000).ok_or_else(|| {
-        ArrowConversionError::DatetimeValueOutOfRange(format!(
+        ArrowConversionError::datetime_out_of_range(format!(
             "PostgreSQL timestamp value {pg_micros} microseconds overflows the i64 \
              nanosecond range"
         ))
@@ -163,48 +131,7 @@ pub(crate) fn unix_nanos_from_timestamp(
 /// Convert Unix-epoch nanoseconds to microseconds with floor division, so
 /// chronological order is preserved for negative (pre-epoch) timestamps and
 /// `read(write(x)) == x` holds.
+#[inline]
 pub(crate) fn unix_micros_from_nanos(unix_nanos: i64) -> i64 {
     unix_nanos.div_euclid(1_000)
-}
-
-/// Convert a Unix-epoch microsecond value to PostgreSQL-epoch microseconds,
-/// shared by `timestamp` and `timestamptz` reads. Returns `None` when the
-/// shift underflows `i64` or lands on the `-infinity` sentinel.
-fn unix_micros_to_pg_micros(unix_micros: i64) -> Option<i64> {
-    unix_micros
-        .checked_sub(PG_EPOCH_USECS_DIFF)
-        .filter(|&pg_micros| pg_micros != pg_sys::Timestamp::MIN)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nanos_to_micros_truncates_positive_toward_zero() {
-        assert_eq!(unix_micros_from_nanos(0), 0);
-        assert_eq!(unix_micros_from_nanos(999), 0);
-        assert_eq!(unix_micros_from_nanos(1_000), 1);
-        assert_eq!(unix_micros_from_nanos(1_999), 1);
-        assert_eq!(unix_micros_from_nanos(2_000), 2);
-    }
-
-    #[test]
-    fn nanos_to_micros_floors_negative_away_from_zero() {
-        assert_eq!(unix_micros_from_nanos(-1), -1);
-        assert_eq!(unix_micros_from_nanos(-1_000), -1);
-        assert_eq!(unix_micros_from_nanos(-1_001), -2);
-        assert_eq!(unix_micros_from_nanos(-2_000), -2);
-    }
-
-    // PostgreSQL stores microsecond resolution, so the nanosecond branch is
-    // exactly the microsecond value scaled by 1000 with no precision loss.
-    #[test]
-    fn timestamp_nanos_are_micros_times_1000() {
-        for pg_micros in [0i64, 1, 999_999, -1, -1_000_000, 1_700_000_000_000_000] {
-            let micros = unix_micros_from_timestamp(pg_micros).expect("micros");
-            let nanos = unix_nanos_from_timestamp(pg_micros).expect("nanos");
-            assert_eq!(nanos, micros * 1_000, "pg_micros={pg_micros}");
-        }
-    }
 }

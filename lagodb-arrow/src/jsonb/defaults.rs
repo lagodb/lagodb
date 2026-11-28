@@ -1,14 +1,13 @@
 //! Format-neutral write defaults, supplied once by a schema-owning provider.
 
-use super::scalar::ScalarPlan;
-use super::{NestedJsonbPlan, NodePlan};
+use super::schema::{JsonbLayout, JsonbLayoutNode, JsonbScalarKind};
 use crate::{ArrowConversionError, ArrowConversionResult};
 
 /// The native value of a declared write default. Dates/times use their Arrow
 /// integer units; decimal uses its unscaled coefficient. An empty struct
 /// default populates its children from their individual write defaults.
 #[derive(Debug, Clone)]
-pub enum NestedJsonbDefault {
+pub enum JsonbWriteDefault {
     Struct(Box<[Option<Self>]>),
     List(Box<[Option<Self>]>),
     Map(Box<[(Self, Option<Self>)]>),
@@ -25,111 +24,91 @@ pub enum NestedJsonbDefault {
 /// Children follow schema order (struct fields, list element, map key/value).
 /// An absent value denotes the schema's null/absent write default; nullable
 /// fields accept it, required fields report an error when actually omitted.
-#[derive(Debug, Default)]
-pub struct NestedJsonbDefaults {
-    pub value: Option<NestedJsonbDefault>,
+#[derive(Debug, Clone, Default)]
+pub struct JsonbWriteDefaults {
+    pub value: Option<JsonbWriteDefault>,
     pub children: Vec<Self>,
 }
 
-impl NestedJsonbPlan {
-    /// Attach a provider's write defaults without adding storage-format types
-    /// or default lookup to row execution. Read plans do not need this step.
-    pub fn with_write_defaults(
-        mut self,
-        defaults: NestedJsonbDefaults,
-    ) -> ArrowConversionResult<Self> {
-        self.attach_defaults(defaults)?;
-        Ok(self)
-    }
-
-    fn attach_defaults(
-        &mut self,
-        defaults: NestedJsonbDefaults,
+impl JsonbLayout {
+    pub(super) fn validate_defaults(
+        &self,
+        defaults: &JsonbWriteDefaults,
     ) -> ArrowConversionResult<()> {
-        self.default = defaults.value;
-        let mut children = defaults.children.into_iter();
+        let mut children = defaults.children.iter();
         let missing = || {
             ArrowConversionError::InvariantViolated(
-                "write defaults must follow the nested schema",
+                "write defaults must follow the nested layout",
             )
         };
-        match &mut self.node {
-            NodePlan::Scalar(_) => {}
-            NodePlan::Struct(fields) => {
+        match &self.node {
+            JsonbLayoutNode::Scalar(_) => {}
+            JsonbLayoutNode::Struct(fields) => {
                 for field in fields {
                     field
                         .value
-                        .attach_defaults(children.next().ok_or_else(missing)?)?;
+                        .validate_defaults(children.next().ok_or_else(missing)?)?;
                 }
             }
-            NodePlan::List(element) => {
-                element.attach_defaults(children.next().ok_or_else(missing)?)?
+            JsonbLayoutNode::List(element) => {
+                element.validate_defaults(children.next().ok_or_else(missing)?)?;
             }
-            NodePlan::Map { key, value, .. } => {
-                key.attach_defaults(children.next().ok_or_else(missing)?)?;
-                value.attach_defaults(children.next().ok_or_else(missing)?)?;
+            JsonbLayoutNode::Map { key, value, .. } => {
+                key.validate_defaults(children.next().ok_or_else(missing)?)?;
+                value.validate_defaults(children.next().ok_or_else(missing)?)?;
             }
         }
         if children.next().is_some() {
             return Err(missing());
         }
-        if let Some(value) = &self.default {
-            self.validate_default(value)?;
+        if let Some(value) = &defaults.value {
+            self.validate_default_value(value)?;
         }
         Ok(())
     }
 
-    fn validate_default(
+    fn validate_default_value(
         &self,
-        value: &NestedJsonbDefault,
+        value: &JsonbWriteDefault,
     ) -> ArrowConversionResult<()> {
-        use NestedJsonbDefault as D;
+        use JsonbScalarKind as S;
+        use JsonbWriteDefault as D;
         let compatible = match (&self.node, value) {
-            (NodePlan::Scalar(scalar), value) => matches!(
+            (JsonbLayoutNode::Scalar(scalar), value) => matches!(
                 (scalar, value),
-                (ScalarPlan::Bool, D::Boolean(_))
-                    | (ScalarPlan::I32 | ScalarPlan::Date, D::Int(_))
-                    | (
-                        ScalarPlan::I64
-                            | ScalarPlan::Time
-                            | ScalarPlan::Timestamp { .. },
-                        D::Long(_)
-                    )
-                    | (ScalarPlan::F32, D::Float(_))
-                    | (ScalarPlan::F64, D::Double(_))
-                    | (ScalarPlan::String, D::String(_))
-                    | (
-                        ScalarPlan::Binary
-                            | ScalarPlan::FixedBinary(_)
-                            | ScalarPlan::Uuid,
-                        D::Binary(_)
-                    )
-                    | (ScalarPlan::Decimal(_), D::Decimal(_))
+                (S::Bool, D::Boolean(_))
+                    | (S::I32 | S::Date, D::Int(_))
+                    | (S::I64 | S::Time | S::Timestamp { .. }, D::Long(_))
+                    | (S::F32, D::Float(_))
+                    | (S::F64, D::Double(_))
+                    | (S::String, D::String(_))
+                    | (S::Binary | S::FixedBinary(_) | S::Uuid, D::Binary(_))
+                    | (S::Decimal(_), D::Decimal(_))
             ),
-            (NodePlan::Struct(fields), D::Struct(values)) => {
+            (JsonbLayoutNode::Struct(fields), D::Struct(values)) => {
                 if !values.is_empty() {
                     if fields.len() != values.len() {
                         return Err(Self::default_mismatch());
                     }
                     for (field, value) in fields.iter().zip(values) {
                         if let Some(value) = value {
-                            field.value.validate_default(value)?;
+                            field.value.validate_default_value(value)?;
                         }
                     }
                 }
                 true
             }
-            (NodePlan::List(child), D::List(values)) => {
+            (JsonbLayoutNode::List(child), D::List(values)) => {
                 for value in values.iter().flatten() {
-                    child.validate_default(value)?;
+                    child.validate_default_value(value)?;
                 }
                 true
             }
-            (NodePlan::Map { key, value, .. }, D::Map(entries)) => {
+            (JsonbLayoutNode::Map { key, value, .. }, D::Map(entries)) => {
                 for (k, v) in entries {
-                    key.validate_default(k)?;
+                    key.validate_default_value(k)?;
                     if let Some(v) = v {
-                        value.validate_default(v)?;
+                        value.validate_default_value(v)?;
                     }
                 }
                 true
@@ -144,9 +123,9 @@ impl NestedJsonbPlan {
     }
 
     fn default_mismatch() -> ArrowConversionError {
-        ArrowConversionError::IncompatibleColumnType(
-            "nested JSONB write default".into(),
-            "default shape does not match its field".into(),
+        ArrowConversionError::incompatible_column(
+            "nested JSONB write default",
+            "default shape does not match its field",
         )
     }
 }

@@ -24,7 +24,9 @@ use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
-use lagodb_arrow::{PgDatumArrayBuilder, PgDatumArrayReader};
+use lagodb_arrow::{
+    PgDatumArrayBuilder, PgDatumArrayReader, ReadRepresentation, WriteRepresentation,
+};
 use lagodb_core::diag::PgReportError;
 use pgrx::{PgTryBuilder, check_for_interrupts, pg_sys};
 
@@ -122,13 +124,26 @@ impl PgExprUdf {
             .iter()
             .zip(self.expression.inputs())
             .map(|(array, input)| {
-                PgDatumArrayReader::bind(array.as_ref(), input.value_type().type_oid)
+                let oid = input.value_type().type_oid;
+                let repr = if oid == pg_sys::INT2OID {
+                    ReadRepresentation::Int32AsInt2
+                } else {
+                    ReadRepresentation::Canonical
+                };
+                PgDatumArrayReader::bind(array.as_ref(), oid, repr)
                     .map_err(Self::execution_error)
             })
             .collect::<DataFusionResult<Vec<_>>>()?;
+        let result_oid = self.expression.result_type().type_oid;
+        let result_repr = if result_oid == pg_sys::INT2OID {
+            WriteRepresentation::Int2AsInt32
+        } else {
+            WriteRepresentation::Canonical
+        };
         let mut output = PgDatumArrayBuilder::bind(
             self.contract.result_type(),
-            self.expression.result_type().type_oid,
+            result_oid,
+            result_repr,
             arguments.number_rows,
         )
         .map_err(Self::execution_error)?;

@@ -1,10 +1,12 @@
 //! Arrow output binding for PostgreSQL query slots.
 
+use std::sync::Arc;
+
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit};
 use lagodb_arrow::{
-    ArrowColumnDecoder, ArrowConversionResult, BoundBatch, BoundDatumPlan, CellRule,
-    DatumCodec, DecodedColumn,
+    ArrowColumnDecoder, ArrowConversionResult, BoundBatch, JsonbReadBinding,
+    ReadBinding, ReadColumnBinding, ReadRepresentation,
 };
 use lagodb_core::datum::PgType;
 use lagodb_core::tuple::SlotDatumWriter;
@@ -38,50 +40,20 @@ impl QueryOutputDecoder {
         for (position, (field, slot)) in
             schema.fields().iter().zip(layout.slots()).enumerate()
         {
-            // Native numeric results that PostgreSQL types as NUMERIC: integer
-            // AVG and variance return Float64, `extract(year ...)` Int32.
-            let physical = match (slot.type_oid(), field.data_type()) {
-                (pg_sys::NUMERICOID, DataType::Float64) => {
-                    Some((CellRule::F64, DatumCodec::numeric_from_float64()))
-                }
-                (pg_sys::NUMERICOID, DataType::Int32) => {
-                    Some((CellRule::I32, DatumCodec::numeric_from_int32()))
-                }
-                _ => None,
-            };
+            let pg_type = PgType::new(slot.type_oid(), slot.typmod());
+            let binding = Self::bind_output_column(field, pg_type)?;
             // SAFETY: the target list establishes the slot layout. Forwarded
-            // JSON text comes from the provider's validated JSON representation.
-            // TextIo outputs likewise forward the provider's NUL-free PG
-            // type-output text. Native string functions produce PG text, and
-            // ExecutionScalarRepr excludes TextIo types from runtime literals
-            // and PostgreSQL fallback evaluation; these cannot manufacture a
-            // new TextIo payload from an arbitrary Arrow string.
-            let column = if let Some((rule, codec)) = physical {
-                unsafe {
-                    DecodedColumn::new(
-                        rule,
-                        position,
-                        position,
-                        slot.type_oid(),
-                        codec,
-                    )
-                }
-            } else {
-                // SAFETY: json/jsonb text obeys the validated, NUL-free
-                // forwarding contract above, including array/composite leaves.
-                let plan = unsafe {
-                    BoundDatumPlan::bind_with_prevalidated_json_text(
-                        field,
-                        PgType::new(slot.type_oid(), slot.typmod()),
-                    )
-                }?;
-                unsafe { DecodedColumn::bind(plan, position, position) }
-            }?;
+            // JSON and TextIo strings originate from provider-validated
+            // representations; widened int2/OID/interval representations come
+            // from trusted table providers or checked query operators.
+            let column =
+                unsafe { ReadColumnBinding::bind(binding, position, position) }?;
             columns.push(column);
             nullable.push(slot.nullable());
         }
-        let requires_datum_context =
-            columns.iter().any(DecodedColumn::requires_datum_context);
+        let requires_datum_context = columns
+            .iter()
+            .any(ReadColumnBinding::requires_datum_context);
         Ok(Self {
             decoder: ArrowColumnDecoder::new(columns),
             nullable: nullable.into_boxed_slice(),
@@ -90,19 +62,141 @@ impl QueryOutputDecoder {
         })
     }
 
+    fn bind_output_column(
+        field: &FieldRef,
+        pg_type: PgType,
+    ) -> ArrowConversionResult<ReadBinding> {
+        // Native numeric results that PostgreSQL types as NUMERIC: integer AVG
+        // and variance return Float64, `extract(year ...)` returns Int32.
+        match (pg_type.oid, field.data_type()) {
+            (pg_sys::NUMERICOID, DataType::Float64) => {
+                return ReadBinding::bind(
+                    Arc::clone(field),
+                    pg_type,
+                    ReadRepresentation::NumericFromFloat64,
+                );
+            }
+            (pg_sys::NUMERICOID, DataType::Int32) => {
+                return ReadBinding::bind(
+                    Arc::clone(field),
+                    pg_type,
+                    ReadRepresentation::NumericFromInt32,
+                );
+            }
+            _ => {}
+        }
+
+        if pg_type.oid == pg_sys::JSONBOID
+            && matches!(
+                field.data_type(),
+                DataType::Struct(_) | DataType::List(_) | DataType::Map(_, _)
+            )
+        {
+            return Ok(ReadBinding::from_jsonb(JsonbReadBinding::from_field(
+                field,
+            )?));
+        }
+
+        let base = pg_type.base();
+        if let Some(element) = base.element() {
+            let DataType::List(child) = field.data_type() else {
+                return ReadBinding::bind(
+                    Arc::clone(field),
+                    pg_type,
+                    ReadRepresentation::Canonical,
+                );
+            };
+            let child_binding = Self::bind_output_column(child, element)?;
+            return ReadBinding::list(Arc::clone(field), pg_type, child_binding);
+        }
+
+        if base.is_composite() {
+            let DataType::Struct(children) = field.data_type() else {
+                return ReadBinding::bind(
+                    Arc::clone(field),
+                    pg_type,
+                    ReadRepresentation::Canonical,
+                );
+            };
+            let attributes = base.composite_fields();
+            if children.len() != attributes.len() {
+                return ReadBinding::composite(
+                    Arc::clone(field),
+                    pg_type,
+                    Box::new([]),
+                );
+            }
+            let members = children
+                .iter()
+                .zip(attributes)
+                .map(|(child, attr)| {
+                    Ok((attr.index, Self::bind_output_column(child, attr.pg_type)?))
+                })
+                .collect::<ArrowConversionResult<Box<[_]>>>()?;
+            return ReadBinding::composite(Arc::clone(field), pg_type, members);
+        }
+
+        let repr = match (base.oid, field.data_type()) {
+            (pg_sys::INTERVALOID, DataType::Struct(_)) => {
+                ReadRepresentation::IntervalStructI64
+            }
+            (_, DataType::Int64) if base.is_object_id() => {
+                ReadRepresentation::Int64AsOid
+            }
+            (pg_sys::INT2OID, DataType::Int32) => ReadRepresentation::Int32AsInt2,
+            (
+                pg_sys::JSONOID | pg_sys::JSONBOID,
+                DataType::Utf8 | DataType::LargeUtf8,
+            ) => ReadRepresentation::PrevalidatedJsonText,
+            (_, DataType::Timestamp(TimeUnit::Nanosecond, _)) => {
+                ReadRepresentation::TimestampNanosFloor
+            }
+            (_, DataType::Utf8 | DataType::LargeUtf8)
+                if !Self::is_native_scalar(base) =>
+            {
+                ReadRepresentation::PgTextInput
+            }
+            _ => ReadRepresentation::Canonical,
+        };
+        ReadBinding::bind(Arc::clone(field), pg_type, repr)
+    }
+
+    fn is_native_scalar(base: PgType) -> bool {
+        matches!(
+            base.oid,
+            pg_sys::BOOLOID
+                | pg_sys::INT2OID
+                | pg_sys::INT4OID
+                | pg_sys::INT8OID
+                | pg_sys::FLOAT4OID
+                | pg_sys::FLOAT8OID
+                | pg_sys::TEXTOID
+                | pg_sys::VARCHAROID
+                | pg_sys::BPCHAROID
+                | pg_sys::NAMEOID
+                | pg_sys::JSONOID
+                | pg_sys::JSONBOID
+                | pg_sys::BYTEAOID
+                | pg_sys::UUIDOID
+                | pg_sys::NUMERICOID
+                | pg_sys::DATEOID
+                | pg_sys::TIMEOID
+                | pg_sys::TIMESTAMPOID
+                | pg_sys::TIMESTAMPTZOID
+                | pg_sys::INTERVALOID
+        ) || base.is_object_id()
+    }
+
     /// # Safety
     /// `batch` must come from the execution plan schema supplied to `try_new`.
     pub(super) unsafe fn bind_batch_unchecked(
         &self,
         batch: RecordBatch,
     ) -> BoundBatch {
-        // SAFETY: RecordBatchStream's fixed-schema contract is supplied by the
-        // caller; PG target nullability is checked separately by execution state.
         unsafe { self.decoder.bind_batch_unchecked(batch) }
     }
 
     /// # Safety
-    ///
     /// `slot` must be the scan slot built by PostgreSQL from the same target
     /// list that produced this decoder's query layout.
     pub(super) unsafe fn write_row(
@@ -113,8 +207,6 @@ impl QueryOutputDecoder {
         datum_context: pg_sys::MemoryContext,
     ) -> ArrowConversionResult<()> {
         let mut columns = unsafe { SlotDatumWriter::new(slot, datum_context) };
-        // SAFETY: decoder construction bound every destination to the
-        // CustomScan output layout; batch iteration proves `row` exists.
         let mut write =
             || unsafe { self.decoder.write_row_unchecked(bound, row, &mut columns) };
         if self.requires_datum_context {

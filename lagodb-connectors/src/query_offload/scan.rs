@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
 use arrow_schema::SchemaRef;
-use lagodb_arrow::scan::WeightedBinPacker;
+use lagodb_core::parallel_scan::WeightedBinPacker;
 use lagodb_core::runtime_api::TableScanTaskMetrics;
 use pgrx::{check_for_interrupts, pg_sys};
 use serde::{Deserialize, Serialize};

@@ -1,119 +1,95 @@
-//! Schema-bound, recursive Arrow/JSONB conversion.
+//! Schema-bound, recursive Arrow ⇄ JSONB conversion.
 //!
-//! Providers supply semantic Arrow fields (notably UUID versus fixed binary). No
-//! table-format type or PostgreSQL attribute lookup enters the row loop.
+//! Providers supply semantic Arrow fields (notably UUID versus fixed binary).
+//! Shared recursive layout (`JsonbLayout`), read bindings (`JsonbReadBinding`),
+//! and write bindings (`JsonbWriteBinding`, optionally carrying write defaults)
+//! are separated so read bindings carry zero write-only state.
 
 mod defaults;
 mod read;
-mod scalar;
+mod read_scalar;
 mod schema;
 mod write;
 mod write_map;
 mod write_scalar;
 
-use std::sync::Arc;
+use arrow_schema::FieldRef;
 
-use arrow_schema::{Field, FieldRef};
-use lagodb_core::datum::JsonbBuilder;
+use crate::ArrowConversionResult;
 
-use crate::{ArrowConversionResult, CellRule};
-use scalar::ScalarPlan;
+pub use defaults::{JsonbWriteDefault, JsonbWriteDefaults};
+pub(crate) use read::JsonbArrayReader;
+use schema::JsonbLayout;
+pub(crate) use write::JsonbColumnWriter;
 
-pub use defaults::{NestedJsonbDefault, NestedJsonbDefaults};
-pub(crate) use read::BoundNestedJsonb;
-pub(crate) use write::NestedJsonbEncoder;
-
-/// A format-neutral recursive plan for one JSONB value. Constructed once from
-/// the provider's schema; array positions and concrete readers bind per batch.
-#[derive(Debug)]
-pub struct NestedJsonbPlan {
-    node: NodePlan,
-    field: FieldRef,
-    default: Option<NestedJsonbDefault>,
+/// Direction-specific read binding for materializing an Arrow container column
+/// (`Struct`, `List`, or `Map`) as PostgreSQL `jsonb`.
+#[derive(Debug, Clone)]
+pub struct JsonbReadBinding {
+    layout: JsonbLayout,
 }
 
-#[derive(Debug)]
-enum NodePlan {
-    Scalar(ScalarPlan),
-    Struct(Box<[FieldPlan]>),
-    List(Box<NestedJsonbPlan>),
-    Map {
-        key: Box<NestedJsonbPlan>,
-        value: Box<NestedJsonbPlan>,
-        object: bool,
-    },
+/// Direction-specific write binding for encoding PostgreSQL `jsonb` into an
+/// Arrow container column (`Struct`, `List`, or `Map`), optionally carrying
+/// provider write defaults for omitted struct fields.
+#[derive(Debug, Clone)]
+pub struct JsonbWriteBinding {
+    layout: JsonbLayout,
+    defaults: Option<JsonbWriteDefaults>,
 }
 
-#[derive(Debug)]
-struct FieldPlan {
-    name: Arc<str>,
-    value: NestedJsonbPlan,
+impl JsonbReadBinding {
+    fn new(layout: JsonbLayout) -> ArrowConversionResult<Self> {
+        layout.require_container()?;
+        Ok(Self { layout })
+    }
+
+    pub fn from_field(field: &FieldRef) -> ArrowConversionResult<Self> {
+        Self::new(JsonbLayout::from_field(field)?)
+    }
+
+    pub fn field(&self) -> &FieldRef {
+        self.layout.field()
+    }
+
+    fn layout(&self) -> &JsonbLayout {
+        &self.layout
+    }
 }
 
-impl NestedJsonbPlan {
-    /// Bind a leaf using the existing scalar conversion vocabulary. Private
-    /// physical codecs and PostgreSQL array rules are not JSONB leaf semantics.
-    fn scalar(field: &Field, rule: CellRule) -> ArrowConversionResult<Self> {
+impl JsonbWriteBinding {
+    fn new(layout: JsonbLayout) -> ArrowConversionResult<Self> {
+        layout.require_container()?;
         Ok(Self {
-            node: NodePlan::Scalar(ScalarPlan::new(rule)?),
-            field: Arc::new(field.clone()),
-            default: None,
+            layout,
+            defaults: None,
         })
     }
 
-    /// Bind struct fields in schema order. Names are checked once here, then
-    /// borrowed by each row's JSONB builder without allocation or lookup.
-    fn structure<N>(
-        field: &Field,
-        fields: impl IntoIterator<Item = (N, Self)>,
-    ) -> ArrowConversionResult<Self>
-    where
-        N: Into<Arc<str>>,
-    {
-        let fields = fields
-            .into_iter()
-            .map(|(name, value)| {
-                let name = name.into();
-                JsonbBuilder::validate_string(&name)?;
-                Ok(FieldPlan { name, value })
-            })
-            .collect::<ArrowConversionResult<Box<[_]>>>()?;
-        Ok(Self {
-            node: NodePlan::Struct(fields),
-            field: Arc::new(field.clone()),
-            default: None,
-        })
+    pub fn from_field(field: &FieldRef) -> ArrowConversionResult<Self> {
+        Self::new(JsonbLayout::from_field(field)?)
     }
 
-    /// Bind a list; nested lists and nullable elements retain their structure.
-    fn list(field: &Field, element: Self) -> Self {
-        Self {
-            node: NodePlan::List(Box::new(element)),
-            field: Arc::new(field.clone()),
-            default: None,
-        }
+    /// Attach a provider's write defaults, validating default shapes against
+    /// the compiled layout once during binding construction.
+    pub fn with_defaults(
+        mut self,
+        defaults: JsonbWriteDefaults,
+    ) -> ArrowConversionResult<Self> {
+        self.layout.validate_defaults(&defaults)?;
+        self.defaults = Some(defaults);
+        Ok(self)
     }
 
-    /// String-key maps become objects. All other key types use an array of
-    /// {"key": ..., "value": ...} objects, preserving the key's original type.
-    fn map(field: &Field, key: Self, value: Self) -> Self {
-        let object = matches!(&key.node, NodePlan::Scalar(ScalarPlan::String));
-        Self {
-            field: Arc::new(field.clone()),
-            default: None,
-            node: NodePlan::Map {
-                key: Box::new(key),
-                value: Box::new(value),
-                object,
-            },
-        }
+    pub fn field(&self) -> &FieldRef {
+        self.layout.field()
     }
 
-    pub(crate) fn is_container(&self) -> bool {
-        !matches!(self.node, NodePlan::Scalar(_))
+    fn layout(&self) -> &JsonbLayout {
+        &self.layout
     }
 
-    pub(crate) fn field(&self) -> &FieldRef {
-        &self.field
+    fn defaults(&self) -> Option<&JsonbWriteDefaults> {
+        self.defaults.as_ref()
     }
 }

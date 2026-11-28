@@ -16,6 +16,7 @@ use crate::predicate::IcebergBoundPredicate;
 use crate::scan::{
     PreparedRowScan, ReaderPredicate, ScanPredicates, StablePruningPredicate,
 };
+use crate::schema::IcebergTableKind;
 
 use super::{IcebergScan, IcebergScanState, ScanRelation};
 
@@ -57,13 +58,17 @@ impl PreparedModifySeqScan {
             )),
         );
         let prepared = match needed_columns {
-            NeededColumns::All => {
-                PreparedRowScan::full(snapshot, predicates, &relation.layout)?
-            }
+            NeededColumns::All => PreparedRowScan::full(
+                IcebergTableKind::Managed,
+                snapshot,
+                predicates,
+                &relation.layout,
+            )?,
             NeededColumns::Subset(attnos) => {
                 // Native SeqScan keeps the full relation descriptor. Prune
                 // storage columns without compacting their slot destinations.
                 PreparedRowScan::projected_relation(
+                    IcebergTableKind::Managed,
                     snapshot,
                     attnos,
                     predicates,

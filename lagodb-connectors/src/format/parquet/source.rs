@@ -252,8 +252,7 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
                 if batch.num_rows() == 0 {
                     continue;
                 }
-                let binding =
-                    self.binding.as_ref().expect("a reader has a bound plan");
+                let binding = self.binding.as_ref().expect("a reader has a binding");
                 // SAFETY: every split's root fields are checked at open; the
                 // reader applies exactly this plan's root projection.
                 return Ok(Some(unsafe { binding.plan.bind_batch(batch) }?));

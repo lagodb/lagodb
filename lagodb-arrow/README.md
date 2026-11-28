@@ -6,120 +6,61 @@
 
 **PostgreSQL⇆Arrow interoperability for LagoDB runtimes and providers.**
 
-`lagodb-arrow` owns the shared Arrow boundary: format-neutral conversion between
-Arrow arrays and PostgreSQL datums/slots, plus the typed provider adapter that
-exports serial and parallel-worker scans through the Arrow C Stream ABI. It
-contains no query-engine execution logic and never names a table or file
-format.
+`lagodb-arrow` owns the shared Arrow boundary: format-neutral directional
+conversion bindings between Arrow arrays and PostgreSQL datums/slots, plus the
+typed provider adapter that exports serial and parallel-worker scans through the
+Arrow C Stream ABI. It contains no query-engine execution logic and never names
+a table or file format.
 
 The crate is a library (`rlib`) linked into the extension crates that need it:
 
-- [lagodb-iceberg](../lagodb-iceberg) uses the conversion APIs and implements
-  the typed table-scan provider SPI.
-- [lagodb-connectors](../lagodb-connectors) uses the conversion APIs for its
-  file-format FDW and COPY paths.
-- [lagodb-query](../lagodb-query) uses the explicit physical `DatumCodec`s for
-  query results and the array reader/builder for PostgreSQL expression
-  evaluation.
+- [lagodb-iceberg](../lagodb-iceberg) binds Iceberg managed/foreign storage
+  representations and implements the typed table-scan provider SPI.
+- [lagodb-connectors](../lagodb-connectors) binds canonical Parquet FDW and
+  `COPY` read/write bindings.
+- [lagodb-query](../lagodb-query) binds query output representations and scalar
+  array readers/builders for PostgreSQL expression evaluation.
 
-It is not a PostgreSQL extension itself and produces no `cdylib`.
+## Principle: directional bindings, explicit representations, shared primitives
 
-## Why this crate exists
+Read and write bindings are separated by direction while reusing stateless
+temporal and decimal primitives:
 
-Every consumer in this workspace meets PostgreSQL through Arrow. Once the data
-is Arrow, the rules for converting each value to and from a PostgreSQL datum are
-identical regardless of which format produced it: integer widening, decimal
-scale, the PostgreSQL↔Unix epoch offset for temporal types, varlena detoast,
-UUID byte order, and so on.
-
-What differs between consumers is the **format schema → Arrow schema** mapping
-and the **column model** (slot positions for an access method, foreign-table
-columns for an FDW, expression arguments for the query engine). Each consumer
-keeps those; `lagodb-arrow` takes over the moment an Arrow schema exists.
-
-The public `scan` module is the provider-facing half of the same boundary. It
-converts typed provider plans, prepared handles, schemas, and streams into
-`lagodb-core`'s Arrow-independent exact-build descriptor ABI. The host registry
-remains in `lagodb-base`, and the query-engine consumer in `lagodb-query`.
-
-## Principle: bind once, convert per row
-
-The leaf conversion is determined by a pair: the Arrow `DataType` of the source
-column and the target PostgreSQL type. The Arrow `DataType` already carries
-decimal precision/scale, timestamp unit and timezone, and binary width, so the
-PostgreSQL type is load-bearing for one distinction Arrow cannot make on its
-own — separating a `uuid` from a fixed-width `bytea` when both arrive as
-`FixedSizeBinary(16)`.
-
-`CellRule::resolve` decides that pair, and `BoundDatumPlan::bind` extends it to
-a declared PostgreSQL type, recursing through arrays, composites, intervals and
-nested JSONB. All fallible setup — rule resolution, decimal codecs, array
-element layouts, UTF-8 server-encoding checks — happens while a column is
-bound. Binding a batch only selects concrete arrays, and each row reuses the
-bound reader or encoder with no further type dispatch. Incompatible pairs are
-rejected up front rather than mid-scan.
-
-A provider or query engine that uses a private physical representation (for
-example, complete PostgreSQL numeric varlena bytes in Arrow `Binary`) binds the
-corresponding explicit `DatumCodec` at its own planning boundary; the
-format-neutral resolver never infers that representation from a PostgreSQL OID.
+- **`ReadBinding` + `ReadRepresentation`**: Binds an Arrow `FieldRef` and target
+  `PgType` under an explicit representation (`Canonical`, `Int32AsInt2`,
+  `Int64AsOid`, `IntervalStructI64`, `PgTextInput`, `ValidatedJsonText`,
+  `PrevalidatedJsonText`, `TimestampNanosFloor`, `NumericFromFloat64`,
+  `NumericFromInt32`), with container constructors (`ReadBinding::list`,
+  `ReadBinding::composite`, `ReadBinding::from_jsonb`).
+- **`WriteBinding` + `WriteRepresentation`**: Binds a source `PgType` to a full
+  Arrow `FieldRef` (`Canonical`, `Int2AsInt32`, `OidAsInt64`,
+  `IntervalStructI64`, `PgTextOutput`, `JsonText`,
+  `TimestampMicrosAsNanos`), preserving physical `DataType` details (`Binary`
+  vs `LargeBinary`, `Utf8` vs `LargeUtf8`, and exact `Timestamp` timezone
+  strings).
+- **`JsonbReadBinding` / `JsonbWriteBinding`**: Compiles recursive `Struct` /
+  `List` / `Map` ↔ `jsonb` conversions once from `FieldRef`, keeping write
+  defaults (`JsonbWriteDefault` / `JsonbWriteDefaults`) exclusive to
+  `JsonbWriteBinding`.
 
 ## Read and write paths
 
-- **Read:** `ArrowColumnDecoder` binds each `RecordBatch` once with
-  `bind_batch_unchecked`, trusting the producer to emit the scan schema the
-  decoder was built from, and writes one batch row straight into a slot. The
-  producing crate owns its batch iterator and error conversion.
-- **Write:** `BoundWriteBuffer` appends relation slot rows and
-  `BoundDatumBuffer` appends slot-free datum streams such as COPY into one Arrow
-  builder per column; both implement `BatchBuffer` and produce a `RecordBatch`
-  on flush.
-- **Expressions:** `PgDatumArrayReader` / `PgDatumArrayBuilder` bind one Arrow
-  array to a PostgreSQL expression argument or result type.
-
-Reads and writes of the same declared type share one `BoundDatumPlan`, so a
-value written by one path reads back bit-identically through the other.
-
-## Memory and error discipline
-
-The conversion functions never own buffers that must outlive a callback. The
-batch source forwards a single live batch held by core's cursor; the read
-decoder palloc's varlena payloads into the slot's target memory context, which
-the calling shim has already switched to, so per-row resets reclaim them
-correctly.
-
-Errors use the same domain-error machinery as the rest of the workspace.
-`ArrowConversionError` is a `thiserror` enum that implements `lagodb-core`'s
-`SqlStateError`, so each variant maps to a `PgSqlErrorCode` (datatype mismatch,
-data exception, or internal error). Consumers embed it with a `#[from]` variant
-in their own error type and delegate the SQLSTATE, so a conversion failure
-surfaces the right error at the callback boundary. `lagodb-arrow` itself only
-ever returns this plain domain error; turning it into a PostgreSQL report
-happens at the consumer's callback boundary, matching how the rest of the
-workspace is layered.
-
-## Requirements
-
-- Rust 1.99.1 or later
-- PostgreSQL 15, 16, 17 or 18
-- pgrx 0.20.1
-
-Dependencies are limited to `pgrx`, `lagodb-core`, the `arrow-*` crates, and
-small support crates (`uuid`, `thiserror`, and `libc`). The crate deliberately
-does **not** depend on a query engine or any table-format crate.
+- **Read:** `ReadColumnBinding` compiles a `ReadBinding` once into a single
+  decoder-owned tree; `ArrowColumnDecoder::bind_batch_unchecked` binds concrete
+  arrays per batch into a flattened `ArrayReader` that materializes `Datum`s
+  directly without per-element `Cell` intermediates.
+- **Write:** `SlotWriteBuffer` appends relation slot rows (via
+  `SlotWriteColumnBinding`) and `DatumWriteBuffer` appends slot-free datum
+  streams (such as `COPY TO`) through a flattened `ColumnWriter` slice.
+- **Expressions:** `PgDatumArrayReader` and `PgDatumArrayBuilder` bind single
+  Arrow arrays to PostgreSQL scalar expression arguments and results.
 
 ## Testing
 
-Pure-Rust logic (rule resolution, codec math, SQLSTATE mapping) lives in this
-crate and runs with ordinary `cargo test`:
-
-```bash
-cargo test -p lagodb-arrow
-```
-
-Paths that require a live PostgreSQL backend — Arrow⇆PG encode/decode into real
-slots, write/read round trips, buffer/flush behavior, and toast detoast — are
-covered by the `lagodb-iceberg` and `lagodb-connectors` SQL regression suites.
+Conversion behavior is covered through the existing PostgreSQL regression and
+workspace integration suites in `lagodb-iceberg`, `lagodb-connectors`, and
+`lagodb-query`. These exercise live backend round-trips, slot decoding, TOAST
+detoasting, representation binding, and conversion error reporting.
 
 ## License
 

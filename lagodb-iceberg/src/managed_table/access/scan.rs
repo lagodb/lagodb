@@ -25,7 +25,7 @@ use crate::error::IcebergError;
 use crate::managed_table::access::analyze::{AnalyzePreparation, AnalyzeScanState};
 use crate::managed_table::{IcebergTableAm, ManagedTableReadView};
 use crate::scan::{PgRowCursor, PreparedRowScan, ScanPredicates};
-use crate::schema::RelationLayout;
+use crate::schema::{IcebergTableKind, RelationLayout};
 
 use super::mutation::ManagedMutationScan;
 
@@ -67,6 +67,7 @@ impl RegularScanState {
         let snapshot = ManagedTableReadView::for_snapshot(relation.oid, snapshot)?
             .into_read_snapshot()?;
         let mut prepared = PreparedRowScan::full(
+            IcebergTableKind::Managed,
             snapshot,
             ScanPredicates::unfiltered(),
             &relation.layout,
@@ -150,6 +151,7 @@ impl IcebergScanState {
         let storage_bytes = view.storage_bytes()?;
         let snapshot = view.into_read_snapshot()?;
         let prepared = PreparedRowScan::full(
+            IcebergTableKind::Managed,
             snapshot,
             ScanPredicates::unfiltered(),
             &relation.layout,

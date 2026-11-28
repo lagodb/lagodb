@@ -2,7 +2,7 @@
 
 use iceberg_lite::expr::{Predicate, PredicateOperator};
 use iceberg_lite::spec::Datum;
-use lagodb_arrow::pg_epoch_micros_to_unix_micros;
+use lagodb_core::datum::pg_epoch_micros_to_unix_micros;
 use lagodb_core::expr::PgComparisonKind;
 
 use super::column::IcebergColumnRef;

@@ -21,6 +21,7 @@ use super::relation::ResolvedForeignTableBinding;
 use super::schema::ForeignSchemaBinding;
 use super::transaction::ForeignTransaction;
 use crate::scan::{IcebergReadSnapshot, PreparedRowScan, ScanPredicates};
+use crate::schema::IcebergTableKind;
 
 const MAX_ANALYZE_PAGES: u64 = u32::MAX as u64 - 1;
 
@@ -54,6 +55,7 @@ impl FdwAnalyze for LagodbIceberg {
         )?;
         let layout = binding.into_relation_layout();
         let mut prepared = PreparedRowScan::full(
+            IcebergTableKind::Foreign,
             IcebergReadSnapshot::new(source.table, source.delta),
             ScanPredicates::unfiltered(),
             &layout,

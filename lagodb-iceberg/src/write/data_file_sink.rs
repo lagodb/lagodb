@@ -43,13 +43,13 @@ use std::sync::Arc;
 
 use iceberg_lite::io::FileIO;
 use iceberg_lite::spec::{DataFile, Schema as IcebergSchema, TableMetadata};
-use lagodb_arrow::BoundWriteBuffer;
+use lagodb_arrow::SlotWriteBuffer;
 use lagodb_core::batch::BatchBuffer;
 use lagodb_core::prelude::TupleSlotRow;
 use parquet::file::properties::WriterProperties;
 
 use crate::error::{IcebergError, IcebergResult};
-use crate::schema::{PgWritePlan, RelationLayout};
+use crate::schema::{IcebergTableKind, PgWritePlan, RelationLayout};
 use crate::write::table_data_writer::TableDataWriter;
 
 /// Buffers PostgreSQL tuple slots into Arrow columns and turns them into
@@ -60,7 +60,7 @@ use crate::write::table_data_writer::TableDataWriter;
 /// [`Self::abort`] (failure).
 pub(crate) struct DataFileSink {
     /// Runtime encoders and source positions consumed from the schema binding.
-    columns: BoundWriteBuffer,
+    columns: SlotWriteBuffer,
     /// Row-buffer memory threshold for this modify state.
     flush_threshold_bytes: usize,
     /// Active table writer. Partitioned tables fan out to one rolling Parquet
@@ -75,6 +75,7 @@ impl DataFileSink {
     /// Fails fast on unsupported columns, partition transforms, table write
     /// properties, or a column/field desync before any row is accepted.
     pub(crate) fn new(
+        kind: IcebergTableKind,
         file_io: &FileIO,
         iceberg_schema: &Arc<IcebergSchema>,
         relation_layout: &RelationLayout,
@@ -82,9 +83,9 @@ impl DataFileSink {
         writer_properties: &WriterProperties,
         flush_threshold_bytes: usize,
     ) -> IcebergResult<Self> {
-        let (arrow_schema, column_plans) =
-            PgWritePlan::bind(iceberg_schema, relation_layout)?.into_parts();
-        let columns = BoundWriteBuffer::new(arrow_schema, column_plans)?;
+        let (arrow_schema, column_bindings) =
+            PgWritePlan::bind(kind, iceberg_schema, relation_layout)?.into_parts();
+        let columns = SlotWriteBuffer::new(arrow_schema, column_bindings)?;
         let writer = TableDataWriter::new(
             file_io,
             iceberg_schema,

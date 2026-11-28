@@ -4,6 +4,8 @@ use arrow_schema::extension::Uuid;
 use arrow_schema::{Field, Schema as ArrowSchema};
 use iceberg_lite::arrow::{schema_to_arrow_schema, type_to_arrow_type};
 use iceberg_lite::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+use lagodb_core::datum::PgType;
+use pgrx::pg_sys;
 
 use crate::error::{IcebergError, IcebergResult};
 
@@ -124,4 +126,32 @@ impl IcebergSchemaExt for IcebergSchema {
             .try_for_each(|field| field.field_type.validate_supported())?;
         Ok(schema_to_arrow_schema(self)?)
     }
+}
+
+/// Whether `base` is a PostgreSQL scalar with a dedicated native Iceberg/Arrow
+/// representation rather than Managed Iceberg's `PgTextIo` string fallback.
+pub(super) fn is_native_scalar(base: PgType) -> bool {
+    matches!(
+        base.oid,
+        pg_sys::BOOLOID
+            | pg_sys::INT2OID
+            | pg_sys::INT4OID
+            | pg_sys::INT8OID
+            | pg_sys::FLOAT4OID
+            | pg_sys::FLOAT8OID
+            | pg_sys::TEXTOID
+            | pg_sys::VARCHAROID
+            | pg_sys::BPCHAROID
+            | pg_sys::NAMEOID
+            | pg_sys::JSONOID
+            | pg_sys::JSONBOID
+            | pg_sys::BYTEAOID
+            | pg_sys::UUIDOID
+            | pg_sys::NUMERICOID
+            | pg_sys::DATEOID
+            | pg_sys::TIMEOID
+            | pg_sys::TIMESTAMPOID
+            | pg_sys::TIMESTAMPTZOID
+            | pg_sys::INTERVALOID
+    ) || base.is_object_id()
 }

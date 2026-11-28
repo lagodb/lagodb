@@ -10,8 +10,9 @@ use arrow_schema::{DataType, FieldRef, SortOptions};
 use arrow_select::take::take;
 use lagodb_core::datum::JsonbRef;
 
+use super::schema::{JsonbLayout, JsonbLayoutNode};
 use super::write::ValueWriter;
-use super::{NestedJsonbDefault, NestedJsonbPlan, NodePlan};
+use super::{JsonbWriteDefault, JsonbWriteDefaults};
 use crate::{ArrowConversionError, ArrowConversionResult};
 
 pub(super) struct MapWriter {
@@ -27,20 +28,27 @@ pub(super) struct MapWriter {
 
 impl MapWriter {
     pub(super) fn new(
-        plan: &NestedJsonbPlan,
+        layout: &JsonbLayout,
+        key_defaults: Option<&JsonbWriteDefaults>,
+        value_defaults: Option<&JsonbWriteDefaults>,
         capacity: usize,
         map_key: bool,
     ) -> ArrowConversionResult<Self> {
-        let NodePlan::Map { key, value, object } = &plan.node else {
-            unreachable!("map writer is selected by the compiled plan")
+        let JsonbLayoutNode::Map { key, value, object } = &layout.node else {
+            unreachable!("map writer is selected by the compiled layout")
         };
-        let DataType::Map(entries, sorted) = plan.field.data_type() else {
-            unreachable!("map plans retain their Arrow field")
+        let DataType::Map(entries, sorted) = layout.field.data_type() else {
+            unreachable!("map layouts retain their Arrow field")
         };
         Ok(Self {
             entries: entries.clone(),
-            key: Box::new(ValueWriter::new(key, capacity, true)?),
-            value: Box::new(ValueWriter::new(value, capacity, map_key)?),
+            key: Box::new(ValueWriter::new(key, key_defaults, capacity, true)?),
+            value: Box::new(ValueWriter::new(
+                value,
+                value_defaults,
+                capacity,
+                map_key,
+            )?),
             offsets: vec![0],
             nulls: NullBufferBuilder::new(capacity),
             object: *object,
@@ -87,7 +95,7 @@ impl MapWriter {
 
     pub(super) fn append_default(
         &mut self,
-        values: &[(NestedJsonbDefault, Option<NestedJsonbDefault>)],
+        values: &[(JsonbWriteDefault, Option<JsonbWriteDefault>)],
     ) -> ArrowConversionResult<usize> {
         let mut bytes = 5;
         for (key, value) in values {
@@ -100,7 +108,9 @@ impl MapWriter {
     }
 
     fn shape() -> ArrowConversionError {
-        ArrowConversionError::InvalidInput("expected an object for a string-key map or an array of key/value objects for other maps".into())
+        ArrowConversionError::invalid_input(
+            "expected an object for a string-key map or an array of key/value objects for other maps",
+        )
     }
 
     pub(super) fn append_null(&mut self) {
@@ -141,7 +151,9 @@ impl MapWriter {
                         compare(pair[0] as usize, pair[1] as usize).is_eq()
                     })
                 {
-                    return Err(ArrowConversionError::InvalidInput("map contains duplicate keys after conversion to its target type".into()));
+                    return Err(ArrowConversionError::invalid_input(
+                        "map contains duplicate keys after conversion to its target type",
+                    ));
                 }
             }
             if self.canonical {

@@ -1,7 +1,7 @@
 //! Execution-time materialization of PostgreSQL scalar values.
 
 use datafusion::common::ScalarValue;
-use lagodb_arrow::PgDatumArrayBuilder;
+use lagodb_arrow::{PgDatumArrayBuilder, WriteRepresentation};
 use lagodb_core::expr::{
     PgBpcharSemantics, PgBpcharValue, RuntimeValue, RuntimeValueId,
 };
@@ -23,8 +23,14 @@ impl DataFusionExpressionCompiler<'_> {
             .ok_or(DataFusionPlanError::UnsupportedRuntimeType { oid })?;
         if oid != pg_sys::NUMERICOID {
             let data_type = representation.data_type();
-            let mut builder = PgDatumArrayBuilder::bind(&data_type, oid, 1)
-                .map_err(|_| invalid())?;
+            let write_repr = if oid == pg_sys::INT2OID {
+                WriteRepresentation::Int2AsInt32
+            } else {
+                WriteRepresentation::Canonical
+            };
+            let mut builder =
+                PgDatumArrayBuilder::bind(&data_type, oid, write_repr, 1)
+                    .map_err(|_| invalid())?;
             let datum = if value.is_null() {
                 None
             } else {
@@ -32,16 +38,7 @@ impl DataFusionExpressionCompiler<'_> {
             };
             unsafe { builder.append(datum) }.map_err(|_| invalid())?;
             let array = builder.finish().map_err(|_| invalid())?;
-            let scalar = ScalarValue::try_from_array(&array, 0)?;
-            // The storage encoder uses large offsets. A scalar owns only bytes,
-            // so selecting the query's Binary representation moves that buffer
-            // without another copy and also permits fixed-binary coercion.
-            return Ok(match (representation, scalar) {
-                (ExecutionScalarRepr::Binary, ScalarValue::LargeBinary(bytes)) => {
-                    ScalarValue::Binary(bytes)
-                }
-                (_, scalar) => scalar,
-            });
+            return Ok(ScalarValue::try_from_array(&array, 0)?);
         }
         debug_assert_eq!(representation, ExecutionScalarRepr::Float64);
         if value.is_null() {

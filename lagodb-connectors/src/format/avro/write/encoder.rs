@@ -6,8 +6,10 @@ use std::slice;
 use std::str;
 
 use apache_avro::Schema;
-use lagodb_arrow::{pg_epoch_days_to_unix_days, pg_epoch_micros_to_unix_micros};
-use lagodb_core::datum::PackedDetoastedVarlena;
+use lagodb_core::datum::{
+    PackedDetoastedVarlena, pg_epoch_days_to_unix_days,
+    pg_epoch_micros_to_unix_micros,
+};
 use pgrx::datum::USECS_PER_DAY;
 use pgrx::pg_sys;
 

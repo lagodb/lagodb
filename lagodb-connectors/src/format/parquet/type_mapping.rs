@@ -6,7 +6,8 @@ mod read;
 use std::sync::Arc;
 
 use arrow_schema::extension::Uuid;
-use arrow_schema::{DataType, Field, TimeUnit};
+use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
+use lagodb_arrow::{WriteBinding, WriteRepresentation};
 use lagodb_core::datum::{PgCompositeField, PgType, numeric_precision_scale};
 use lagodb_core::diag::PgReportError;
 use lagodb_core::handles::RelationGuard;
@@ -68,6 +69,45 @@ impl ParquetTypeMapping {
         ty: PgType,
     ) -> Result<Field, ConnectorError> {
         Self::declared_field(name, ty, DomainPolicy::Base)?.require()
+    }
+
+    pub(super) fn bind_write(
+        field: FieldRef,
+        ty: PgType,
+    ) -> Result<WriteBinding, ConnectorError> {
+        let base = ty.base();
+        if let Some(element) = base.element() {
+            let DataType::List(child) = field.data_type() else {
+                return Err(Self::incompatible(&field, ty));
+            };
+            let child_binding = Self::bind_write(Arc::clone(child), element)?;
+            return Ok(WriteBinding::list(field, ty, child_binding)?);
+        }
+        if base.is_composite() {
+            let DataType::Struct(children) = field.data_type() else {
+                return Err(Self::incompatible(&field, ty));
+            };
+            let attributes = base.composite_fields();
+            if children.len() != attributes.len() {
+                return Err(Self::incompatible(&field, ty));
+            }
+            let members = children
+                .iter()
+                .zip(attributes)
+                .map(|(child, attr)| {
+                    Ok((
+                        attr.index,
+                        Self::bind_write(Arc::clone(child), attr.pg_type)?,
+                    ))
+                })
+                .collect::<Result<Box<[_]>, ConnectorError>>()?;
+            return Ok(WriteBinding::composite(field, ty, members)?);
+        }
+        let repr = match base.oid {
+            pg_sys::JSONOID | pg_sys::JSONBOID => WriteRepresentation::JsonText,
+            _ => WriteRepresentation::Canonical,
+        };
+        Ok(WriteBinding::bind(field, ty, repr)?)
     }
 
     /// The canonical Arrow field a columnar read emits for a declaration, or

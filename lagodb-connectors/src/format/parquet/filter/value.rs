@@ -5,9 +5,9 @@
 //! yields a logical [`BoundValue`]; each file then lowers it to its own
 //! physical representation (see `lower`).
 
-use lagodb_arrow::{pg_epoch_days_to_unix_days, pg_epoch_micros_to_unix_micros};
 use lagodb_core::datum::{
     Decimal128ComparisonValue, Decimal128Semantics, PackedDetoastedVarlena,
+    pg_epoch_days_to_unix_days, pg_epoch_micros_to_unix_micros,
 };
 use lagodb_core::expr::{PgBpcharSemantics, PgBpcharValue, RuntimeValue};
 use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};

@@ -1,4 +1,5 @@
-//! Leaf binding and JSONB scalar emission, with no per-value Arrow downcasts.
+//! Read-side leaf binding and JSONB scalar emission, with no per-value Arrow
+//! downcasts.
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -13,58 +14,17 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use lagodb_core::datum::{Decimal128NumericCodec, JsonbBuilder, JsonbPosition};
+use pgrx::pg_sys;
 use uuid::Uuid;
 
-use crate::error::{ArrowConversionError, ArrowConversionResult};
-use crate::rule::CellRule;
+use super::schema::JsonbScalarKind;
+use crate::error::ArrowConversionResult;
 use crate::temporal;
 
-#[derive(Debug, Clone)]
-pub(super) enum ScalarPlan {
-    Bool,
-    I32,
-    I64,
-    F32,
-    F64,
-    String,
-    Binary,
-    FixedBinary(usize),
-    Uuid,
-    Date,
-    Time,
-    Timestamp { nanos: bool, tz: bool },
-    Decimal(Decimal128NumericCodec),
-}
-
-impl ScalarPlan {
-    pub(super) fn new(rule: CellRule) -> ArrowConversionResult<Self> {
-        Ok(match rule {
-            CellRule::Bool => Self::Bool,
-            CellRule::I32 => Self::I32,
-            CellRule::I64 => Self::I64,
-            CellRule::F32 => Self::F32,
-            CellRule::F64 => Self::F64,
-            CellRule::Utf8 => Self::String,
-            CellRule::Binary => Self::Binary,
-            CellRule::FixedBinary { len } => Self::FixedBinary(len),
-            CellRule::Uuid => Self::Uuid,
-            CellRule::Date32 => Self::Date,
-            CellRule::Time64Micros => Self::Time,
-            CellRule::Timestamp { nanos, tz } => Self::Timestamp { nanos, tz },
-            CellRule::Decimal128 { precision, scale } => {
-                Self::Decimal(Decimal128NumericCodec::new(precision, scale)?)
-            }
-            other => {
-                return Err(ArrowConversionError::UnsupportedColumnType(format!(
-                    "{other:?} is not a semantic JSONB scalar"
-                )));
-            }
-        })
-    }
-
+impl JsonbScalarKind {
     /// # Safety
-    /// `array` must have the Arrow type this plan was resolved from.
-    pub(super) unsafe fn bind(&self, array: &dyn Array) -> ScalarReader {
+    /// `array` must have the Arrow type this scalar kind was compiled from.
+    pub(super) unsafe fn bind_reader(&self, array: &dyn Array) -> ScalarReader {
         match self {
             Self::Bool => ScalarReader::Bool(array.as_boolean().clone()),
             Self::I32 => ScalarReader::I32(array.as_primitive::<Int32Type>().clone()),
@@ -181,30 +141,33 @@ impl ScalarReader {
                     out.numeric(position, datum);
                 }
                 Self::Date(a) => {
+                    let pg_days =
+                        temporal::pg_date_from_arrow_days(a.value_unchecked(row))?;
                     out.datetime(
                         position,
-                        temporal::pg_date_from_arrow_days(a.value_unchecked(row))?,
+                        pg_sys::Datum::from(pg_days),
+                        pg_sys::DATEOID,
                     );
                 }
                 Self::Time(a) => {
+                    let micros =
+                        temporal::pg_time_micros_from_arrow(a.value_unchecked(row))?;
                     out.datetime(
                         position,
-                        temporal::time_from_micros(a.value_unchecked(row))?,
+                        pg_sys::Datum::from(micros),
+                        pg_sys::TIMEOID,
                     );
                 }
                 Self::TimestampMicros(a, tz) => {
-                    let value = a.value_unchecked(row);
-                    if *tz {
-                        out.datetime(
-                            position,
-                            temporal::timestamptz_from_unix_micros(value)?,
-                        );
+                    let pg_micros = temporal::pg_timestamp_from_unix_micros(
+                        a.value_unchecked(row),
+                    )?;
+                    let oid = if *tz {
+                        pg_sys::TIMESTAMPTZOID
                     } else {
-                        out.datetime(
-                            position,
-                            temporal::timestamp_from_unix_micros(value)?,
-                        );
-                    }
+                        pg_sys::TIMESTAMPOID
+                    };
+                    out.datetime(position, pg_sys::Datum::from(pg_micros), oid);
                 }
                 Self::TimestampNanos(a, tz) => {
                     out.timestamp_nanos(position, a.value_unchecked(row), *tz)?;
