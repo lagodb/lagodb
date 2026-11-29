@@ -17,10 +17,10 @@
 //! Upstream issue #2801 and PR #2802 track that model change. Both fixes belong
 //! in iceberg-rust/iceberg-lite rather than REST JSON preprocessing in LagoDB.
 //!
-//! https://github.com/apache/iceberg-rust/issues/2789
-//! https://github.com/apache/iceberg-rust/pull/2790
-//! https://github.com/apache/iceberg-rust/issues/2801
-//! https://github.com/apache/iceberg-rust/pull/2802
+//! <https://github.com/apache/iceberg-rust/issues/2789>
+//! <https://github.com/apache/iceberg-rust/pull/2790>
+//! <https://github.com/apache/iceberg-rust/issues/2801>
+//! <https://github.com/apache/iceberg-rust/pull/2802>
 
 mod analyze;
 pub mod catalog;

@@ -1,22 +1,28 @@
 //! Errors shared by semantic values and PostgreSQL Datum codecs.
 
 use std::error::Error;
+use std::ffi::CStr;
 use std::fmt;
 
-use pgrx::pg_sys::Oid;
+use pgrx::pg_sys::{self, Oid};
 use pgrx::prelude::PgSqlErrorCode;
 
 use crate::diag::{PgError, PgReportError, SqlStateError};
 
 /// A conversion failure that is distinct from SQL NULL.
+///
+/// `target` is PostgreSQL's spelling of the destination type, rendered where
+/// the error is raised as `ereport` renders it with `format_type_be`.
 #[derive(Debug)]
 pub enum DatumConversionError {
     /// The Cell variant cannot represent the destination attribute.
-    IncompatibleType { target: Oid },
+    IncompatibleType { target: String },
     /// A numeric source cannot be narrowed to the target width.
-    OutOfRange { target: Oid },
+    OutOfRange { target: String },
     /// Text input contains an invalid value for the destination input path.
-    InvalidInput { target: Oid },
+    InvalidInput { target: String },
+    /// A Cell row does not match the destination layout it was bound to.
+    LayoutMismatch,
     /// The bound semantic conversion requires UTF-8 server encoding.
     UnsupportedServerEncoding { encoding: i32 },
     /// PostgreSQL raised an error while parsing or constructing a datum.
@@ -54,40 +60,56 @@ impl SqlStateError for Utf8ServerEncodingError {
     }
 }
 
+/// Constructors take the catalog type OID on the backend thread that raises
+/// the error and look its name up then, so they belong on a failure path only:
+/// build them lazily (`ok_or_else`), never as an eagerly evaluated argument.
 impl DatumConversionError {
     #[inline]
-    pub(super) const fn incompatible(target: Oid) -> Self {
-        Self::IncompatibleType { target }
+    pub fn incompatible(target: Oid) -> Self {
+        Self::IncompatibleType {
+            target: Self::type_name(target),
+        }
     }
 
     #[inline]
-    pub(super) const fn out_of_range(target: Oid) -> Self {
-        Self::OutOfRange { target }
+    pub fn out_of_range(target: Oid) -> Self {
+        Self::OutOfRange {
+            target: Self::type_name(target),
+        }
     }
 
     #[inline]
-    pub(super) const fn invalid_input(target: Oid) -> Self {
-        Self::InvalidInput { target }
+    pub fn invalid_input(target: Oid) -> Self {
+        Self::InvalidInput {
+            target: Self::type_name(target),
+        }
+    }
+
+    fn type_name(target: Oid) -> String {
+        // SAFETY: the caller raises the error on the backend thread for a
+        // bound catalog type; PostgreSQL returns a current-context C string
+        // that is copied now.
+        let name = unsafe { pg_sys::format_type_be(target) };
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
 impl fmt::Display for DatumConversionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::IncompatibleType { target } => write!(
-                f,
-                "Cell cannot be represented by PostgreSQL target type {}",
-                u32::from(*target)
-            ),
-            Self::OutOfRange { target } => write!(
-                f,
-                "Cell value is out of range for PostgreSQL target type {}",
-                u32::from(*target)
-            ),
-            Self::InvalidInput { target } => write!(
-                f,
-                "Cell text is invalid for PostgreSQL target type {}",
-                u32::from(*target)
+            Self::IncompatibleType { target } => {
+                write!(f, "Cell cannot be represented by PostgreSQL type {target}")
+            }
+            Self::OutOfRange { target } => {
+                write!(f, "Cell value is out of range for PostgreSQL type {target}")
+            }
+            Self::InvalidInput { target } => {
+                write!(f, "Cell text is invalid for PostgreSQL type {target}")
+            }
+            Self::LayoutMismatch => f.write_str(
+                "Cell row does not match the destination layout it was bound to",
             ),
             Self::UnsupportedServerEncoding { encoding } => write!(
                 f,
@@ -139,6 +161,7 @@ impl SqlStateError for DatumConversionError {
             Self::UnsupportedServerEncoding { .. } => {
                 PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED
             }
+            Self::LayoutMismatch => PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
             Self::Postgres(error) => error.sql_error_code(),
         }
     }

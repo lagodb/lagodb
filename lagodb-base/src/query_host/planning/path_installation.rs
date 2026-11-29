@@ -3,7 +3,7 @@
 use std::ffi::CStr;
 use std::{mem, ptr};
 
-use lagodb_core::diag::log_debug1;
+use lagodb_core::diag::{ErrorChain, log_debug1};
 use lagodb_core::runtime_api::{AbiSlice, TableScanPlanningRequest};
 use lagodb_query::ExecutionProfile;
 use lagodb_query::datafusion::DataFusionPlanAdmission;
@@ -82,7 +82,8 @@ impl QueryPathInstallation {
         .check()
         {
             log_debug1(format_args!(
-                "query offload physical admission declined: {reason}"
+                "query offload physical admission declined: {}",
+                ErrorChain::new(&reason),
             ));
             return Ok(());
         }

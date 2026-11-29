@@ -46,9 +46,7 @@ impl ValidatedJsonInput {
         text: &str,
     ) -> ArrowConversionResult<pg_sys::Datum> {
         if text.as_bytes().contains(&0) {
-            return Err(
-                DatumConversionError::InvalidInput { target: self.oid }.into()
-            );
+            return Err(DatumConversionError::invalid_input(self.oid).into());
         }
         Ok(unsafe { self.io.input(text) })
     }
@@ -80,7 +78,7 @@ pub(super) unsafe fn bytea_datum_from_slice(
     bytes: &[u8],
     target_oid: pg_sys::Oid,
 ) -> ArrowConversionResult<pg_sys::Datum> {
-    bytes.into_datum().ok_or_else(|| {
-        DatumConversionError::InvalidInput { target: target_oid }.into()
-    })
+    bytes
+        .into_datum()
+        .ok_or_else(|| DatumConversionError::invalid_input(target_oid).into())
 }

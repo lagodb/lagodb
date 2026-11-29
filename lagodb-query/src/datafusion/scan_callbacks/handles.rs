@@ -328,9 +328,9 @@ impl BoundTableScanHandle {
                     "table scan predicate negotiation returned an invalid result",
                 );
                 Err(match cleanup {
-                    Some(cleanup) => primary.contextualize(
-                        "table scan predicate negotiation failed",
-                        Some(format!("predicate cleanup also failed: {cleanup}")),
+                    Some(cleanup) => primary.with_context_detail(
+                        "Table scan predicate negotiation failed.",
+                        Some(format!("Predicate cleanup also failed: {cleanup}.")),
                     ),
                     None => primary,
                 })
@@ -375,9 +375,9 @@ impl BoundTableScanHandle {
             "bound table scan release",
         );
         match (run_error, bound_result) {
-            (Some(run), Err(bound)) => Err(run.contextualize(
-                "table scan run cleanup failed",
-                Some(format!("bound scan release also failed: {bound}")),
+            (Some(run), Err(bound)) => Err(run.with_context_detail(
+                "Table scan run cleanup failed.",
+                Some(format!("Bound scan release also failed: {bound}.")),
             )),
             (Some(error), Ok(())) | (None, Err(error)) => Err(error),
             (None, Ok(())) => Ok(()),
@@ -429,9 +429,9 @@ impl PlannedTableScanHandle {
             "planned table scan release",
         );
         match (stream_error, release) {
-            (Some(stream), Err(planned)) => Err(stream.contextualize(
-                "table scan stream release failed",
-                Some(format!("planned task release also failed: {planned}")),
+            (Some(stream), Err(planned)) => Err(stream.with_context_detail(
+                "Table scan stream release failed.",
+                Some(format!("Planned task release also failed: {planned}.")),
             )),
             (Some(error), Ok(())) | (None, Err(error)) => Err(error),
             (None, Ok(())) => Ok(()),

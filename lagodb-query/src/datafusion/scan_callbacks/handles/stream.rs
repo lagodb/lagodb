@@ -93,9 +93,9 @@ impl BoundTableScanHandle {
     ) -> PgReportError {
         match planned.close() {
             Ok(()) => primary,
-            Err(cleanup) => primary.contextualize(
-                "table scan stream initialization failed",
-                Some(format!("planned task cleanup also failed: {cleanup}")),
+            Err(cleanup) => primary.with_context_detail(
+                "Table scan stream initialization failed.",
+                Some(format!("Planned task cleanup also failed: {cleanup}.")),
             ),
         }
     }

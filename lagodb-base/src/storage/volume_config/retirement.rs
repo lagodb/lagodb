@@ -35,6 +35,20 @@ impl SqlStateError for StorageVolumeRetirementError {
             Self::NotOrphan { .. } => PgSqlErrorCode::ERRCODE_OBJECT_IN_USE,
         }
     }
+
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Volume(error) => Some(error),
+            Self::NotOrphan { .. } => None,
+        }
+    }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        match self {
+            Self::Volume(error) => error.try_into_pg_report().map_err(Self::Volume),
+            error => Err(error),
+        }
+    }
 }
 
 /// Receive runtime-owned OAT_DROP events for tablespaces.

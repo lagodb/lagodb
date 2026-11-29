@@ -353,7 +353,7 @@ impl Listener {
 pub enum SignalWakeupError {
     #[error("PostgreSQL external file descriptor budget is exhausted")]
     ExternalFdExhausted,
-    #[error("failed to {operation}: {source}")]
+    #[error("failed to {operation}")]
     Os {
         operation: &'static str,
         #[source]

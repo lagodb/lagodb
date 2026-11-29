@@ -217,10 +217,7 @@ where
     E: SqlStateError,
 {
     fn from(value: E) -> Self {
-        match value.try_into_pg_report() {
-            Ok(report) => report.into(),
-            Err(value) => Self::with_source(value.sql_error_code(), value),
-        }
+        PgReportError::from_domain_error(value).into()
     }
 }
 

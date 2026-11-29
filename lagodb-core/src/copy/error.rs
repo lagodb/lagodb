@@ -1,5 +1,6 @@
 //! Errors for format-neutral COPY byte adapters.
 
+use std::borrow::Cow;
 use std::error::Error as StdError;
 
 use lagodb_storage::StorageError;
@@ -11,11 +12,11 @@ use crate::runtime_api::RuntimeApiError;
 
 #[derive(Debug, Error)]
 pub enum CopyError {
-    #[error("COPY data callback failed: {source}")]
+    #[error("COPY data callback failed")]
     Provider {
         sqlerrcode: PgSqlErrorCode,
         #[source]
-        source: Box<dyn StdError + Send + Sync>,
+        source: Box<dyn SqlStateError>,
     },
 
     #[error(transparent)]
@@ -104,6 +105,35 @@ impl SqlStateError for CopyError {
             Self::Runtime(_) => {
                 PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
             }
+        }
+    }
+
+    fn pg_report_message(&self) -> Cow<'_, str> {
+        match self {
+            Self::Provider { source, .. } => source.pg_report_message(),
+            Self::Storage(error) => error.pg_report_message(),
+            Self::Postgres(error) => Cow::Borrowed(error.message()),
+            Self::Runtime(error) => Cow::Owned(error.to_string()),
+            error => Cow::Owned(error.to_string()),
+        }
+    }
+
+    fn append_pg_report_details(&self, details: &mut Vec<String>) {
+        match self {
+            Self::Provider { source, .. } => {
+                source.append_pg_report_details(details);
+                details.push("The COPY data callback failed.".to_owned());
+            }
+            Self::Storage(error) => error.append_pg_report_details(details),
+            Self::Postgres(_) | Self::Runtime(_) => {}
+            error => error.append_untyped_pg_report_details(details),
+        }
+    }
+
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Storage(error) => Some(error),
+            _ => None,
         }
     }
 

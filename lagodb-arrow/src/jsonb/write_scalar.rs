@@ -28,7 +28,8 @@ pub(super) enum ScalarWriter {
     LargeString(LargeStringBuilder),
     Binary(BinaryBuilder, Vec<u8>),
     LargeBinary(LargeBinaryBuilder, Vec<u8>),
-    Fixed(FixedSizeBinaryBuilder, Vec<u8>),
+    /// The builder, the decoded-hex scratch buffer, and the fixed width.
+    Fixed(FixedSizeBinaryBuilder, Vec<u8>, usize),
     Uuid(FixedSizeBinaryBuilder),
     Decimal(Decimal128Builder, Decimal128NumericCodec),
     Date(Date32Builder),
@@ -49,7 +50,7 @@ macro_rules! scalar_builder {
             ScalarWriter::LargeString($b) => $body,
             ScalarWriter::Binary($b, _) => $body,
             ScalarWriter::LargeBinary($b, _) => $body,
-            ScalarWriter::Fixed($b, _) => $body,
+            ScalarWriter::Fixed($b, _, _) => $body,
             ScalarWriter::Uuid($b) => $body,
             ScalarWriter::Decimal($b, _) => $body,
             ScalarWriter::Date($b) => $body,
@@ -106,6 +107,7 @@ impl ScalarWriter {
             JsonbScalarKind::FixedBinary(len) => Self::Fixed(
                 FixedSizeBinaryBuilder::with_capacity(capacity, *len as i32),
                 Vec::new(),
+                *len,
             ),
             JsonbScalarKind::Uuid => {
                 Self::Uuid(FixedSizeBinaryBuilder::with_capacity(capacity, 16))
@@ -192,10 +194,16 @@ impl ScalarWriter {
                 b.append_value(&*scratch);
                 Ok(scratch.len() + 8)
             }
-            (Self::Fixed(b, scratch), JsonbRef::String(v)) => {
+            (Self::Fixed(b, scratch, len), JsonbRef::String(v)) => {
                 Self::hex(v, scratch)?;
-                b.append_value(&*scratch)
-                    .map_err(|_| Self::range("fixed binary width"))?;
+                // The builder checks the width; a length mismatch is its only
+                // error.
+                b.append_value(&*scratch).map_err(|_| {
+                    ArrowConversionError::FixedBinaryLength {
+                        actual: scratch.len(),
+                        expected: *len,
+                    }
+                })?;
                 Ok(scratch.len())
             }
             (Self::Uuid(b), JsonbRef::String(v)) => {
@@ -275,7 +283,7 @@ impl ScalarWriter {
                 b.append_value(v);
                 return Ok(v.len() + 8);
             }
-            (Self::Fixed(b, _), D::Binary(v)) | (Self::Uuid(b), D::Binary(v)) => {
+            (Self::Fixed(b, _, _), D::Binary(v)) | (Self::Uuid(b), D::Binary(v)) => {
                 b.append_value(v)?;
                 return Ok(v.len());
             }

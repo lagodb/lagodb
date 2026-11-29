@@ -22,11 +22,11 @@ use super::layout::QueryTupleLayout;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueryPlanDataError {
-    #[error("query plan-data primitive failed: {0}")]
+    #[error("query plan-data primitive failed")]
     PlanData(#[from] PlanDataError),
-    #[error("query expression codec failed: {0}")]
+    #[error("query expression codec failed")]
     Expression(#[from] ExpressionCodecError),
-    #[error("invalid query plan: {0}")]
+    #[error("invalid query plan")]
     InvalidPlan(#[from] QueryPlanError),
     #[error("query plan contains unknown node kind {found}")]
     UnknownNodeKind { found: i32 },

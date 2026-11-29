@@ -163,7 +163,9 @@ where
         match error {
             FilterDataError::PlanData(error) => error.into(),
             FilterDataError::Provider(error) => CustomScanError::provider(error),
-            FilterDataError::Expression(error) => CustomScanError::framework(error),
+            FilterDataError::Expression(error) => {
+                CustomScanError::private_codec(error)
+            }
             FilterDataError::Invalid(error) => CustomScanError::framework(error),
         }
     }

@@ -7,7 +7,7 @@ step s2_begin: BEGIN;
 step s2_update: UPDATE iceberg_dml_conflict.t SET label = 's2' WHERE id = 1;
 step s1_commit: COMMIT;
 step s2_commit: COMMIT;
-ERROR:  iceberg error: DataConflict => row delta conflicts with delete files added after scan snapshot: 1 conflicting delete files
+ERROR:  row delta conflicts with delete files added after scan snapshot: 1 conflicting delete files
 step verify: SELECT string_agg(id || ':' || label, ',' ORDER BY id) AS rows FROM iceberg_dml_conflict.t;
 rows           
 ---------------
@@ -36,7 +36,7 @@ step s2_begin: BEGIN;
 step s2_merge: MERGE INTO iceberg_dml_conflict.merge_t AS target USING (VALUES (200, 's2')) AS source(id, label) ON target.id = source.id WHEN NOT MATCHED THEN INSERT (id, label) VALUES (source.id, source.label);
 step s1_commit: COMMIT;
 step s2_commit: COMMIT;
-ERROR:  iceberg error: DataConflict => row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
 step verify_merge: SELECT string_agg(id || ':' || label, ',' ORDER BY id) AS rows FROM iceberg_dml_conflict.merge_t;
 rows  
 ------
@@ -65,7 +65,7 @@ step s2_begin_serializable: BEGIN ISOLATION LEVEL SERIALIZABLE;
 step s2_merge_pg_serializable: MERGE INTO iceberg_dml_conflict.merge_pg_serializable_t AS target USING (VALUES (400, 's2')) AS source(id, label) ON target.id = source.id WHEN NOT MATCHED THEN INSERT (id, label) VALUES (source.id, source.label);
 step s1_commit: COMMIT;
 step s2_commit: COMMIT;
-ERROR:  iceberg error: DataConflict => row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
 step verify_merge_pg_serializable: SELECT count(*) AS rows FROM iceberg_dml_conflict.merge_pg_serializable_t;
 rows
 ----
@@ -80,7 +80,7 @@ step s2_begin: BEGIN;
 step s2_merge_dynamic_other_key: MERGE INTO iceberg_dml_conflict.merge_t AS target USING iceberg_dml_conflict.merge_source_2 AS source ON target.id = source.id WHEN NOT MATCHED THEN INSERT (id, label) VALUES (source.id, source.label);
 step s1_commit: COMMIT;
 step s2_commit: COMMIT;
-ERROR:  iceberg error: DataConflict => row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
 step verify_merge: SELECT string_agg(id || ':' || label, ',' ORDER BY id) AS rows FROM iceberg_dml_conflict.merge_t;
 rows  
 ------

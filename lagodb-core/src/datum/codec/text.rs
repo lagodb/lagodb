@@ -23,7 +23,7 @@ unsafe fn text_datum_from_str(
         return Err(DatumConversionError::invalid_input(target));
     }
     text.into_datum()
-        .ok_or(DatumConversionError::invalid_input(target))
+        .ok_or_else(|| DatumConversionError::invalid_input(target))
 }
 
 impl BoundColumnDatumCodec {

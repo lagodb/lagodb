@@ -11,7 +11,7 @@ pub(crate) enum IcebergFilterError {
     #[error("Iceberg planned filter contains unknown boolean test tag {0}")]
     UnknownBooleanTest(i32),
 
-    #[error("Iceberg planned-filter codec failed: {0}")]
+    #[error("Iceberg planned-filter codec failed")]
     PlanData(#[from] PlanDataError),
 
     #[error("Iceberg planned filter contains unknown node tag {0}")]
@@ -42,7 +42,7 @@ pub(crate) enum IcebergFilterError {
     )]
     SchemaMismatch { planned: i32, execution: i32 },
 
-    #[error("Iceberg Decimal128 predicate binding failed: {0}")]
+    #[error("Iceberg Decimal128 predicate binding failed")]
     DecimalCodec(#[from] DecimalCodecError),
 }
 

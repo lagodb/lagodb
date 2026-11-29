@@ -6,7 +6,7 @@ use std::fmt;
 
 use tokio::task::{self, JoinError};
 
-use lagodb_core::diag::error_source_chain_detail;
+use lagodb_core::diag::ErrorChain;
 use lagodb_storage::{ManagedStoreRegistry, StorageError, StoreConfig};
 
 use super::volume_config::{CredentialConfig, StorageLocation, StorageVolumeError};
@@ -41,14 +41,12 @@ pub(super) enum ReconcileError {
 impl fmt::Display for ReconcileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Source(error) => {
-                write!(f, "failed to load storage volume config: {error}")
-            }
+            Self::Source(_) => f.write_str("failed to load storage volume config"),
             Self::DuplicateVolumeId(id) => {
                 write!(f, "duplicate storage volume id {id}")
             }
-            Self::PrepareTask(error) => {
-                write!(f, "store configuration preparation task failed: {error}")
+            Self::PrepareTask(_) => {
+                f.write_str("store configuration preparation task failed")
             }
         }
     }
@@ -108,11 +106,9 @@ enum VolumeApplyError {
 impl fmt::Display for VolumeApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Prepare(error) => {
-                write!(f, "store configuration is invalid: {error}")
-            }
-            Self::Register(error) => {
-                write!(f, "failed to register store configuration: {error}")
+            Self::Prepare(_) => f.write_str("store configuration is invalid"),
+            Self::Register(_) => {
+                f.write_str("failed to register store configuration")
             }
         }
     }
@@ -129,10 +125,7 @@ impl StdError for VolumeApplyError {
 
 impl VolumeApplyError {
     fn diagnostic_message(&self) -> String {
-        match error_source_chain_detail(self) {
-            Some(detail) => format!("{self}\n{detail}"),
-            None => self.to_string(),
-        }
+        format!("{:#}", ErrorChain::new(self))
     }
 }
 

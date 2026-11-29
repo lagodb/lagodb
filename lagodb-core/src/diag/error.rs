@@ -6,9 +6,12 @@ use pgrx::{
     },
     prelude::*,
 };
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 use std::panic::AssertUnwindSafe;
 use thiserror::Error;
+
+use super::chain::ErrorChain;
 
 /// Small owning handle for a PostgreSQL [`ErrorReport`].
 ///
@@ -51,21 +54,14 @@ impl PgReportError {
 
     /// Build from a domain error. A PostgreSQL report captured below `err`
     /// keeps its structured fields; any other error uses its SQLSTATE, its
-    /// Display as the message, and its full `source` chain in DETAIL.
+    /// explicit report projection as the message and DETAIL source chain.
     pub fn from_domain_error<E>(err: E) -> Self
     where
         E: SqlStateError + std::error::Error + std::fmt::Display,
     {
         err.try_into_pg_report().unwrap_or_else(|err| {
-            let sqlerrcode = err.sql_error_code();
-            let mut report = ErrorReport::new(sqlerrcode, format!("{err}"), "");
-            if let Some(detail) = error_source_chain_detail(&err) {
-                report = report.set_detail(detail);
-            }
-            Self {
-                sqlerrcode,
-                report: Box::new(report),
-            }
+            super::report::PgReportParts::from_domain_error(&err)
+                .into_pg_report_error()
         })
     }
 
@@ -133,25 +129,23 @@ impl PgReportError {
         out
     }
 
-    /// Add an outer operation label and optional cleanup detail without losing
-    /// the structured SQLSTATE, DETAIL, or HINT captured at an inner boundary.
-    pub fn contextualize(
+    /// Add complete PostgreSQL DETAIL sentences without changing a captured
+    /// primary message, SQLSTATE, or HINT.
+    pub fn with_context_detail(
         self,
-        operation: impl Display,
+        context_detail: impl Display,
         cleanup_detail: Option<String>,
     ) -> Self {
         let sqlerrcode = self.sql_error_code();
         let report = self.into_report();
-        let message = format!("{operation}: {}", report.message());
-        let detail = match (report.detail(), cleanup_detail) {
-            (Some(detail), Some(cleanup)) => Some(format!("{detail}\n{cleanup}")),
-            (Some(detail), None) => Some(detail.to_owned()),
-            (None, Some(cleanup)) => Some(cleanup),
-            (None, None) => None,
-        };
+        let detail = join_error_details([
+            report.detail().map(str::to_owned),
+            Some(context_detail.to_string()),
+            cleanup_detail,
+        ]);
         Self::from_parts(
             sqlerrcode,
-            message,
+            report.message().to_owned(),
             detail,
             report.hint().map(str::to_owned),
         )
@@ -213,96 +207,13 @@ impl Display for PgReportError {
 
 impl std::error::Error for PgReportError {}
 
-/// Owned fields that can cross from a domain error into PostgreSQL's report
-/// type.
-///
-/// Domain errors keep their own kind and source chain.  This type only owns
-/// the structured fields that PostgreSQL can receive at the FFI boundary, so
-/// the boundary conversion is shared without creating a global domain-error
-/// enum.
-#[derive(Debug)]
-pub(crate) struct PgReportParts {
-    pub(crate) sqlerrcode: PgSqlErrorCode,
-    pub(crate) message: String,
-    pub(crate) detail: Option<String>,
-    pub(crate) hint: Option<String>,
-}
-
-impl PgReportParts {
-    #[inline]
-    pub(crate) fn new(
-        sqlerrcode: PgSqlErrorCode,
-        message: impl Into<String>,
-        detail: Option<String>,
-        hint: Option<String>,
-    ) -> Self {
-        Self {
-            sqlerrcode,
-            message: message.into(),
-            detail,
-            hint,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn from_pg_report_error(error: PgReportError) -> Self {
-        let sqlerrcode = error.sql_error_code();
-        let report = error.into_report();
-        Self::new(
-            sqlerrcode,
-            report.message().to_owned(),
-            report.detail().map(str::to_owned),
-            report.hint().map(str::to_owned),
-        )
-    }
-
-    #[inline]
-    pub(crate) fn into_error_report(self) -> ErrorReport {
-        let Self {
-            sqlerrcode,
-            message,
-            detail,
-            hint,
-        } = self;
-        let mut report = ErrorReport::new(sqlerrcode, message, "");
-        if let Some(detail) = detail {
-            report = report.set_detail(detail);
-        }
-        if let Some(hint) = hint {
-            report = report.set_hint(hint);
-        }
-        report
-    }
-
-    #[inline]
-    pub(crate) fn into_pg_report_error(self) -> PgReportError {
-        let Self {
-            sqlerrcode,
-            message,
-            detail,
-            hint,
-        } = self;
-        PgReportError::from_parts(sqlerrcode, message, detail, hint)
-    }
-}
-
-impl Display for PgReportParts {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
 /// Format the full `std::error::Error::source` chain (excluding the top-level error).
 pub fn error_source_chain_detail<E>(err: &E) -> Option<String>
 where
     E: std::error::Error + ?Sized,
 {
-    let mut current = err.source();
-    let mut lines = Vec::new();
-    while let Some(source) = current {
-        lines.push(format!("{source}"));
-        current = source.source();
-    }
+    let lines: Vec<String> =
+        ErrorChain::causes(err).map(ToString::to_string).collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -327,55 +238,49 @@ where
     PgReportError::from_domain_error(err).into_report()
 }
 
-/// Shared PostgreSQL-boundary reporting behavior for domain errors.
-///
-/// The default implementation puts the complete `source` chain in DETAIL.
-/// A domain error can append structured nested PostgreSQL DETAIL/HINT fields,
-/// while retaining its own Display message, SQLSTATE, and error hierarchy.
-pub(crate) trait PgReportableError: SqlStateError + Display {
-    fn append_nested_report_extras(
-        &self,
-        _details: &mut Vec<String>,
-        _hints: &mut Vec<String>,
-    ) {
-    }
-
-    fn append_report_details(
-        &self,
-        details: &mut Vec<String>,
-        hints: &mut Vec<String>,
-    ) {
-        if let Some(chain) = error_source_chain_detail(self) {
-            details.push(chain);
-        }
-        self.append_nested_report_extras(details, hints);
-    }
-
-    fn report_parts(&self) -> PgReportParts {
-        let mut details = Vec::new();
-        let mut hints = Vec::new();
-        self.append_report_details(&mut details, &mut hints);
-
-        PgReportParts::new(
-            self.sql_error_code(),
-            self.to_string(),
-            join_error_details(details.into_iter().map(Some)),
-            join_error_details(hints.into_iter().map(Some)),
-        )
-    }
-
-    fn into_error_report(self) -> ErrorReport
-    where
-        Self: Sized,
-    {
-        self.report_parts().into_error_report()
-    }
-}
-
 /// Error types that can choose the PostgreSQL SQLSTATE used when reporting.
 pub trait SqlStateError: std::error::Error + Send + Sync + 'static {
     fn sql_error_code(&self) -> PgSqlErrorCode {
         PgSqlErrorCode::ERRCODE_INTERNAL_ERROR
+    }
+
+    /// Primary PostgreSQL message for this error.
+    ///
+    /// Transparent adapters override this by delegating to their source.
+    /// Non-transparent errors keep their own factual [`Display`] output.
+    fn pg_report_message(&self) -> Cow<'_, str> {
+        self.pg_report_transparent_source().map_or_else(
+            || Cow::Owned(self.to_string()),
+            |source| source.pg_report_message(),
+        )
+    }
+
+    /// Domain source represented transparently by this adapter, if any.
+    ///
+    /// Returning it delegates both primary and DETAIL projection without
+    /// relying on equality or substring comparisons between formatted text.
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        None
+    }
+
+    /// Append the causes represented in PostgreSQL DETAIL.
+    ///
+    /// A transparent adapter delegates to its source's projection; any other
+    /// error contributes its plain `source` chain. Override only for a source
+    /// whose `Display` cannot be used as is, and keep delegating transparent
+    /// sources from the override.
+    fn append_pg_report_details(&self, details: &mut Vec<String>) {
+        if let Some(source) = self.pg_report_transparent_source() {
+            source.append_pg_report_details(details);
+        } else {
+            self.append_untyped_pg_report_details(details);
+        }
+    }
+
+    /// Append a plain [`std::error::Error`] source chain when no nested
+    /// [`SqlStateError`] projection is available.
+    fn append_untyped_pg_report_details(&self, details: &mut Vec<String>) {
+        details.extend(ErrorChain::causes(self).map(ToString::to_string));
     }
 
     /// Hand back a PostgreSQL report captured below this error, or return the
@@ -383,16 +288,25 @@ pub trait SqlStateError: std::error::Error + Send + Sync + 'static {
     ///
     /// Every core boundary conversion asks this first, so a captured report
     /// keeps its SQLSTATE, message, DETAIL and HINT as structured fields. Any
-    /// other error keeps its framework context and `source` chain. Implement
-    /// it only on variants that carry such a report: a transparent variant
-    /// returns the inner report, and a variant with its own message prefix
-    /// returns it through [`PgReportError::contextualize`]. A variant may
-    /// extract only when its SQLSTATE is the inner report's.
+    /// other error uses [`Self::pg_report_message`] and
+    /// [`Self::append_pg_report_details`]. Domain variants implement it only
+    /// when they carry a captured report, and may extract only when their
+    /// SQLSTATE is that report's. Framework carriers may return the report
+    /// produced by their structured boundary assembler.
     fn try_into_pg_report(self) -> Result<PgReportError, Self>
     where
         Self: Sized,
     {
         Err(self)
+    }
+}
+
+/// A boxed domain error is an error, as std's `Box<T: Error>` impl provides
+/// for sized `T`: it renders and continues its chain as the boxed error, so a
+/// framework carrier can keep a provider error typed as `#[source]`.
+impl std::error::Error for Box<dyn SqlStateError> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        (**self).source()
     }
 }
 
@@ -529,7 +443,7 @@ impl Display for PgErrorReport {
 /// instead, which keeps PostgreSQL's own message.
 #[derive(Error, Debug)]
 pub enum PgError {
-    #[error("Invalid string (contains null byte): {0}")]
+    #[error("invalid string contains a NUL byte")]
     NulError(#[from] std::ffi::NulError),
 
     #[error("Postgres error: {0}")]

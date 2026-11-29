@@ -7,7 +7,7 @@ use lagodb_storage::{StorageClient, StorageError, StorageErrorKind};
 use super::item::{ObjectCleanupItem, ObjectCleanupTarget};
 
 #[derive(Debug, thiserror::Error)]
-#[error("maintenance storage operation failed: {source}")]
+#[error("maintenance storage operation failed")]
 pub(crate) struct ObjectCleanupExecutionError {
     #[source]
     source: StorageError,

@@ -13,6 +13,7 @@ use super::item::{ObjectCleanupItem, ObjectCleanupItemId};
 use super::repository::{ObjectCleanupRepository, QueuePoll};
 use super::runner::ObjectCleanupExecutionOutcome;
 use crate::backend::BackendLatch;
+use crate::diag::ErrorChain;
 use crate::extension_worker::{WorkerContext, WorkerSchedule, WorkerTransaction};
 use crate::maintenance_config::MaintenanceSettings;
 use crate::storage::service::StorageEndpoint;
@@ -116,10 +117,10 @@ enum PersistenceStatus {
 
 #[derive(Debug, thiserror::Error)]
 enum ObjectCleanupWorkerStartupError {
-    #[error("failed to start maintenance actor pool: {0}")]
+    #[error("failed to start maintenance actor pool")]
     ActorPool(#[source] std::io::Error),
 
-    #[error("failed to resolve storage endpoint: {0}")]
+    #[error("failed to resolve storage endpoint")]
     StorageConfig(#[source] StorageError),
 }
 
@@ -128,13 +129,15 @@ impl ObjectCleanupWorkerStartupError {
         match self {
             Self::StorageConfig(_) => {
                 crate::diag::report_warning(format_args!(
-                    "database-local maintenance worker waiting for storage: {self}"
+                    "database-local maintenance worker waiting for storage: {}",
+                    ErrorChain::new(self),
                 ));
                 WorkerSchedule::RunAfter(Duration::from_secs(5))
             }
             Self::ActorPool(_) => {
                 crate::diag::report_warning(format_args!(
-                    "database-local maintenance worker startup failed: {self}"
+                    "database-local maintenance worker startup failed: {}",
+                    ErrorChain::new(self),
                 ));
                 WorkerSchedule::RunAfter(Duration::from_secs(5))
             }
@@ -227,10 +230,16 @@ impl ObjectCleanupWorkerSupervisor {
                     ObjectCleanupRepository::complete(item.as_ref())
                 }
                 ObjectCleanupExecutionOutcome::Retryable(error) => {
-                    ObjectCleanupRepository::retry(item.as_ref(), &error.to_string())
+                    ObjectCleanupRepository::retry(
+                        item.as_ref(),
+                        &ErrorChain::new(error).to_string(),
+                    )
                 }
                 ObjectCleanupExecutionOutcome::Permanent(error) => {
-                    ObjectCleanupRepository::fail(item.as_ref(), &error.to_string())
+                    ObjectCleanupRepository::fail(
+                        item.as_ref(),
+                        &ErrorChain::new(error).to_string(),
+                    )
                 }
                 ObjectCleanupExecutionOutcome::Cancelled => {
                     unreachable!(

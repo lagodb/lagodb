@@ -36,7 +36,7 @@ SET ROLE regress_sqlite_unprivileged;
 CREATE SERVER iceberg_sqlite_denied TYPE 'sqlite'
 FOREIGN DATA WRAPPER lagodb_iceberg
 OPTIONS (uri :'sqlite_uri', warehouse :'sqlite_warehouse', catalog_name 'regress');
-ERROR:  FDW validator provider error: configuring a SQLite catalog requires pg_read_server_files and pg_write_server_files privileges
+ERROR:  configuring a SQLite catalog requires pg_read_server_files and pg_write_server_files privileges
 RESET ROLE;
 REVOKE USAGE ON FOREIGN DATA WRAPPER lagodb_iceberg FROM regress_sqlite_unprivileged;
 CREATE SERVER iceberg_sqlite TYPE 'sqlite'
@@ -182,6 +182,7 @@ CREATE FOREIGN TABLE iceberg_fdw_sqlite.invalid_table_path (id integer)
 SERVER iceberg_sqlite OPTIONS (table 'fdw_sqlite..invalid_table_path');
 ERROR:  string is not a valid identifier: "fdw_sqlite..invalid_table_path"
 DETAIL:  No valid identifier before ".".
+Foreign-data wrapper "lagodb_iceberg" failed while validating options.
 \echo :LAST_ERROR_SQLSTATE
 22023
 -- The same SQLite catalog publishes both tables at commit.

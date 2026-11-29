@@ -296,14 +296,13 @@ impl FixedBinaryColumnWriter {
     ) -> ArrowConversionResult<usize> {
         let guard = unsafe { PackedDetoastedVarlena::from_datum(datum) };
         let bytes = guard.bytes();
-        if bytes.len() != self.len {
-            return Err(ArrowConversionError::data_exception(format!(
-                "BYTEA length {} does not match FixedSizeBinary({})",
-                bytes.len(),
-                self.len
-            )));
-        }
-        self.builder.append_value(bytes)?;
+        // The builder checks the width; a length mismatch is its only error.
+        self.builder.append_value(bytes).map_err(|_| {
+            ArrowConversionError::FixedBinaryLength {
+                actual: bytes.len(),
+                expected: self.len,
+            }
+        })?;
         Ok(bytes.len())
     }
 

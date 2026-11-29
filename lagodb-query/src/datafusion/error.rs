@@ -6,7 +6,7 @@ use std::io;
 use arrow_schema::ArrowError;
 use datafusion::common::DataFusionError;
 use lagodb_arrow::ArrowConversionError;
-use lagodb_core::diag::{PgReportError, SqlStateError};
+use lagodb_core::diag::{ErrorChain, PgReportError, SqlStateError};
 use lagodb_core::expr::RuntimeValueStateError;
 use pgrx::prelude::PgSqlErrorCode;
 
@@ -23,33 +23,33 @@ const NATIVE_AVERAGE_OVERFLOW: &str = "Arithmetic Overflow in AvgAccumulator";
 pub enum QueryExecutionError {
     #[error("query execution limits must all be non-zero")]
     InvalidLimits,
-    #[error("failed to create current-thread query runtime: {0}")]
+    #[error("failed to create current-thread query runtime")]
     Runtime(#[source] io::Error),
-    #[error("failed to register a parallel transport descriptor: {0}")]
+    #[error("failed to register a parallel transport descriptor")]
     Transport(#[source] io::Error),
-    #[error("DataFusion query execution failed: {0}")]
+    #[error("DataFusion query execution failed")]
     DataFusion(#[from] DataFusionError),
-    #[error("table scan binding failed: {0}")]
+    #[error("table scan binding failed")]
     ScanBind(#[source] PgReportError),
-    #[error("table scan task planning failed: {0}")]
+    #[error("table scan task planning failed")]
     ScanPlan(#[source] PgReportError),
-    #[error("failed to initialize query runtime values: {0}")]
+    #[error("failed to initialize query runtime values")]
     RuntimeValues(#[source] RuntimeValueStateError),
     #[error("selected query plan has {scans} scans but {callbacks} callback tables")]
     ScanCallbackCount { scans: usize, callbacks: usize },
     #[error("DataFusion query output has {columns} columns and {rows} rows")]
     InvalidQueryOutput { columns: usize, rows: usize },
-    #[error("failed to convert the DataFusion result batch: {0}")]
+    #[error("failed to convert the DataFusion result batch")]
     OutputConversion(#[from] ArrowConversionError),
     #[error("bound table scan {scan} remained shared while closing execution")]
     BoundScanStillShared { scan: usize },
     #[error("query fragment is missing metadata for table scan {scan}")]
     MissingScanMetadata { scan: usize },
-    #[error("table scan release failed: {0}")]
+    #[error("table scan release failed")]
     ScanRelease(#[source] PgReportError),
-    #[error("parallel query host failed: {0}")]
+    #[error("parallel query host failed")]
     ParallelHost(#[source] PgReportError),
-    #[error("query initialization failed: {primary}; cleanup failure: {cleanup:?}")]
+    #[error("query initialization failed")]
     Initialization {
         #[source]
         primary: Box<QueryExecutionError>,
@@ -94,11 +94,14 @@ impl QueryExecutionError {
             Self::OutputConversion(error) => error.into(),
             Self::Initialization { primary, cleanup } => {
                 let cleanup = cleanup.map(|error| {
-                    format!("query initialization cleanup failed: {error}")
+                    format!(
+                        "Query initialization cleanup also failed: {}.",
+                        ErrorChain::new(&*error)
+                    )
                 });
                 (*primary)
                     .into_report()
-                    .contextualize("query initialization failed", cleanup)
+                    .with_context_detail("Query initialization failed.", cleanup)
             }
             error => PgReportError::from_domain_error(error),
         }

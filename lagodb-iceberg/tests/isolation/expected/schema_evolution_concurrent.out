@@ -13,7 +13,7 @@ step s2_swap_metadata:
     AND external.relid = target.relid;
 
 step s1_commit: COMMIT;
-ERROR:  Iceberg schema evolution conflict: PreconditionFailed => Cannot apply prepared schema update: current schema id changed from 0 to 1
+ERROR:  Iceberg schema evolution conflicts with the current table schema
 step s3_columns: 
   SELECT string_agg(attname, ',' ORDER BY attnum) AS cols
   FROM pg_attribute

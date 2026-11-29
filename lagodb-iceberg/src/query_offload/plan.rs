@@ -211,7 +211,7 @@ pub(super) struct BoundScan {
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum PlanError {
-    #[error("Iceberg scan plan-data primitive failed: {0}")]
+    #[error("Iceberg scan plan-data primitive failed")]
     PlanData(#[from] PlanDataError),
     #[error("Iceberg scan plan kind {found} is unsupported")]
     UnknownPlan { found: i32 },

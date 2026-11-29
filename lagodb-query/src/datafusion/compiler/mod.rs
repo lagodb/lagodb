@@ -18,7 +18,7 @@ pub(super) use plan::DataFusionPlanCompiler;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DataFusionPlanError {
-    #[error("DataFusion plan compilation failed: {0}")]
+    #[error("DataFusion plan compilation failed")]
     DataFusion(#[from] DataFusionError),
     #[error("query fragment references missing table scan {index}")]
     MissingScan { index: usize },

@@ -16,7 +16,7 @@ pub enum StorageProfileError {
     #[error("invalid object URI: {reason}")]
     InvalidObjectUri { reason: &'static str },
 
-    #[error("storage profile catalog access failed: {0}")]
+    #[error("failed to access the storage profile catalog")]
     Catalog(#[from] PgError),
 
     #[error(transparent)]
@@ -94,10 +94,20 @@ impl SqlStateError for StorageProfileError {
         }
     }
 
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Storage(error) => Some(error),
+            _ => None,
+        }
+    }
+
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
             Self::Catalog(error) => Ok(PgReportError::from_pg_error(error)
-                .contextualize("storage profile catalog access failed", None)),
+                .with_context_detail(
+                    "Failed to access the storage profile catalog.",
+                    None,
+                )),
             error => Err(error),
         }
     }

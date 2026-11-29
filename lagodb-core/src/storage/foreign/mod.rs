@@ -12,6 +12,8 @@ mod identity;
 mod manager;
 mod mapping;
 
+use std::borrow::Cow;
+
 use lagodb_storage::{StorageError, StorageErrorKind};
 use pgrx::prelude::PgSqlErrorCode;
 
@@ -40,6 +42,32 @@ impl SqlStateError for StorageError {
             | StorageErrorKind::ClosedHandle
             | StorageErrorKind::ExpiredCursor
             | StorageErrorKind::Conflict => PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+        }
+    }
+
+    /// A variant whose text is a complete statement is reported without the
+    /// category label its `Display` prefixes, which the SQLSTATE already
+    /// carries. A variant whose text is only a key, handle, operation or
+    /// operation phrase (`head object {key}`) keeps the label, which says
+    /// what failed.
+    fn pg_report_message(&self) -> Cow<'_, str> {
+        match self {
+            Self::Configuration { message }
+            | Self::ResourceExhausted { message }
+            | Self::Busy { message }
+            | Self::CacheFillAborted { message }
+            | Self::ExpiredCursor { message }
+            | Self::Conflict { message } => Cow::Borrowed(message),
+            Self::Protocol { context, .. } | Self::Cache { context, .. } => {
+                Cow::Borrowed(context)
+            }
+            Self::InvalidPath { .. }
+            | Self::NotFound { .. }
+            | Self::Unsupported { .. }
+            | Self::Backend { .. }
+            | Self::Io { .. }
+            | Self::ClosedHandle { .. }
+            | Self::Ambiguous { .. } => Cow::Owned(self.to_string()),
         }
     }
 }

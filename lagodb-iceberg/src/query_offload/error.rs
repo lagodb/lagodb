@@ -18,23 +18,23 @@ use super::plan::PlanError;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
-    #[error("invalid Iceberg table scan plan: {0}")]
+    #[error("invalid Iceberg table scan plan")]
     Plan(#[from] PlanError),
-    #[error("invalid Iceberg table scan estimate: {0}")]
+    #[error("invalid Iceberg table scan estimate")]
     Cost(#[from] ScanCostError),
-    #[error("failed to bind or plan Iceberg table scan: {0}")]
+    #[error(transparent)]
     Iceberg(#[from] IcebergError),
-    #[error("failed to bind or plan Iceberg table scan: {0}")]
-    Managed(#[source] Box<ManagedTableError>),
-    #[error("failed to plan or bind foreign Iceberg table scan: {0}")]
-    Foreign(#[source] Box<IcebergFdwError>),
-    #[error("failed to plan or bind Iceberg pruning predicate: {0}")]
+    #[error(transparent)]
+    Managed(Box<ManagedTableError>),
+    #[error(transparent)]
+    Foreign(Box<IcebergFdwError>),
+    #[error(transparent)]
     Filter(#[from] IcebergFilterError),
-    #[error("Iceberg scan data plane failed: {0}")]
+    #[error(transparent)]
     Scan(#[from] ScanError),
-    #[error("invalid shared query expression: {0}")]
+    #[error("invalid shared query expression")]
     Expression(#[from] ExpressionCodecError),
-    #[error("invalid runtime pruning predicate: {0}")]
+    #[error("invalid runtime pruning predicate")]
     RuntimePredicate(#[from] RuntimePredicateCodecError),
     #[error("table scan batch row limit {value} exceeds this platform")]
     BatchRowLimit { value: u64 },
@@ -88,32 +88,27 @@ impl SqlStateError for Error {
         }
     }
 
-    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
-        const BIND_OR_PLAN: &str = "failed to bind or plan Iceberg table scan";
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
         match self {
-            Self::Iceberg(error) => error
-                .try_into_pg_report()
-                .map(|report| report.contextualize(BIND_OR_PLAN, None))
-                .map_err(Self::Iceberg),
+            Self::Iceberg(error) => Some(error),
+            Self::Managed(error) => Some(error.as_ref()),
+            Self::Foreign(error) => Some(error.as_ref()),
+            Self::Filter(error) => Some(error),
+            Self::Scan(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        match self {
+            Self::Iceberg(error) => error.try_into_pg_report().map_err(Self::Iceberg),
             Self::Managed(error) => (*error)
                 .try_into_pg_report()
-                .map(|report| report.contextualize(BIND_OR_PLAN, None))
                 .map_err(|error| Self::Managed(Box::new(error))),
             Self::Foreign(error) => (*error)
                 .try_into_pg_report()
-                .map(|report| {
-                    report.contextualize(
-                        "failed to plan or bind foreign Iceberg table scan",
-                        None,
-                    )
-                })
                 .map_err(|error| Self::Foreign(Box::new(error))),
-            Self::Scan(error) => error
-                .try_into_pg_report()
-                .map(|report| {
-                    report.contextualize("Iceberg scan data plane failed", None)
-                })
-                .map_err(Self::Scan),
+            Self::Scan(error) => error.try_into_pg_report().map_err(Self::Scan),
             error => Err(error),
         }
     }

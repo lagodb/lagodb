@@ -4,31 +4,34 @@ use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 
-use crate::diag::{PgReportError, PgReportParts, PgReportableError, SqlStateError};
+use crate::diag::{
+    PgReportError, PgReportParts, PgReportSubject, PgReportableError,
+    ReportContextFrame, SqlStateError,
+};
 
 #[derive(Debug)]
 pub struct TableMaintenanceError(Box<TableMaintenanceErrorKind>);
 
 #[derive(Debug, Error)]
 enum TableMaintenanceErrorKind {
-    #[error("table-maintenance provider {provider:?} failed: {source}")]
+    #[error("table-maintenance provider callback failed")]
     ProviderRuntime {
         provider: &'static CStr,
         #[source]
         source: Box<TableMaintenanceError>,
     },
 
-    #[error("table-maintenance provider error: {source}")]
+    #[error("table-maintenance provider failed")]
     Provider {
         sqlerrcode: PgSqlErrorCode,
         #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        source: Box<dyn SqlStateError>,
     },
 
     #[error("table-maintenance framework error: {message}")]
     Framework { message: String },
 
-    #[error("table-maintenance internal error: {source}")]
+    #[error("table-maintenance framework failed")]
     Internal {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -134,6 +137,10 @@ impl SqlStateError for TableMaintenanceError {
             }
         }
     }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        Ok(self.report_parts().into_pg_report_error())
+    }
 }
 
 impl From<PgReportError> for TableMaintenanceError {
@@ -145,12 +152,47 @@ impl From<PgReportError> for TableMaintenanceError {
 }
 
 impl PgReportableError for TableMaintenanceError {
+    fn report_subject(&self) -> PgReportSubject<'_> {
+        match &*self.0 {
+            TableMaintenanceErrorKind::ProviderRuntime { source, .. } => {
+                PgReportSubject::Nested(source.as_ref())
+            }
+            TableMaintenanceErrorKind::Provider { source, .. } => {
+                PgReportSubject::Domain(source.as_ref())
+            }
+            TableMaintenanceErrorKind::Framework { message } => {
+                PgReportSubject::Message(message)
+            }
+            TableMaintenanceErrorKind::Internal { .. } => {
+                PgReportSubject::Error(self)
+            }
+            TableMaintenanceErrorKind::PgReport { report } => {
+                PgReportSubject::Message(&report.message)
+            }
+        }
+    }
+
     fn append_nested_report_extras(
         &self,
         details: &mut Vec<String>,
         hints: &mut Vec<String>,
     ) {
         self.append_pg_report_extras(details, hints);
+    }
+
+    fn append_report_context(&self, details: &mut Vec<String>) {
+        if let TableMaintenanceErrorKind::ProviderRuntime { provider, source } =
+            &*self.0
+        {
+            source.append_report_context(details);
+            details.push(
+                ReportContextFrame::table_maintenance(
+                    provider,
+                    "running table maintenance",
+                )
+                .into_detail(),
+            );
+        }
     }
 }
 

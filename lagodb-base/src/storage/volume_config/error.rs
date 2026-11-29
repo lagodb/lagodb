@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use lagodb_core::diag::{PgError, SqlStateError, error_source_chain_detail};
+use lagodb_core::diag::{ErrorChain, PgError, PgReportError, SqlStateError};
 use lagodb_core::storage::volume::StorageVolumeId;
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
@@ -152,10 +152,7 @@ impl StorageVolumeError {
     }
 
     pub(crate) fn diagnostic_message(&self) -> String {
-        match error_source_chain_detail(self) {
-            Some(detail) => format!("{self}\n{detail}"),
-            None => self.to_string(),
-        }
+        format!("{:#}", ErrorChain::new(self))
     }
 }
 
@@ -191,6 +188,13 @@ impl SqlStateError for StorageVolumeError {
             | Self::BackendConfig(_) => {
                 PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE
             }
+        }
+    }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        match self {
+            Self::Catalog(error) => Ok(PgReportError::from_pg_error(error)),
+            error => Err(error),
         }
     }
 }

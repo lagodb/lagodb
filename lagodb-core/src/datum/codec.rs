@@ -340,13 +340,13 @@ impl Cell {
             ScalarKind::Bool => match self {
                 Cell::Bool(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Char => match self {
                 Cell::I8(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Int2 | ScalarKind::Int4 | ScalarKind::Int8 => unsafe {
@@ -355,19 +355,19 @@ impl Cell {
             ScalarKind::Float4 => match self {
                 Cell::F32(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Float8 => match self {
                 Cell::F64(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Numeric => match self {
                 Cell::Numeric(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Text | ScalarKind::Varchar | ScalarKind::Bpchar => unsafe {
@@ -380,47 +380,47 @@ impl Cell {
             ScalarKind::Date => match self {
                 Cell::Date(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Time => match self {
                 Cell::Time(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Timestamp => match self {
                 Cell::Timestamp(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Timestamptz => match self {
                 Cell::Timestamptz(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Interval => match self {
                 Cell::Interval(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Bytea => match self {
                 Cell::Bytea(value) => value
                     .as_ref()
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 Cell::ByteaView(view) => unsafe { view.as_slice() }
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Uuid => match self {
                 Cell::Uuid(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
         }
@@ -435,32 +435,32 @@ impl Cell {
             ScalarKind::Int2 => match self {
                 Cell::I16(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 Cell::I32(value) => i16::try_from(value)
                     .map_err(|_| DatumConversionError::out_of_range(target))?
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Int4 => match self {
                 Cell::I16(value) => (value as i32)
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 Cell::I32(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             ScalarKind::Int8 => match self {
                 Cell::I16(value) => (value as i64)
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 Cell::I32(value) => (value as i64)
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 Cell::I64(value) => value
                     .into_datum()
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 _ => Err(DatumConversionError::incompatible(target)),
             },
             _ => Err(DatumConversionError::incompatible(target)),
@@ -501,7 +501,7 @@ impl Cell {
             pg_sys::JSONBOID => match self {
                 Cell::Jsonb(value) => unsafe { value.to_datum_checked() }
                     .map_err(DatumConversionError::from)?
-                    .ok_or(DatumConversionError::invalid_input(target)),
+                    .ok_or_else(|| DatumConversionError::invalid_input(target)),
                 Cell::String(value) => unsafe {
                     Cell::String(value).into_json_text_datum(target)
                 },
@@ -529,7 +529,7 @@ impl Cell {
             pg_sys::JSONBOID => unsafe { JsonbValue::input_from_cstr(text.as_ptr()) },
             _ => return Err(DatumConversionError::incompatible(target)),
         };
-        result.ok_or(DatumConversionError::invalid_input(target))
+        result.ok_or_else(|| DatumConversionError::invalid_input(target))
     }
 
     unsafe fn into_array_datum(

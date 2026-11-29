@@ -14,12 +14,15 @@
 //! third-party errors need adaptation, keep that inside meaningful Iceberg
 //! object methods returning [`IcebergResult<T>`].
 
+use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::io;
+use std::iter;
+use std::sync::Arc;
 
 use iceberg_lite::catalog::rest::{RestError, RestErrorKind};
 use iceberg_lite::{Error as IcebergLiteError, ErrorKind as IcebergLiteErrorKind};
-use lagodb_core::diag::{PgError, PgReportError, SqlStateError};
+use lagodb_core::diag::{ErrorChain, PgError, PgReportError, SqlStateError};
 use lagodb_storage::{StorageError, StorageErrorKind};
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
@@ -40,7 +43,7 @@ pub enum IcebergError {
     #[error("cannot find Iceberg scan task metadata for deletion target {path}")]
     MutationTaskNotFound { path: String },
 
-    #[error("storage error: {0}")]
+    #[error(transparent)]
     StorageError(#[from] StorageError),
 
     /// A captured PostgreSQL report. Boundary conversions take it back out
@@ -60,25 +63,25 @@ pub enum IcebergError {
     #[error("column '{0}' data type is not supported")]
     UnsupportedColumnType(String),
 
-    #[error("uuid error: {0}")]
+    #[error(transparent)]
     UuidConversionError(#[from] uuid::Error),
 
-    #[error("iceberg error: {0}")]
+    #[error(transparent)]
     IcebergLiteError(#[from] IcebergLiteError),
 
-    #[error("Iceberg schema evolution conflict: {source}")]
+    #[error("Iceberg schema evolution conflicts with the current table schema")]
     SchemaEvolutionConflict {
         #[source]
         source: IcebergLiteError,
     },
 
-    #[error("arrow error: {0}")]
+    #[error(transparent)]
     ArrowError(#[from] arrow_schema::ArrowError),
 
     #[error("arrow type mismatch: expected {0}")]
     ArrowTypeMismatch(String),
 
-    #[error("binary codec error: {0}")]
+    #[error(transparent)]
     BinaryCodecError(#[from] bincode::Error),
 
     /// Iceberg integration-internal invariant violation. Used for branches
@@ -92,7 +95,7 @@ pub enum IcebergError {
     #[error("invariant violation in iceberg: {0}")]
     InvariantViolated(&'static str),
 
-    #[error("feature not yet implemented: {0}")]
+    #[error("{0}")]
     NotImplemented(&'static str),
 }
 
@@ -155,6 +158,41 @@ impl SqlStateError for IcebergError {
         }
     }
 
+    fn pg_report_message(&self) -> Cow<'_, str> {
+        match self {
+            Self::StorageError(error) => error.pg_report_message(),
+            Self::ArrowConversion(error) => error.pg_report_message(),
+            Self::Postgres(error) => Cow::Borrowed(error.message()),
+            Self::UuidConversionError(error) => Cow::Owned(error.to_string()),
+            Self::IcebergLiteError(error) => match Self::storage_bridge(error) {
+                Some(storage) => storage.pg_report_message(),
+                None => Cow::Borrowed(error.message()),
+            },
+            Self::ArrowError(error) => Cow::Owned(error.to_string()),
+            Self::BinaryCodecError(error) => Cow::Owned(error.to_string()),
+            error => Cow::Owned(error.to_string()),
+        }
+    }
+
+    fn append_pg_report_details(&self, details: &mut Vec<String>) {
+        match self {
+            Self::StorageError(error) => error.append_pg_report_details(details),
+            Self::ArrowConversion(error) => error.append_pg_report_details(details),
+            Self::Postgres(_) => {}
+            Self::IcebergLiteError(error) => match Self::storage_bridge(error) {
+                Some(storage) => storage.append_pg_report_details(details),
+                None => details.extend(Self::iceberg_lite_lines(error)),
+            },
+            Self::SchemaEvolutionConflict { source } => {
+                details.extend(Self::iceberg_lite_lines(source))
+            }
+            Self::UuidConversionError(_)
+            | Self::ArrowError(_)
+            | Self::BinaryCodecError(_) => {}
+            error => error.append_untyped_pg_report_details(details),
+        }
+    }
+
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
             Self::Postgres(error) => Ok(error),
@@ -184,14 +222,66 @@ impl IcebergError {
     pub fn schema_evolution_conflict(source: IcebergLiteError) -> Self {
         Self::SchemaEvolutionConflict { source }
     }
+
+    /// The storage failure an outermost [`storage_error_to_iceberg_lite`]
+    /// layer carries, which reports as that error would on its own.
+    fn storage_bridge(error: &IcebergLiteError) -> Option<&StorageError> {
+        if !error.message().is_empty() {
+            return None;
+        }
+        StdError::source(error)?.downcast_ref::<StorageError>()
+    }
+
+    /// The report lines of an iceberg-lite error chain, outermost first: each
+    /// layer's `Display`.
+    ///
+    /// iceberg-lite keeps a layer's kind and context only in its `Display`,
+    /// and that `Display` ends with `, source: {source}`, so each line already
+    /// holds every line after it. Two iceberg-lite layers over a storage
+    /// profile error report the profile text three times:
+    ///
+    /// ```text
+    /// Unexpected => Failed to load manifest list in cache, source: DataInvalid => failed to resolve ..., source: storage profile ... is ambiguous ...
+    /// DataInvalid => failed to resolve ..., source: storage profile ... is ambiguous ...
+    /// storage profile ... is ambiguous ...
+    /// ```
+    ///
+    /// The repetition is accepted: iceberg-lite is not changed here, its
+    /// context has no getter, and dropping the layers its `Display` embeds
+    /// would make these lines depend on that upstream format, so a later
+    /// release that stops embedding the source would silently lose causes.
+    /// The one layer left out is [`storage_error_to_iceberg_lite`]'s, whose
+    /// empty message marks a bridge to the `StorageError` that follows it. Its
+    /// object cache hands a failed load to every waiter as a shared
+    /// `Arc<Error>`, which wraps the same layer.
+    fn iceberg_lite_lines(error: &IcebergLiteError) -> impl Iterator<Item = String> {
+        let error: &(dyn StdError + 'static) = error;
+        iter::once(error)
+            .chain(ErrorChain::causes(error))
+            .filter(|layer| {
+                let iceberg =
+                    layer.downcast_ref::<IcebergLiteError>().or_else(|| {
+                        layer
+                            .downcast_ref::<Arc<IcebergLiteError>>()
+                            .map(Arc::as_ref)
+                    });
+                iceberg.is_none_or(|iceberg| !iceberg.message().is_empty())
+            })
+            .map(ToString::to_string)
+    }
 }
 
+/// Carry a storage failure through iceberg-lite's error type.
+///
+/// The layer adds no message of its own: the `StorageError` source supplies
+/// the text and stays typed for SQLSTATE mapping, so repeating its `Display`
+/// as the message would report it twice.
 pub(crate) fn storage_error_to_iceberg_lite(error: StorageError) -> IcebergLiteError {
     let kind = match error.kind() {
         StorageErrorKind::Unsupported => IcebergLiteErrorKind::FeatureUnsupported,
         _ => IcebergLiteErrorKind::IoError,
     };
-    IcebergLiteError::new(kind, error.to_string()).with_source(error)
+    IcebergLiteError::new(kind, String::new()).with_source(error)
 }
 
 fn storage_sql_error_code(error: &StorageError) -> PgSqlErrorCode {

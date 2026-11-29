@@ -34,11 +34,8 @@ pub(crate) enum ManagedTableError {
     #[error(transparent)]
     MetadataCatalog(#[from] MetadataCatalogError),
 
-    #[error("Iceberg VACUUM failed: {source}")]
-    Vacuum {
-        #[source]
-        source: IcebergVacuumError,
-    },
+    #[error(transparent)]
+    Vacuum { source: IcebergVacuumError },
 
     #[error("managed transaction error: {0}")]
     ManagedTransaction(String),
@@ -54,16 +51,16 @@ pub(crate) enum ManagedTableError {
     #[error("cannot commit truncate: Iceberg metadata changed after TRUNCATE")]
     TruncateCommitConflict { relid: pg_sys::Oid },
 
-    #[error("tablespace storage error: {0}")]
+    #[error(transparent)]
     TablespaceStorageError(#[from] TablespaceStorageError),
 
-    #[error("table option error: {0}")]
+    #[error(transparent)]
     TableOptionError(#[from] TableOptionError),
 
-    #[error("maintenance error: {0}")]
+    #[error(transparent)]
     ObjectCleanupError(#[from] ObjectCleanupError),
 
-    #[error("failed to schedule Iceberg automatic maintenance: {source}")]
+    #[error("failed to schedule Iceberg automatic maintenance")]
     AutomaticMaintenanceNotification {
         #[source]
         source: WorkerNotificationError,
@@ -140,6 +137,19 @@ impl SqlStateError for ManagedTableError {
         }
     }
 
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Iceberg(error) => Some(error),
+            Self::Filter(error) => Some(error),
+            Self::MetadataCatalog(error) => Some(error),
+            Self::Vacuum { source } => Some(source),
+            Self::TablespaceStorageError(error) => Some(error),
+            Self::TableOptionError(error) => Some(error),
+            Self::ObjectCleanupError(error) => Some(error),
+            _ => None,
+        }
+    }
+
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
             Self::Iceberg(error) => error.try_into_pg_report().map_err(Self::Iceberg),
@@ -148,16 +158,13 @@ impl SqlStateError for ManagedTableError {
             }
             Self::TablespaceStorageError(error) => error
                 .try_into_pg_report()
-                .map(|report| report.contextualize("tablespace storage error", None))
                 .map_err(Self::TablespaceStorageError),
-            Self::TableOptionError(error) => error
-                .try_into_pg_report()
-                .map(|report| report.contextualize("table option error", None))
-                .map_err(Self::TableOptionError),
-            Self::ObjectCleanupError(error) => error
-                .try_into_pg_report()
-                .map(|report| report.contextualize("maintenance error", None))
-                .map_err(Self::ObjectCleanupError),
+            Self::TableOptionError(error) => {
+                error.try_into_pg_report().map_err(Self::TableOptionError)
+            }
+            Self::ObjectCleanupError(error) => {
+                error.try_into_pg_report().map_err(Self::ObjectCleanupError)
+            }
             error => Err(error),
         }
     }

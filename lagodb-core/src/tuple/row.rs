@@ -95,9 +95,7 @@ impl Row {
         let datums = slot.datums();
         let natts = datums.len();
         if codec.len() != natts {
-            return Err(DatumConversionError::IncompatibleType {
-                target: pg_sys::InvalidOid,
-            });
+            return Err(DatumConversionError::LayoutMismatch);
         }
         let mut row = Self::with_width(natts);
         let (values, nulls) = datums.raw_parts();

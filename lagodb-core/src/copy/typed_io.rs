@@ -9,6 +9,7 @@ use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
 use crate::datum::SoftErrorContext;
+use crate::diag::{PgReportParts, SqlStateError};
 use crate::tuple::TupleSlotRow;
 
 use super::{CopyColumn, CopyColumnLayout, CopyError};
@@ -26,18 +27,17 @@ pub struct CopyRowRejection {
 }
 
 impl CopyRowRejection {
-    pub fn new(message: impl Into<String>) -> Self {
+    /// Project a row error as a PostgreSQL report would, flattened into the
+    /// single message COPY passes to `errmsg`.
+    pub fn from_domain_error(error: &dyn SqlStateError) -> Self {
+        let parts = PgReportParts::from_domain_error(error);
+        let sql_error_code = parts.sqlerrcode;
         Self {
-            message: message.into(),
-            sql_error_code: PgSqlErrorCode::ERRCODE_INVALID_TEXT_REPRESENTATION,
+            message: parts.into_message_line(),
+            sql_error_code,
             column_index: None,
             location: None,
         }
-    }
-
-    pub fn with_sql_error_code(mut self, sql_error_code: PgSqlErrorCode) -> Self {
-        self.sql_error_code = sql_error_code;
-        self
     }
 
     pub fn with_column_index(mut self, column_index: usize) -> Self {

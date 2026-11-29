@@ -140,7 +140,9 @@ where
         match error {
             FilterDataError::PlanData(error) => error.into(),
             FilterDataError::Provider(error) => ForeignScanError::provider(error),
-            FilterDataError::Expression(error) => ForeignScanError::framework(error),
+            FilterDataError::Expression(error) => {
+                ForeignScanError::private_codec(error)
+            }
             FilterDataError::Invalid(error) => ForeignScanError::framework(error),
         }
     }

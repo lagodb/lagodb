@@ -1,9 +1,8 @@
 //! PostgreSQL SQL adapters and worker entry point for physical maintenance.
 
-use lagodb_core::diag::{PgReportError, ReportableError, SqlStateError};
+use lagodb_core::diag::{PgReportError, ReportableError};
 use lagodb_core::object_cleanup::{
-    ObjectCleanupError, ObjectCleanupItemId, ObjectCleanupQueue,
-    run_object_cleanup_worker,
+    ObjectCleanupItemId, ObjectCleanupQueue, run_object_cleanup_worker,
 };
 use lagodb_core::table_maintenance::TableMaintenanceRouter;
 use pgrx::PgRelation;
@@ -11,29 +10,6 @@ use pgrx::datum::{Internal, Uuid};
 use pgrx::prelude::*;
 
 use crate::ensure_runtime_preloaded;
-
-#[derive(Debug, thiserror::Error)]
-enum MaintenanceSqlError {
-    #[error("failed to retry maintenance item: {source}")]
-    RetryItem {
-        #[source]
-        source: ObjectCleanupError,
-    },
-}
-
-impl SqlStateError for MaintenanceSqlError {
-    fn sql_error_code(&self) -> PgSqlErrorCode {
-        match self {
-            Self::RetryItem { source } => source.sql_error_code(),
-        }
-    }
-}
-
-impl MaintenanceSqlError {
-    fn report(self) -> ! {
-        PgReportError::from_domain_error(self).report()
-    }
-}
 
 #[pg_schema]
 mod lagodb {
@@ -117,7 +93,7 @@ mod lagodb {
         ObjectCleanupQueue::retry_failed(ObjectCleanupItemId::from_pg_uuid(
             target_item_id,
         ))
-        .map_err(|source| MaintenanceSqlError::RetryItem { source })
-        .unwrap_or_else(|error| error.report())
+        .map_err(PgReportError::from_domain_error)
+        .report_unwrap()
     }
 }

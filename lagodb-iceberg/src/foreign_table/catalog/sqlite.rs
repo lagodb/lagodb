@@ -14,7 +14,7 @@
 //!
 //! Connection ownership and FD budgeting were reviewed on 2026-10-14. Keep
 //! iceberg-lite's existing RAII chain: SqliteCatalog owns an Arc to its inner
-//! state, whose Mutex<Connection> closes through rusqlite when the last owner
+//! state, whose `Mutex<Connection>` closes through rusqlite when the last owner
 //! drops. PreparedSqliteCommit retains the same catalog until publication or
 //! drop. SQLite owns its database, journal and WAL resources; an additional PG
 //! owner is not needed to release them.

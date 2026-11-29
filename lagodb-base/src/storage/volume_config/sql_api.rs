@@ -36,6 +36,25 @@ impl SqlStateError for StorageVolumeSqlError {
             Self::Runtime(error) => error.sql_error_code(),
         }
     }
+
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Domain(error) => Some(error),
+            Self::Retirement(error) => Some(error),
+            Self::Runtime(error) => Some(error),
+            Self::RequiresSuperuser => None,
+        }
+    }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        match self {
+            Self::Domain(error) => error.try_into_pg_report().map_err(Self::Domain),
+            Self::Retirement(error) => {
+                error.try_into_pg_report().map_err(Self::Retirement)
+            }
+            error => Err(error),
+        }
+    }
 }
 
 impl StorageVolumeSqlError {

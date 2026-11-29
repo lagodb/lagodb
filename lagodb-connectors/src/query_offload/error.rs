@@ -16,11 +16,11 @@ pub(super) enum Error {
     Connector(#[from] ConnectorError),
     #[error("Parquet table scan projection kind {found} is unsupported")]
     UnknownProjection { found: i32 },
-    #[error("invalid Parquet table scan estimate: {0}")]
+    #[error("invalid Parquet table scan estimate")]
     Cost(#[from] ScanCostError),
-    #[error("invalid shared query expression: {0}")]
+    #[error("invalid shared query expression")]
     Expression(#[from] ExpressionCodecError),
-    #[error("invalid runtime pruning predicate: {0}")]
+    #[error("invalid runtime pruning predicate")]
     RuntimePredicate(#[from] RuntimePredicateCodecError),
     #[error("invalid Parquet worker payload: {0}")]
     WorkerPayload(Box<str>),
@@ -72,12 +72,18 @@ impl SqlStateError for Error {
         }
     }
 
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Connector(error) => Some(error),
+            _ => None,
+        }
+    }
+
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
-            Self::Connector(error) => error
-                .try_into_pg_report()
-                .map(|report| report.contextualize("Parquet table scan failed", None))
-                .map_err(Self::Connector),
+            Self::Connector(error) => {
+                error.try_into_pg_report().map_err(Self::Connector)
+            }
             error => Err(error),
         }
     }

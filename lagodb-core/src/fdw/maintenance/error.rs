@@ -8,7 +8,10 @@ use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 
-use crate::diag::{PgReportError, PgReportParts, PgReportableError, SqlStateError};
+use crate::diag::{
+    PgReportError, PgReportParts, PgReportSubject, PgReportableError,
+    ReportContextFrame, SqlStateError,
+};
 
 use super::super::provider::ForeignDataWrapper;
 
@@ -21,11 +24,11 @@ pub enum ForeignTableMaintenancePhase {
 }
 
 impl ForeignTableMaintenancePhase {
-    const fn as_str(self) -> &'static str {
+    const fn activity(self) -> &'static str {
         match self {
-            Self::Analyze => "AnalyzeForeignTable",
-            Self::AcquireSampleRows => "AcquireSampleRowsFunc",
-            Self::Truncate => "ExecForeignTruncate",
+            Self::Analyze => "preparing to analyze a foreign table",
+            Self::AcquireSampleRows => "sampling rows for ANALYZE",
+            Self::Truncate => "truncating a foreign table",
         }
     }
 }
@@ -35,18 +38,18 @@ pub struct ForeignTableMaintenanceError(Box<ForeignTableMaintenanceErrorKind>);
 
 #[derive(Debug, Error)]
 enum ForeignTableMaintenanceErrorKind {
-    #[error("FDW {provider:?} {phase} callback failed: {source}", phase = phase.as_str())]
+    #[error("foreign-data wrapper maintenance callback failed")]
     Callback {
         provider: &'static CStr,
         phase: ForeignTableMaintenancePhase,
         #[source]
         source: Box<ForeignTableMaintenanceError>,
     },
-    #[error("FDW provider maintenance error: {source}")]
+    #[error("foreign-data wrapper provider failed during table maintenance")]
     Provider {
         sqlerrcode: PgSqlErrorCode,
         #[source]
-        source: Box<dyn StdError + Send + Sync>,
+        source: Box<dyn SqlStateError>,
     },
     #[error("{message}")]
     Framework {
@@ -158,6 +161,10 @@ impl SqlStateError for ForeignTableMaintenanceError {
             }
         }
     }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        Ok(self.report_parts().into_pg_report_error())
+    }
 }
 
 impl From<PgReportError> for ForeignTableMaintenanceError {
@@ -169,12 +176,44 @@ impl From<PgReportError> for ForeignTableMaintenanceError {
 }
 
 impl PgReportableError for ForeignTableMaintenanceError {
+    fn report_subject(&self) -> PgReportSubject<'_> {
+        match &*self.0 {
+            ForeignTableMaintenanceErrorKind::Callback { source, .. } => {
+                PgReportSubject::Nested(source.as_ref())
+            }
+            ForeignTableMaintenanceErrorKind::Provider { source, .. } => {
+                PgReportSubject::Domain(source.as_ref())
+            }
+            ForeignTableMaintenanceErrorKind::Framework { message, .. } => {
+                PgReportSubject::Message(message)
+            }
+            ForeignTableMaintenanceErrorKind::PgReport { report } => {
+                PgReportSubject::Message(&report.message)
+            }
+        }
+    }
+
     fn append_nested_report_extras(
         &self,
         details: &mut Vec<String>,
         hints: &mut Vec<String>,
     ) {
         self.append_pg_report_extras(details, hints);
+    }
+
+    fn append_report_context(&self, details: &mut Vec<String>) {
+        if let ForeignTableMaintenanceErrorKind::Callback {
+            provider,
+            phase,
+            source,
+        } = &*self.0
+        {
+            source.append_report_context(details);
+            details.push(
+                ReportContextFrame::foreign_data_wrapper(provider, phase.activity())
+                    .into_detail(),
+            );
+        }
     }
 }
 

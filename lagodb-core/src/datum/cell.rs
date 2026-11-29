@@ -146,7 +146,7 @@ impl Cell {
                 Some(Cell::Jsonb(unsafe { JsonbValue::from_datum(datum) }))
             }
             _ => unsafe { Self::from_standard_datum(datum, typoid) }
-                .ok_or(DatumConversionError::InvalidInput { target: typoid })
+                .ok_or_else(|| DatumConversionError::invalid_input(typoid))
                 .map(Some)?,
         };
         Ok(cell)

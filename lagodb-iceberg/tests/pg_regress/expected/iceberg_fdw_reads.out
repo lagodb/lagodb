@@ -332,9 +332,8 @@ iceberg_fixture_provisioned: cached-plan
 DO $$ BEGIN RAISE EXCEPTION 'Regression fixture command failed'; END $$;
 \endif
 EXECUTE iceberg_stale_read;
-ERROR:  FDW "lagodb_iceberg" BeginForeignScan callback failed: FDW provider error: the Iceberg table generation or schema changed after planning
-DETAIL:  FDW provider error: the Iceberg table generation or schema changed after planning
-the Iceberg table generation or schema changed after planning
+ERROR:  the Iceberg table generation or schema changed after planning
+DETAIL:  Foreign-data wrapper "lagodb_iceberg" failed while starting a scan.
 DEALLOCATE iceberg_stale_read;
 -- IMPORT ALL/EXCEPT and inferred local columns exercise foreign DDL binding.
 CREATE SCHEMA iceberg_fdw_read_import;
@@ -404,12 +403,11 @@ OPTIONS (
     secret_access_key :'regress_s3_secret_access_key'
 );
 SELECT * FROM iceberg_fdw_read.fallback_main;
-ERROR:  FDW "lagodb_iceberg" IterateForeignScan callback failed: FDW provider error: iceberg error: Unexpected => Failed to load manifest list in cache, source: DataInvalid => failed to resolve PostgreSQL storage server, source: storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
-DETAIL:  FDW provider error: iceberg error: Unexpected => Failed to load manifest list in cache, source: DataInvalid => failed to resolve PostgreSQL storage server, source: storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
-iceberg error: Unexpected => Failed to load manifest list in cache, source: DataInvalid => failed to resolve PostgreSQL storage server, source: storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
-Unexpected => Failed to load manifest list in cache, source: DataInvalid => failed to resolve PostgreSQL storage server, source: storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
+ERROR:  Failed to load manifest list in cache
+DETAIL:  Unexpected => Failed to load manifest list in cache, source: DataInvalid => failed to resolve PostgreSQL storage server, source: storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
 DataInvalid => failed to resolve PostgreSQL storage server, source: storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
 storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
+Foreign-data wrapper "lagodb_iceberg" failed while reading a row.
 -- Nested JSONB schema binding and direct FDW materialization.
 SET lagodb.customscan_mode = 'off';
 SET lagodb.query_offload_mode = 'off';
@@ -569,11 +567,11 @@ OPTIONS (
 );
 \set VERBOSITY terse
 SELECT value FROM iceberg_fdw_read.invalid_string;
-ERROR:  FDW "lagodb_iceberg" IterateForeignScan callback failed: FDW provider error: JSONB conversion error: JSONB strings cannot contain a NUL byte
+ERROR:  JSONB strings cannot contain a NUL byte
 \echo :LAST_ERROR_SQLSTATE
 22P05
 UPDATE iceberg_fdw_read.invalid_string SET id = id;
-ERROR:  FDW "lagodb_iceberg" IterateForeignScan callback failed: FDW provider error: JSONB conversion error: JSONB strings cannot contain a NUL byte
+ERROR:  JSONB strings cannot contain a NUL byte
 \echo :LAST_ERROR_SQLSTATE
 22P05
 \set VERBOSITY default

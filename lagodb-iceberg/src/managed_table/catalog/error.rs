@@ -19,18 +19,18 @@ pub enum MetadataCatalogOperation {
 impl Display for MetadataCatalogOperation {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Access => f.write_str("access"),
-            Self::Insert => f.write_str("insert"),
-            Self::Read => f.write_str("read"),
-            Self::Update => f.write_str("update"),
-            Self::Delete => f.write_str("delete"),
+            Self::Access => f.write_str("access iceberg.iceberg_metadata"),
+            Self::Insert => f.write_str("insert into iceberg.iceberg_metadata"),
+            Self::Read => f.write_str("read iceberg.iceberg_metadata"),
+            Self::Update => f.write_str("update iceberg.iceberg_metadata"),
+            Self::Delete => f.write_str("delete from iceberg.iceberg_metadata"),
         }
     }
 }
 
 #[derive(Error, Debug)]
 pub enum MetadataCatalogError {
-    #[error("failed to {operation} iceberg.iceberg_metadata catalog: {source}")]
+    #[error("failed to {operation}")]
     Operation {
         operation: MetadataCatalogOperation,
         #[source]
@@ -60,10 +60,8 @@ impl SqlStateError for MetadataCatalogError {
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
             Self::Operation { operation, source } => {
-                Ok(PgReportError::from_pg_error(source).contextualize(
-                    format_args!(
-                        "failed to {operation} iceberg.iceberg_metadata catalog"
-                    ),
+                Ok(PgReportError::from_pg_error(source).with_context_detail(
+                    format_args!("Failed to {operation}."),
                     None,
                 ))
             }

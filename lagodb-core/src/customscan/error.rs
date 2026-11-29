@@ -5,11 +5,14 @@ use std::ffi::CString;
 use std::fmt::Display;
 
 use pgrx::pg_sys::panic::ErrorReport;
-use pgrx::prelude::PgSqlErrorCode;
+use pgrx::prelude::{PgLogLevel, PgSqlErrorCode};
 use thiserror::Error;
 
 use crate::customscan::plan_data::EnvelopeError;
-use crate::diag::{PgReportError, PgReportParts, PgReportableError, SqlStateError};
+use crate::diag::{
+    PgReportError, PgReportParts, PgReportSubject, PgReportableError,
+    ReportContextFrame, SqlStateError,
+};
 use crate::plan_data::PlanDataError;
 
 /// Executor callback phase; only trampolines attach this via
@@ -20,6 +23,7 @@ pub(crate) enum CustomScanPhase {
     Start,
     ReScan,
     NextSlot,
+    End,
     EstimateDsm,
     InitializeDsm,
     ReInitializeDsm,
@@ -28,18 +32,18 @@ pub(crate) enum CustomScanPhase {
 }
 
 impl CustomScanPhase {
-    #[inline]
-    pub fn as_str(self) -> &'static str {
+    const fn activity(self) -> &'static str {
         match self {
-            Self::Begin => "BeginCustomScan",
-            Self::Start => "ExecCustomScan start",
-            Self::ReScan => "ReScanCustomScan",
-            Self::NextSlot => "ExecCustomScan access",
-            Self::EstimateDsm => "EstimateDSMCustomScan",
-            Self::InitializeDsm => "InitializeDSMCustomScan",
-            Self::ReInitializeDsm => "ReInitializeDSMCustomScan",
-            Self::InitializeWorker => "InitializeWorkerCustomScan",
-            Self::Shutdown => "ShutdownCustomScan",
+            Self::Begin => "starting a custom scan",
+            Self::Start => "starting custom scan execution",
+            Self::ReScan => "rescanning",
+            Self::NextSlot => "reading a row",
+            Self::End => "ending a custom scan",
+            Self::EstimateDsm => "estimating parallel scan state",
+            Self::InitializeDsm => "initializing parallel scan state",
+            Self::ReInitializeDsm => "reinitializing parallel scan state",
+            Self::InitializeWorker => "initializing a parallel scan worker",
+            Self::Shutdown => "shutting down a parallel scan",
         }
     }
 }
@@ -54,7 +58,7 @@ pub struct CustomScanError(Box<CustomScanErrorKind>);
 #[derive(Debug, Error)]
 enum CustomScanErrorKind {
     /// Context attached exactly once by the PostgreSQL FFI trampoline.
-    #[error("customscan {:?} {} callback failed: {source}", provider, phase.as_str())]
+    #[error("custom scan callback failed")]
     Callback {
         provider: &'static CStr,
         phase: CustomScanPhase,
@@ -63,15 +67,15 @@ enum CustomScanErrorKind {
     },
 
     /// Provider-originated error with an explicit SQLSTATE.
-    #[error("customscan provider error: {source}")]
+    #[error("custom scan provider failed")]
     Provider {
         sqlerrcode: PgSqlErrorCode,
         #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        source: Box<dyn SqlStateError>,
     },
 
     /// Framework/custom_private codec failure (not a provider domain error).
-    #[error("customscan custom_private codec error: {source}")]
+    #[error("custom scan plan data is invalid")]
     Codec {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -80,7 +84,7 @@ enum CustomScanErrorKind {
     #[error("{message}")]
     Framework { message: String },
 
-    #[error("customscan internal error: {source}")]
+    #[error("custom scan framework failed")]
     Internal {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -189,6 +193,10 @@ impl CustomScanError {
         PgReportError::raise(ErrorReport::from(self))
     }
 
+    pub(crate) fn report_warning(self) {
+        ErrorReport::from(self).report(PgLogLevel::WARNING);
+    }
+
     /// Preserve the CustomScan-specific message, DETAIL, and HINT mapping for
     /// a runtime-routed planning callback.
     pub(crate) fn into_report_error(self) -> PgReportError {
@@ -220,6 +228,10 @@ impl SqlStateError for CustomScanError {
             CustomScanErrorKind::PgReport { report } => report.sqlerrcode,
         }
     }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        Ok(self.report_parts().into_pg_report_error())
+    }
 }
 
 impl From<PlanDataError> for CustomScanError {
@@ -245,12 +257,46 @@ impl From<super::plan_data::custom_exprs::PgExpressionSectionsError>
 }
 
 impl PgReportableError for CustomScanError {
+    fn report_subject(&self) -> PgReportSubject<'_> {
+        match &*self.0 {
+            CustomScanErrorKind::Callback { source, .. } => {
+                PgReportSubject::Nested(source.as_ref())
+            }
+            CustomScanErrorKind::Provider { source, .. } => {
+                PgReportSubject::Domain(source.as_ref())
+            }
+            CustomScanErrorKind::Codec { .. }
+            | CustomScanErrorKind::Internal { .. } => PgReportSubject::Error(self),
+            CustomScanErrorKind::Framework { message } => {
+                PgReportSubject::Message(message)
+            }
+            CustomScanErrorKind::PgReport { report } => {
+                PgReportSubject::Message(&report.message)
+            }
+        }
+    }
+
     fn append_nested_report_extras(
         &self,
         details: &mut Vec<String>,
         hints: &mut Vec<String>,
     ) {
         self.append_nested_pg_report_extras(details, hints);
+    }
+
+    fn append_report_context(&self, details: &mut Vec<String>) {
+        if let CustomScanErrorKind::Callback {
+            provider,
+            phase,
+            source,
+        } = &*self.0
+        {
+            source.append_report_context(details);
+            details.push(
+                ReportContextFrame::custom_scan(provider, phase.activity())
+                    .into_detail(),
+            );
+        }
     }
 }
 
@@ -387,7 +433,7 @@ mod tests {
                 pushed_count: 0,
             }
             .into(),
-            "customscan internal error: custom_exprs is NULL but binding_count=1 pushed_count=0",
+            "custom scan framework failed",
         )];
 
         for (err, expected_prefix) in cases {
@@ -410,17 +456,10 @@ mod tests {
             EnvelopeError::MalformedTupleLayout { reason: "test" }.into();
         assert_eq!(err.sql_error_code(), PgSqlErrorCode::ERRCODE_INTERNAL_ERROR);
         let report = err.report_parts();
-        assert!(
-            report.message.contains("custom_private codec error"),
-            "got: {}",
-            report.message
-        );
-        assert!(
-            report.message.contains("malformed"),
-            "got: {}",
-            report.message
-        );
-        assert!(report.message.contains("test"), "got: {}", report.message);
+        assert_eq!(report.message, "custom scan plan data is invalid");
+        let detail = report.detail.expect("codec cause must be retained");
+        assert!(detail.contains("malformed"), "got: {detail}");
+        assert!(detail.contains("test"), "got: {detail}");
     }
 
     #[test]
@@ -440,10 +479,17 @@ mod tests {
         });
         assert_eq!(err.sql_error_code(), PgSqlErrorCode::ERRCODE_DATA_EXCEPTION);
         let report = err.report_parts();
+        assert_eq!(report.message, "tuple write failed");
         let detail = report
             .detail
             .expect("nested PgReport DETAIL must survive Callback");
         assert!(detail.contains("column 3 out of range"), "detail: {detail}");
+        assert!(
+            detail.contains(
+                "Custom scan provider \"pg-test\" failed while reading a row."
+            ),
+            "detail: {detail}"
+        );
         let hint = report
             .hint
             .expect("nested PgReport HINT must survive Callback");
@@ -451,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn callback_report_includes_nested_provider_in_message() {
+    fn callback_report_uses_provider_message_as_primary() {
         let inner = CustomScanError::provider(InnerError("disk gone"));
         let callback = CustomScanError::new(CustomScanErrorKind::Callback {
             provider: c"pg-test",
@@ -459,10 +505,13 @@ mod tests {
             source: Box::new(inner),
         });
         let report = callback.report_parts();
+        assert_eq!(report.message, "inner boom: disk gone");
+        let detail = report.detail.expect("callback context must be retained");
         assert!(
-            report.message.contains("inner boom"),
-            "message: {}",
-            report.message
+            detail.contains(
+                "Custom scan provider \"pg-test\" failed while reading a row."
+            ),
+            "detail: {detail}"
         );
     }
 
@@ -486,11 +535,7 @@ mod tests {
             prop_assert_eq!(e.sql_error_code(), PgSqlErrorCode::ERRCODE_INTERNAL_ERROR);
             prop_assert_eq!(
                 format!("{e}"),
-                format!(
-                    "customscan internal error: custom_exprs is NULL but \
-                     binding_count={} pushed_count={}",
-                    binding_count, pushed_count
-                )
+                "custom scan framework failed"
             );
 
             let e: CustomScanError =

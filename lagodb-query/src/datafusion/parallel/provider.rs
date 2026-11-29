@@ -171,9 +171,9 @@ impl TableProvider for ParallelTableProvider {
         let prepared = match (prepared, cleanup) {
             (Err(primary), Err(cleanup)) => {
                 return Err(DataFusionError::External(Box::new(
-                    primary.contextualize(
-                        "parallel source preparation failed",
-                        Some(format!("planned scan release also failed: {cleanup}")),
+                    primary.with_context_detail(
+                        "Parallel source preparation failed.",
+                        Some(format!("Planned scan release also failed: {cleanup}.")),
                     ),
                 )));
             }

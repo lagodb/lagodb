@@ -1,7 +1,7 @@
 //! Runtime-owned tablespace policy for PostgreSQL database directories.
 
 use lagodb_core::catalog::{CatalogRelation, CatalogScanKey, CatalogSnapshot};
-use lagodb_core::diag::{PgError, SqlStateError};
+use lagodb_core::diag::{PgError, PgReportError, SqlStateError};
 use lagodb_core::storage::tablespace::{TablespaceStorage, TablespaceStorageError};
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
@@ -22,6 +22,23 @@ impl SqlStateError for DatabaseDirectoryError {
             Self::Catalog(error) => error.sql_error_code(),
             Self::Tablespace(error) => error.sql_error_code(),
             Self::ObjectBacked => PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+        }
+    }
+
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Tablespace(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        match self {
+            Self::Catalog(error) => Ok(PgReportError::from_pg_error(error)),
+            Self::Tablespace(error) => {
+                error.try_into_pg_report().map_err(Self::Tablespace)
+            }
+            error => Err(error),
         }
     }
 }

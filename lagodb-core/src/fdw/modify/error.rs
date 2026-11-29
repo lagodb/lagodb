@@ -9,7 +9,10 @@ use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 
 use super::contract::{FdwModify, ForeignModifyOperation};
-use crate::diag::{PgReportError, PgReportParts, PgReportableError, SqlStateError};
+use crate::diag::{
+    PgReportError, PgReportParts, PgReportSubject, PgReportableError,
+    ReportContextFrame, SqlStateError,
+};
 use crate::plan_data::PlanDataError;
 
 /// PostgreSQL modify callback phase attached at the FFI boundary.
@@ -29,19 +32,19 @@ pub enum ForeignModifyPhase {
 }
 
 impl ForeignModifyPhase {
-    pub(crate) const fn as_str(self) -> &'static str {
+    const fn activity(self) -> &'static str {
         match self {
-            Self::Capabilities => "IsForeignRelUpdatable",
-            Self::AddUpdateTargets => "AddForeignUpdateTargets",
-            Self::Plan => "PlanForeignModify",
-            Self::Begin => "BeginForeignModify",
-            Self::BeginInsert => "BeginForeignInsert",
-            Self::Insert => "ExecForeignInsert",
-            Self::BatchInsert => "ExecForeignBatchInsert",
-            Self::Update => "ExecForeignUpdate",
-            Self::Delete => "ExecForeignDelete",
-            Self::End => "EndForeignModify",
-            Self::EndInsert => "EndForeignInsert",
+            Self::Capabilities => "checking modification capabilities",
+            Self::AddUpdateTargets => "adding update targets",
+            Self::Plan => "planning a modification",
+            Self::Begin => "starting a modification",
+            Self::BeginInsert => "starting an insert",
+            Self::Insert => "inserting a row",
+            Self::BatchInsert => "inserting a row batch",
+            Self::Update => "updating a row",
+            Self::Delete => "deleting a row",
+            Self::End => "ending a modification",
+            Self::EndInsert => "ending an insert",
         }
     }
 }
@@ -52,28 +55,25 @@ pub struct ForeignModifyError(Box<ForeignModifyErrorKind>);
 
 #[derive(Debug, Error)]
 enum ForeignModifyErrorKind {
-    #[error(
-        "FDW provider {provider:?} callback {phase} failed: {source}",
-        phase = phase.as_str()
-    )]
+    #[error("foreign-data wrapper callback failed")]
     Runtime {
         provider: &'static CStr,
         phase: ForeignModifyPhase,
         #[source]
         source: Box<ForeignModifyError>,
     },
-    #[error("FDW provider modify error: {source}")]
+    #[error("foreign-data wrapper provider failed to modify a row")]
     Provider {
         sqlerrcode: PgSqlErrorCode,
         #[source]
-        source: Box<dyn StdError + Send + Sync>,
+        source: Box<dyn SqlStateError>,
     },
     #[error("{message}")]
     Framework {
         sqlerrcode: PgSqlErrorCode,
         message: String,
     },
-    #[error("FDW modify private-data codec error: {source}")]
+    #[error("foreign-data wrapper modification plan data is invalid")]
     PrivateCodec {
         #[source]
         source: Box<dyn StdError + Send + Sync>,
@@ -182,6 +182,10 @@ impl SqlStateError for ForeignModifyError {
             }
         }
     }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        Ok(self.report_parts().into_pg_report_error())
+    }
 }
 
 impl From<PlanDataError> for ForeignModifyError {
@@ -201,12 +205,47 @@ impl From<PgReportError> for ForeignModifyError {
 }
 
 impl PgReportableError for ForeignModifyError {
+    fn report_subject(&self) -> PgReportSubject<'_> {
+        match &*self.0 {
+            ForeignModifyErrorKind::Runtime { source, .. } => {
+                PgReportSubject::Nested(source.as_ref())
+            }
+            ForeignModifyErrorKind::Provider { source, .. } => {
+                PgReportSubject::Domain(source.as_ref())
+            }
+            ForeignModifyErrorKind::Framework { message, .. } => {
+                PgReportSubject::Message(message)
+            }
+            ForeignModifyErrorKind::PrivateCodec { .. } => {
+                PgReportSubject::Error(self)
+            }
+            ForeignModifyErrorKind::PgReport { report } => {
+                PgReportSubject::Message(&report.message)
+            }
+        }
+    }
+
     fn append_nested_report_extras(
         &self,
         details: &mut Vec<String>,
         hints: &mut Vec<String>,
     ) {
         self.append_pg_report_extras(details, hints);
+    }
+
+    fn append_report_context(&self, details: &mut Vec<String>) {
+        if let ForeignModifyErrorKind::Runtime {
+            provider,
+            phase,
+            source,
+        } = &*self.0
+        {
+            source.append_report_context(details);
+            details.push(
+                ReportContextFrame::foreign_data_wrapper(provider, phase.activity())
+                    .into_detail(),
+            );
+        }
     }
 }
 

@@ -33,8 +33,8 @@ pub trait StorageConfigProvider {
 
 #[derive(Debug, Error)]
 pub enum StorageAcquireError<E: Error + 'static> {
-    #[error("storage provider configuration failed: {0}")]
-    Provider(#[source] E),
+    #[error(transparent)]
+    Provider(E),
 
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -51,15 +51,18 @@ where
         }
     }
 
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Provider(error) => Some(error),
+            Self::Storage(error) => Some(error),
+        }
+    }
+
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
-            Self::Provider(error) => error
-                .try_into_pg_report()
-                .map(|report| {
-                    report
-                        .contextualize("storage provider configuration failed", None)
-                })
-                .map_err(Self::Provider),
+            Self::Provider(error) => {
+                error.try_into_pg_report().map_err(Self::Provider)
+            }
             error => Err(error),
         }
     }

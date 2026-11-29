@@ -13,15 +13,15 @@ use super::parallel::TaskGroupingError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ScanError {
-    #[error("failed to bind or plan Iceberg table scan: {0}")]
+    #[error(transparent)]
     Iceberg(#[from] IcebergError),
-    #[error("invalid runtime pruning predicate: {0}")]
+    #[error("invalid runtime pruning predicate")]
     RuntimePredicate(#[from] RuntimePredicateCodecError),
-    #[error("invalid Iceberg parallel scan configuration: {0}")]
+    #[error("invalid Iceberg parallel scan configuration")]
     ParallelScanConfiguration(#[from] TaskGroupingError),
     #[error("invalid Iceberg worker source payload: {0}")]
     WorkerPayload(String),
-    #[error("invalid PostgreSQL parallel scan state: {0}")]
+    #[error("invalid PostgreSQL parallel scan state")]
     ParallelCoordinator(#[from] ParallelScanError),
 }
 
@@ -50,17 +50,16 @@ impl SqlStateError for ScanError {
         }
     }
 
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Iceberg(error) => Some(error),
+            _ => None,
+        }
+    }
+
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
-            Self::Iceberg(error) => error
-                .try_into_pg_report()
-                .map(|report| {
-                    report.contextualize(
-                        "failed to bind or plan Iceberg table scan",
-                        None,
-                    )
-                })
-                .map_err(Self::Iceberg),
+            Self::Iceberg(error) => error.try_into_pg_report().map_err(Self::Iceberg),
             error => Err(error),
         }
     }

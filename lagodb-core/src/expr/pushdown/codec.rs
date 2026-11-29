@@ -30,13 +30,13 @@ type DecodedFilterData<P> = (Vec<PlannedFilterRecord<P>>, Vec<RuntimeValueSpec>)
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FilterDataError<E> {
-    #[error("planned-filter plan-data codec failed: {0}")]
+    #[error("planned-filter plan-data codec failed")]
     PlanData(#[from] PlanDataError),
-    #[error("provider planned-filter codec failed: {0}")]
+    #[error("provider planned-filter codec failed")]
     Provider(E),
-    #[error("shared expression codec failed: {0}")]
+    #[error("shared expression codec failed")]
     Expression(#[from] ExpressionCodecError),
-    #[error("invalid planned-filter record: {0}")]
+    #[error("invalid planned-filter record")]
     Invalid(#[from] FilterRecordError),
 }
 

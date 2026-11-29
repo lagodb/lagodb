@@ -23,18 +23,18 @@ use super::scan_binding::ScanBindings;
 use semantics::RepresentationSemantics;
 
 /// A planning decline, not a PostgreSQL ERROR. The host retains its existing
-/// fallback policy while the cause remains available through Display/source.
+/// fallback policy while the cause remains available through the typed source chain.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct DataFusionAdmissionDecline(AdmissionDeclineReason);
 
 #[derive(Debug, thiserror::Error)]
 enum AdmissionDeclineReason {
-    #[error("expression compilation failed: {0}")]
+    #[error("expression compilation failed")]
     Compilation(#[from] DataFusionPlanError),
-    #[error("physical type coercion failed: {0}")]
+    #[error("physical type coercion failed")]
     TypeCoercion(#[source] DataFusionError),
-    #[error("expression type resolution failed: {0}")]
+    #[error("expression type resolution failed")]
     ExpressionType(#[source] DataFusionError),
     #[error(
         "nanosecond equality or ordering does not preserve PG microsecond semantics"

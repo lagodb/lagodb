@@ -61,19 +61,19 @@ pub(crate) enum ConnectorError {
         reason: Box<str>,
     },
 
-    #[error("invalid Parquet object: {0}")]
+    #[error("invalid Parquet object")]
     Parquet(#[from] parquet::errors::ParquetError),
 
-    #[error("Parquet/PostgreSQL column conversion failed: {0}")]
+    #[error(transparent)]
     ArrowConversion(#[from] ArrowConversionError),
 
-    #[error("Arrow record-batch processing failed: {0}")]
+    #[error("Arrow record-batch processing failed")]
     Arrow(#[from] arrow_schema::ArrowError),
 
-    #[error("PostgreSQL datum conversion failed: {0}")]
+    #[error(transparent)]
     DatumConversion(#[from] DatumConversionError),
 
-    #[error("PostgreSQL numeric conversion failed: {0}")]
+    #[error(transparent)]
     DecimalCodec(#[from] DecimalCodecError),
 
     #[error("{format}/PostgreSQL row conversion failed: {reason}")]
@@ -82,10 +82,10 @@ pub(crate) enum ConnectorError {
         reason: Box<str>,
     },
 
-    #[error("invalid Avro object: {0}")]
+    #[error("invalid Avro object")]
     Avro(#[from] apache_avro::Error),
 
-    #[error("invalid NDJSON object at logical line {line}: {source}")]
+    #[error("invalid NDJSON object at logical line {line}")]
     Json {
         line: u64,
         #[source]
@@ -104,13 +104,13 @@ pub(crate) enum ConnectorError {
         reason: &'static str,
     },
 
-    #[error("PostgreSQL JSON conversion failed: {0}")]
+    #[error(transparent)]
     JsonDatum(#[from] JsonValueError),
 
-    #[error("failed to read an object while inferring its schema: {0}")]
+    #[error("failed to read an object while inferring its schema")]
     SchemaIo(#[from] std::io::Error),
 
-    #[error("object stream I/O failed: {source}")]
+    #[error("object stream I/O failed")]
     StreamIo {
         sqlerrcode: PgSqlErrorCode,
         #[source]
@@ -152,7 +152,7 @@ pub(crate) enum ConnectorError {
     #[error("cannot decode PostgreSQL filter datum of type OID {type_oid}")]
     InvalidFilterDatum { type_oid: pgrx::pg_sys::Oid },
 
-    #[error("connector plan-data error: {0}")]
+    #[error("connector plan-data error")]
     PlanData(#[from] PlanDataError),
 
     #[error(transparent)]
@@ -181,10 +181,8 @@ impl ConnectorError {
         if !self.is_copy_row_data_error() {
             return Err(self.into());
         }
-        let sql_error_code = self.sql_error_code();
-        let mut rejection = CopyRowRejection::new(self.to_string())
-            .with_sql_error_code(sql_error_code)
-            .with_location(location);
+        let mut rejection =
+            CopyRowRejection::from_domain_error(&self).with_location(location);
         if let Some(column_index) = column_index {
             rejection = rejection.with_column_index(column_index);
         }
@@ -202,6 +200,7 @@ impl ConnectorError {
                 }
                 ArrowConversionError::InvalidInput(_)
                 | ArrowConversionError::DataException(_)
+                | ArrowConversionError::FixedBinaryLength { .. }
                 | ArrowConversionError::DatetimeValueOutOfRange(_)
                 | ArrowConversionError::NumericError(_)
                 | ArrowConversionError::UuidConversionError(_)
@@ -242,7 +241,8 @@ impl ConnectorError {
             | DatumConversionError::OutOfRange { .. }
             | DatumConversionError::InvalidInput { .. } => true,
             DatumConversionError::Postgres(_)
-            | DatumConversionError::UnsupportedServerEncoding { .. } => false,
+            | DatumConversionError::UnsupportedServerEncoding { .. }
+            | DatumConversionError::LayoutMismatch => false,
         }
     }
 
@@ -491,6 +491,19 @@ impl SqlStateError for ConnectorError {
         }
     }
 
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::ArrowConversion(error) => Some(error),
+            Self::DatumConversion(error) => Some(error),
+            Self::JsonDatum(error) => Some(error),
+            Self::Copy(error) => Some(error),
+            Self::Storage(error) => Some(error),
+            Self::StorageProfile(error) => Some(error),
+            Self::StorageAcquire(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
             Self::Postgres(error) => Ok(error),
@@ -501,21 +514,12 @@ impl SqlStateError for ConnectorError {
             Self::StorageAcquire(error) => (*error)
                 .try_into_pg_report()
                 .map_err(|error| Self::StorageAcquire(Box::new(error))),
-            Self::ArrowConversion(error) => error
-                .try_into_pg_report()
-                .map(|report| {
-                    report.contextualize(
-                        "Parquet/PostgreSQL column conversion failed",
-                        None,
-                    )
-                })
-                .map_err(Self::ArrowConversion),
-            Self::DatumConversion(error) => error
-                .try_into_pg_report()
-                .map(|report| {
-                    report.contextualize("PostgreSQL datum conversion failed", None)
-                })
-                .map_err(Self::DatumConversion),
+            Self::ArrowConversion(error) => {
+                error.try_into_pg_report().map_err(Self::ArrowConversion)
+            }
+            Self::DatumConversion(error) => {
+                error.try_into_pg_report().map_err(Self::DatumConversion)
+            }
             error => Err(error),
         }
     }

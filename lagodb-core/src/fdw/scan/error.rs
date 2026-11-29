@@ -10,7 +10,10 @@ use thiserror::Error;
 
 use super::super::provider::ForeignDataWrapper;
 use super::super::row_identity::ForeignRowIdentityError;
-use crate::diag::{PgReportError, PgReportParts, PgReportableError, SqlStateError};
+use crate::diag::{
+    PgReportError, PgReportParts, PgReportSubject, PgReportableError,
+    ReportContextFrame, SqlStateError,
+};
 use crate::plan_data::PlanDataError;
 
 /// PostgreSQL callback phase attached by the framework at an FFI boundary.
@@ -32,21 +35,21 @@ pub enum ForeignScanPhase {
 }
 
 impl ForeignScanPhase {
-    pub(crate) const fn as_str(self) -> &'static str {
+    const fn activity(self) -> &'static str {
         match self {
-            Self::RelSize => "GetForeignRelSize",
-            Self::Paths => "GetForeignPaths",
-            Self::Plan => "GetForeignPlan",
-            Self::Begin => "BeginForeignScan",
-            Self::Iterate => "IterateForeignScan",
-            Self::ReScan => "ReScanForeignScan",
-            Self::End => "EndForeignScan",
-            Self::Explain => "ExplainForeignScan",
-            Self::EstimateDsm => "EstimateDSMForeignScan",
-            Self::InitializeDsm => "InitializeDSMForeignScan",
-            Self::ReInitializeDsm => "ReInitializeDSMForeignScan",
-            Self::InitializeWorker => "InitializeWorkerForeignScan",
-            Self::Shutdown => "ShutdownForeignScan",
+            Self::RelSize => "estimating relation size",
+            Self::Paths => "building scan paths",
+            Self::Plan => "planning a scan",
+            Self::Begin => "starting a scan",
+            Self::Iterate => "reading a row",
+            Self::ReScan => "rescanning",
+            Self::End => "ending a scan",
+            Self::Explain => "explaining a scan",
+            Self::EstimateDsm => "estimating parallel scan state",
+            Self::InitializeDsm => "initializing parallel scan state",
+            Self::ReInitializeDsm => "reinitializing parallel scan state",
+            Self::InitializeWorker => "initializing a parallel scan worker",
+            Self::Shutdown => "shutting down a parallel scan",
         }
     }
 }
@@ -60,25 +63,25 @@ pub struct ForeignScanError(Box<ForeignScanErrorKind>);
 
 #[derive(Debug, Error)]
 enum ForeignScanErrorKind {
-    #[error("FDW {provider:?} {phase} callback failed: {source}", phase = phase.as_str())]
+    #[error("foreign-data wrapper scan callback failed")]
     Callback {
         provider: &'static CStr,
         phase: ForeignScanPhase,
         #[source]
         source: Box<ForeignScanError>,
     },
-    #[error("FDW provider error: {source}")]
+    #[error("foreign-data wrapper provider failed to scan")]
     Provider {
         sqlerrcode: PgSqlErrorCode,
         #[source]
-        source: Box<dyn StdError + Send + Sync>,
+        source: Box<dyn SqlStateError>,
     },
     #[error("{message}")]
     Framework {
         sqlerrcode: PgSqlErrorCode,
         message: String,
     },
-    #[error("FDW private-data codec error: {source}")]
+    #[error("foreign-data wrapper scan plan data is invalid")]
     PrivateCodec {
         #[source]
         source: Box<dyn StdError + Send + Sync>,
@@ -177,6 +180,10 @@ impl SqlStateError for ForeignScanError {
             }
         }
     }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        Ok(self.report_parts().into_pg_report_error())
+    }
 }
 
 impl From<PgReportError> for ForeignScanError {
@@ -200,12 +207,45 @@ impl From<ForeignRowIdentityError> for ForeignScanError {
 }
 
 impl PgReportableError for ForeignScanError {
+    fn report_subject(&self) -> PgReportSubject<'_> {
+        match &*self.0 {
+            ForeignScanErrorKind::Callback { source, .. } => {
+                PgReportSubject::Nested(source.as_ref())
+            }
+            ForeignScanErrorKind::Provider { source, .. } => {
+                PgReportSubject::Domain(source.as_ref())
+            }
+            ForeignScanErrorKind::Framework { message, .. } => {
+                PgReportSubject::Message(message)
+            }
+            ForeignScanErrorKind::PrivateCodec { .. } => PgReportSubject::Error(self),
+            ForeignScanErrorKind::PgReport { report } => {
+                PgReportSubject::Message(&report.message)
+            }
+        }
+    }
+
     fn append_nested_report_extras(
         &self,
         details: &mut Vec<String>,
         hints: &mut Vec<String>,
     ) {
         self.append_pg_report_extras(details, hints);
+    }
+
+    fn append_report_context(&self, details: &mut Vec<String>) {
+        if let ForeignScanErrorKind::Callback {
+            provider,
+            phase,
+            source,
+        } = &*self.0
+        {
+            source.append_report_context(details);
+            details.push(
+                ReportContextFrame::foreign_data_wrapper(provider, phase.activity())
+                    .into_detail(),
+            );
+        }
     }
 }
 

@@ -16,7 +16,6 @@ use crate::customscan::provider::{
     BeginContext, CustomScanPrivate, EndContext, LagodbCustomScanProvider,
     PrivateDataReader, ReScanContext, method_tables_for,
 };
-use crate::diag::report_warning;
 use crate::handles::{RelationHandle, SnapshotHandle};
 use pgrx::{pg_guard, pg_sys};
 
@@ -270,11 +269,8 @@ pub unsafe extern "C-unwind" fn end_custom_scan_trampoline<
             RelationHandle::from_raw(scan_rel)
         });
         if let Err(err) = P::end(end_ctx) {
-            report_warning(format_args!(
-                "customscan {:?} provider.end failed during teardown: {}",
-                P::NAME,
-                err,
-            ));
+            err.with_callback_phase(P::NAME, CustomScanPhase::End)
+                .report_warning();
         }
     }
 

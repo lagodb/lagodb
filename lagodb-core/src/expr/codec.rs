@@ -8,7 +8,7 @@ use crate::plan_data::{PlanDataError, PlanDataReader, PlanDataWriter};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExpressionCodecError {
-    #[error("expression plan-data primitive failed: {0}")]
+    #[error("expression plan-data primitive failed")]
     PlanData(#[from] PlanDataError),
     #[error("unknown scalar expression tag {0}")]
     UnknownScalar(i32),

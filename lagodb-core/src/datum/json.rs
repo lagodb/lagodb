@@ -65,7 +65,7 @@ pub enum JsonValueError {
     #[error("JSONB strings cannot contain a NUL byte")]
     InvalidJsonbString,
 
-    #[error("JSON text contains an interior NUL byte: {0}")]
+    #[error("JSON text contains an interior NUL byte")]
     Nul(#[from] NulError),
 
     #[error("PostgreSQL JSON object encoding does not support {0:?} values")]
@@ -144,11 +144,8 @@ impl JsonText {
     pub(crate) unsafe fn to_datum_checked(
         &self,
     ) -> Result<Datum, DatumConversionError> {
-        let len = i32::try_from(self.text.len()).map_err(|_| {
-            DatumConversionError::OutOfRange {
-                target: pg_sys::JSONOID,
-            }
-        })?;
+        let len = i32::try_from(self.text.len())
+            .map_err(|_| DatumConversionError::out_of_range(pg_sys::JSONOID))?;
         // SAFETY: `self.text` contains `len` initialized bytes and PostgreSQL
         // owns the returned text allocation in the current memory context.
         Ok(Datum::from(unsafe {

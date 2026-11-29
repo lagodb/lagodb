@@ -121,9 +121,7 @@ impl RowDatumCodec {
             || values.len() != nulls.len()
             || nulls.len() != cells.len()
         {
-            return Err(DatumConversionError::IncompatibleType {
-                target: pg_sys::InvalidOid,
-            });
+            return Err(DatumConversionError::LayoutMismatch);
         }
 
         for (((target, cell), datum), is_null) in self
@@ -195,11 +193,9 @@ impl RowDatumCodec {
         datum: Datum,
         is_null: bool,
     ) -> Result<Option<Cell>, DatumConversionError> {
-        let target =
-            self.target_at(index)
-                .ok_or(DatumConversionError::IncompatibleType {
-                    target: pg_sys::InvalidOid,
-                })?;
+        let target = self
+            .target_at(index)
+            .ok_or(DatumConversionError::LayoutMismatch)?;
         unsafe { Cell::from_polymorphic_datum_checked(datum, is_null, target.oid()) }
     }
 
@@ -217,11 +213,9 @@ impl RowDatumCodec {
         index: usize,
         cell: Cell,
     ) -> Result<Datum, DatumConversionError> {
-        let target = self.target_codec_at(index).ok_or(
-            DatumConversionError::IncompatibleType {
-                target: pg_sys::InvalidOid,
-            },
-        )?;
+        let target = self
+            .target_codec_at(index)
+            .ok_or(DatumConversionError::LayoutMismatch)?;
         unsafe { target.cell_to_datum(cell) }
     }
 }

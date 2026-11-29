@@ -705,9 +705,8 @@ BEGIN;
 INSERT INTO iceberg_fdw_regress.writable VALUES (40, 'forty');
 ALTER SERVER iceberg_rest OPTIONS (ADD request_vended_credentials 'false');
 INSERT INTO iceberg_fdw_regress.writable VALUES (41, 'forty-one');
-ERROR:  FDW provider "lagodb_iceberg" callback BeginForeignModify failed: FDW provider modify error: foreign server or user-mapping configuration changed while the Iceberg catalog was in use
-DETAIL:  FDW provider modify error: foreign server or user-mapping configuration changed while the Iceberg catalog was in use
-foreign server or user-mapping configuration changed while the Iceberg catalog was in use
+ERROR:  foreign server or user-mapping configuration changed while the Iceberg catalog was in use
+DETAIL:  Foreign-data wrapper "lagodb_iceberg" failed while starting a modification.
 ROLLBACK;
 SELECT count(*) AS changed_catalog_rows
 FROM iceberg_fdw_regress.writable WHERE id IN (40, 41);
@@ -795,7 +794,7 @@ SELECT dblink_exec('iceberg_concurrent', 'COMMIT');
 (1 row)
 
 COMMIT;
-ERROR:  iceberg error: DataConflict => row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
 DETAIL:  DataConflict => row delta conflicts with data files added after scan snapshot: 1 conflicting data files
 SELECT id, payload FROM iceberg_fdw_regress.writable
 WHERE id IN (1, 2) ORDER BY id;

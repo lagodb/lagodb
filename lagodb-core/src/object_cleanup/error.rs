@@ -18,22 +18,19 @@ pub enum ObjectCleanupCatalogOperation {
 impl fmt::Display for ObjectCleanupCatalogOperation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Resolve => "resolve",
-            Self::Open => "open",
-            Self::Scan => "scan",
-            Self::Insert => "insert into",
-            Self::Update => "update",
-            Self::Delete => "delete from",
+            Self::Resolve => "resolve the maintenance queue catalog",
+            Self::Open => "open lagodb.maintenance_queue",
+            Self::Scan => "scan lagodb.maintenance_queue",
+            Self::Insert => "insert into lagodb.maintenance_queue",
+            Self::Update => "update lagodb.maintenance_queue",
+            Self::Delete => "delete from lagodb.maintenance_queue",
         })
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectCleanupError {
-    #[error("invalid maintenance target: {0}")]
-    InvalidTarget(#[from] lagodb_storage::StorageError),
-
-    #[error("failed to {operation} maintenance queue catalog: {source}")]
+    #[error("failed to {operation}")]
     Catalog {
         operation: ObjectCleanupCatalogOperation,
         #[source]
@@ -46,7 +43,7 @@ pub enum ObjectCleanupError {
     #[error("invalid maintenance queue record: {0}")]
     InvalidRecord(String),
 
-    #[error("failed to notify maintenance worker: {0}")]
+    #[error("failed to notify maintenance worker")]
     WorkerNotification(#[source] crate::extension_worker::WorkerNotificationError),
 
     #[error("maintenance producer name must not be empty or exceed 128 bytes")]
@@ -71,9 +68,7 @@ impl ObjectCleanupError {
 impl SqlStateError for ObjectCleanupError {
     fn sql_error_code(&self) -> PgSqlErrorCode {
         match self {
-            Self::InvalidTarget(_)
-            | Self::InvalidProducer
-            | Self::InvalidSourceName => {
+            Self::InvalidProducer | Self::InvalidSourceName => {
                 PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE
             }
             Self::BatchTooLarge(_) => PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
@@ -87,12 +82,10 @@ impl SqlStateError for ObjectCleanupError {
 
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
-            Self::Catalog { operation, source } => {
-                Ok(PgReportError::from_pg_error(source).contextualize(
-                    format_args!("failed to {operation} maintenance queue catalog"),
-                    None,
-                ))
-            }
+            Self::Catalog { operation, source } => Ok(PgReportError::from_pg_error(
+                source,
+            )
+            .with_context_detail(format_args!("Failed to {operation}."), None)),
             error => Err(error),
         }
     }

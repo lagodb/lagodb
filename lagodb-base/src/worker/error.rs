@@ -93,7 +93,7 @@ pub(crate) enum WorkerError {
     #[error("worker id {worker_id} is not registered")]
     WorkerIdNotRegistered { worker_id: i32 },
 
-    #[error("failed to {operation}: {source}")]
+    #[error("failed to {operation}")]
     WorkerCatalog {
         operation: WorkerCatalogOperation,
         #[source]
@@ -103,7 +103,7 @@ pub(crate) enum WorkerError {
     #[error("lagodb.worker_id_seq does not exist")]
     WorkerIdSequenceMissing,
 
-    #[error("failed to prepare LagoDB worker entry point: {source}")]
+    #[error("failed to prepare LagoDB worker entry point")]
     WorkerEntrypointPreparation {
         #[source]
         source: pgrx::spi::Error,
@@ -161,6 +161,18 @@ impl SqlStateError for WorkerError {
             Self::WorkerEntrypointPreparation { .. } => {
                 PgSqlErrorCode::ERRCODE_INTERNAL_ERROR
             }
+        }
+    }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        match self {
+            Self::WorkerCatalog { operation, source } => {
+                Ok(PgReportError::from_pg_error(source).with_context_detail(
+                    format_args!("Failed to {operation}."),
+                    None,
+                ))
+            }
+            error => Err(error),
         }
     }
 }

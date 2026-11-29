@@ -8,7 +8,10 @@ use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 
-use crate::diag::{PgReportError, PgReportParts, PgReportableError, SqlStateError};
+use crate::diag::{
+    PgReportError, PgReportParts, PgReportSubject, PgReportableError,
+    ReportContextFrame, SqlStateError,
+};
 
 use super::super::provider::ForeignDataWrapper;
 
@@ -17,17 +20,17 @@ pub struct ForeignImportError(Box<ForeignImportErrorKind>);
 
 #[derive(Debug, Error)]
 enum ForeignImportErrorKind {
-    #[error("FDW {provider:?} ImportForeignSchema callback failed: {source}")]
+    #[error("foreign-data wrapper import callback failed")]
     Callback {
         provider: &'static CStr,
         #[source]
         source: Box<ForeignImportError>,
     },
-    #[error("FDW provider import error: {source}")]
+    #[error("foreign-data wrapper provider failed to import a schema")]
     Provider {
         sqlerrcode: PgSqlErrorCode,
         #[source]
-        source: Box<dyn StdError + Send + Sync>,
+        source: Box<dyn SqlStateError>,
     },
     #[error("{report}")]
     PgReport { report: PgReportParts },
@@ -109,6 +112,10 @@ impl SqlStateError for ForeignImportError {
             ForeignImportErrorKind::PgReport { report } => report.sqlerrcode,
         }
     }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        Ok(self.report_parts().into_pg_report_error())
+    }
 }
 
 impl From<PgReportError> for ForeignImportError {
@@ -120,12 +127,39 @@ impl From<PgReportError> for ForeignImportError {
 }
 
 impl PgReportableError for ForeignImportError {
+    fn report_subject(&self) -> PgReportSubject<'_> {
+        match &*self.0 {
+            ForeignImportErrorKind::Callback { source, .. } => {
+                PgReportSubject::Nested(source.as_ref())
+            }
+            ForeignImportErrorKind::Provider { source, .. } => {
+                PgReportSubject::Domain(source.as_ref())
+            }
+            ForeignImportErrorKind::PgReport { report } => {
+                PgReportSubject::Message(&report.message)
+            }
+        }
+    }
+
     fn append_nested_report_extras(
         &self,
         details: &mut Vec<String>,
         hints: &mut Vec<String>,
     ) {
         self.append_pg_report_extras(details, hints);
+    }
+
+    fn append_report_context(&self, details: &mut Vec<String>) {
+        if let ForeignImportErrorKind::Callback { provider, source } = &*self.0 {
+            source.append_report_context(details);
+            details.push(
+                ReportContextFrame::foreign_data_wrapper(
+                    provider,
+                    "importing a foreign schema",
+                )
+                .into_detail(),
+            );
+        }
     }
 }
 

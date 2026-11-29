@@ -271,14 +271,14 @@ impl<'plan> SelectedQueryPlan<'plan> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SelectedQueryPlanError {
-    #[error("selected query plan-data primitive failed: {0}")]
+    #[error("selected query plan-data primitive failed")]
     PlanData(#[from] PlanDataError),
-    #[error("query engine plan is invalid: {0}")]
+    #[error("query engine plan is invalid")]
     QueryPlan(#[from] QueryPlanDataError),
-    #[error("query engine plan is invalid: {0}")]
+    #[error("query engine plan is invalid")]
     InvalidPlan(#[from] super::QueryPlanError),
     #[error("selected query plan contains unknown table-scan route kind {0}")]
     UnknownTableScanRouteKind(i32),
-    #[error("table scan cost facts are invalid: {0}")]
+    #[error("table scan cost facts are invalid")]
     InvalidScanCost(#[from] ScanCostError),
 }

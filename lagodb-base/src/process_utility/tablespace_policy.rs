@@ -3,7 +3,7 @@
 use std::ffi::CStr;
 
 use lagodb_core::catalog::{CatalogObject, LockedDatabase, get_tablespace_oid};
-use lagodb_core::diag::{PgError, SqlStateError};
+use lagodb_core::diag::{PgError, PgReportError, SqlStateError};
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
@@ -24,6 +24,22 @@ impl SqlStateError for TablespacePolicyError {
         match self {
             Self::Catalog(error) => error.sql_error_code(),
             Self::DatabaseDirectory(error) => error.sql_error_code(),
+        }
+    }
+
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::DatabaseDirectory(error) => Some(error),
+            Self::Catalog(_) => None,
+        }
+    }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        match self {
+            Self::Catalog(error) => Ok(PgReportError::from_pg_error(error)),
+            Self::DatabaseDirectory(error) => {
+                error.try_into_pg_report().map_err(Self::DatabaseDirectory)
+            }
         }
     }
 }

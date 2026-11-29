@@ -21,13 +21,8 @@ mod lagodb {
                 .unwrap_or_else(|_| pgrx::error!("invalid storage volume id"));
         let stats = ObjectTreeObserver::connect(std::time::Duration::from_secs(5))
             .and_then(|observer| observer.observe(volume_id, namespace, prefix))
-            .unwrap_or_else(|error| {
-                PgReportError::from_message(
-                    PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                    format!("failed to observe object tree: {error}"),
-                )
-                .report()
-            });
+            .map_err(PgReportError::from_domain_error)
+            .report_unwrap();
         let sql_i64 = |value: u64, metric: &'static str| {
             i64::try_from(value).unwrap_or_else(|_| {
                 PgReportError::from_message(

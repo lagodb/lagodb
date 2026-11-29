@@ -6,7 +6,7 @@ use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 use tokio::task::JoinError;
 
-use lagodb_core::diag::{PgReportError, SqlStateError, error_source_chain_detail};
+use lagodb_core::diag::{ErrorChain, PgReportError, SqlStateError};
 use lagodb_storage::StorageError;
 
 use super::reconciler::ReconcileError;
@@ -53,10 +53,7 @@ impl StorageWorkerError {
     /// Convert after worker-owned resources have been shut down. Captured PG
     /// errors already own their SQLSTATE, DETAIL and HINT and pass through intact.
     pub(super) fn into_report(self) -> PgReportError {
-        match self {
-            Self::Postgres(error) => error,
-            error => PgReportError::from_domain_error(error),
-        }
+        PgReportError::from_domain_error(self)
     }
 
     /// Snapshot failures during ordinary reload keep the current registry.
@@ -75,10 +72,7 @@ impl StorageWorkerError {
     }
 
     pub(super) fn diagnostic_message(&self) -> String {
-        match error_source_chain_detail(self) {
-            Some(detail) => format!("{self}\n{detail}"),
-            None => self.to_string(),
-        }
+        format!("{:#}", ErrorChain::new(self))
     }
 }
 
@@ -105,6 +99,13 @@ impl SqlStateError for StorageWorkerError {
             }
             | Self::Task { .. }
             | Self::ServerExited => PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+        }
+    }
+
+    fn try_into_pg_report(self) -> Result<PgReportError, Self> {
+        match self {
+            Self::Postgres(error) => Ok(error),
+            error => Err(error),
         }
     }
 }

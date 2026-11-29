@@ -17,7 +17,7 @@ use uuid::Error as UuidError;
 #[derive(Error, Debug)]
 pub enum ArrowConversionError {
     /// A nested value cannot be represented as PostgreSQL JSONB.
-    #[error("JSONB conversion error: {0}")]
+    #[error(transparent)]
     JsonValue(#[from] JsonValueError),
 
     /// The column's Arrow `DataType` is not one this layer can materialize.
@@ -39,23 +39,29 @@ pub enum ArrowConversionError {
     UnsupportedFeature(Cow<'static, str>),
 
     /// An error originating from the Arrow library itself.
-    #[error("arrow error: {0}")]
+    #[error(transparent)]
     ArrowError(#[from] ArrowError),
 
     /// A value could not be converted to/from its PostgreSQL datum form.
-    #[error("datum conversion error: {0}")]
-    DatumConversion(#[source] DatumConversionError),
+    #[error(transparent)]
+    DatumConversion(DatumConversionError),
 
     /// Arrow or PostgreSQL input rejected a semantic value.
     #[error("invalid conversion input: {0}")]
     InvalidInput(Cow<'static, str>),
 
-    /// A runtime value violated a data-domain constraint (such as fixed-binary
-    /// byte length, varlena allocation limit, or list offset bounds). Numeric
-    /// codec ranges use [`Self::DecimalCodec`] to retain PostgreSQL's numeric
-    /// SQLSTATE.
-    #[error("conversion data exception: {0}")]
+    /// A runtime value violated a data-domain constraint (such as varlena
+    /// allocation limit or list offset bounds). Numeric codec ranges use
+    /// [`Self::DecimalCodec`] to retain PostgreSQL's numeric SQLSTATE.
+    #[error("{0}")]
     DataException(Cow<'static, str>),
+
+    /// A binary value's length differs from its fixed-width target, reported
+    /// as PostgreSQL reports a `bit(n)` length mismatch (`varbit.c`).
+    #[error(
+        "binary value has length {actual}, but the target fixed-width binary column requires {expected} bytes"
+    )]
+    FixedBinaryLength { actual: usize, expected: usize },
 
     /// A conversion-layer invariant violation. Surfacing one of these in
     /// production is a bug in `lagodb_arrow` or an unchecked caller contract
@@ -65,8 +71,8 @@ pub enum ArrowConversionError {
 
     /// A NUMERIC codec error. Its SQLSTATE is selected from the structured
     /// error rather than from a formatted message.
-    #[error("decimal codec error: {0}")]
-    DecimalCodec(#[source] DecimalCodecError),
+    #[error(transparent)]
+    DecimalCodec(DecimalCodecError),
 
     /// A date/time value has no representation on the other side: outside
     /// PostgreSQL's range, outside the Arrow range, or an infinity. Reported
@@ -75,11 +81,11 @@ pub enum ArrowConversionError {
     DatetimeValueOutOfRange(Cow<'static, str>),
 
     /// A NUMERIC value could not be parsed or constructed.
-    #[error("numeric error: {0}")]
+    #[error(transparent)]
     NumericError(#[from] PgNumericError),
 
     /// A UUID value could not be constructed from its bytes.
-    #[error("uuid error: {0}")]
+    #[error(transparent)]
     UuidConversionError(#[from] UuidError),
 }
 
@@ -138,6 +144,9 @@ impl SqlStateError for ArrowConversionError {
             Self::DataException(_)
             | Self::NumericError(_)
             | Self::UuidConversionError(_) => PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+            Self::FixedBinaryLength { .. } => {
+                PgSqlErrorCode::ERRCODE_STRING_DATA_LENGTH_MISMATCH
+            }
             // 22008, which PostgreSQL also names
             // ERRCODE_DATETIME_VALUE_OUT_OF_RANGE; pgrx keeps one name per code.
             Self::DatetimeValueOutOfRange(_) => {
@@ -161,12 +170,35 @@ impl SqlStateError for ArrowConversionError {
         }
     }
 
+    fn pg_report_message(&self) -> Cow<'_, str> {
+        match self {
+            Self::JsonValue(error) => error.pg_report_message(),
+            Self::DatumConversion(error) => error.pg_report_message(),
+            Self::ArrowError(error) => Cow::Owned(error.to_string()),
+            Self::DecimalCodec(error) => Cow::Owned(error.to_string()),
+            Self::NumericError(error) => Cow::Owned(error.to_string()),
+            Self::UuidConversionError(error) => Cow::Owned(error.to_string()),
+            error => Cow::Owned(error.to_string()),
+        }
+    }
+
+    fn append_pg_report_details(&self, details: &mut Vec<String>) {
+        match self {
+            Self::JsonValue(error) => error.append_pg_report_details(details),
+            Self::DatumConversion(error) => error.append_pg_report_details(details),
+            Self::ArrowError(_)
+            | Self::DecimalCodec(_)
+            | Self::NumericError(_)
+            | Self::UuidConversionError(_) => {}
+            error => error.append_untyped_pg_report_details(details),
+        }
+    }
+
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
         match self {
-            Self::DatumConversion(error) => error
-                .try_into_pg_report()
-                .map(|report| report.contextualize("datum conversion error", None))
-                .map_err(Self::DatumConversion),
+            Self::DatumConversion(error) => {
+                error.try_into_pg_report().map_err(Self::DatumConversion)
+            }
             error => Err(error),
         }
     }

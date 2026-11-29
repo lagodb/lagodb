@@ -143,7 +143,7 @@ SELECT * FROM spark_interop_v1.external ORDER BY id;
 INSERT INTO spark_interop_v1.external VALUES (5, 'five-lagodb');
 UPDATE spark_interop_v1.external
 SET payload = 'one-lagodb' WHERE id = 1;
-ERROR:  FDW provider "lagodb_iceberg" callback BeginForeignModify failed: FDW provider modify error: feature not yet implemented: writable Iceberg foreign-table UPDATE/DELETE requires format v2 or later
+ERROR:  writable Iceberg foreign-table UPDATE/DELETE requires format v2 or later
 \set spark_run_step final
 \i include/spark_run.sql
 -- Caller supplies the PG schema and a matching Spark scenario step.

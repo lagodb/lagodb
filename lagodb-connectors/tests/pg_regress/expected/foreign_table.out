@@ -132,10 +132,10 @@ OPTIONS (aws_profile 'configuration-only-profile');
 \set VERBOSITY terse
 ALTER USER MAPPING FOR CURRENT_USER SERVER credential_storage
 OPTIONS (ADD access_key_id 'incomplete');
-ERROR:  FDW validator provider error: configuration error: S3 credentials require access_key_id and secret_access_key together; token requires both
+ERROR:  S3 credentials require access_key_id and secret_access_key together; token requires both
 ALTER USER MAPPING FOR CURRENT_USER SERVER credential_storage
 OPTIONS (ADD access_key_id 'explicit', ADD secret_access_key 'explicit-secret');
-ERROR:  FDW validator provider error: configuration error: AWS profile and explicit S3 credentials are mutually exclusive
+ERROR:  AWS profile and explicit S3 credentials are mutually exclusive
 \set VERBOSITY default
 DROP FOREIGN TABLE lagodb_connectors_regress.foreign_default_chain;
 DROP USER MAPPING FOR CURRENT_USER SERVER credential_storage;

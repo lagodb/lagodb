@@ -1,8 +1,8 @@
 //! Query-host errors converted only at PostgreSQL callback boundaries.
 
-use std::fmt::Display;
+use std::error::Error as StdError;
 
-use lagodb_core::diag::{PgReportError, SqlStateError};
+use lagodb_core::diag::{ErrorChain, PgReportError, SqlStateError};
 use lagodb_query::datafusion::QueryExecutionError;
 use pgrx::prelude::PgSqlErrorCode;
 
@@ -12,16 +12,19 @@ pub(super) enum QueryHostError {
     InvalidPlan { detail: String },
     #[error("query-offload executor contract is invalid: {0}")]
     ExecutorContract(&'static str),
-    #[error("table scan failed: {0}")]
+    #[error("table scan failed")]
     TableScan(#[source] PgReportError),
-    #[error("query engine failed: {0}")]
+    #[error("query engine failed")]
     Execution(#[source] QueryExecutionError),
 }
 
 impl QueryHostError {
-    pub(super) fn invalid_plan(error: impl Display) -> Self {
+    /// Record a planner invariant failure, keeping a typed cause's full
+    /// `source` chain in the plan detail.
+    pub(super) fn invalid_plan<'a>(error: impl Into<Box<dyn StdError + 'a>>) -> Self {
+        let error = error.into();
         Self::InvalidPlan {
-            detail: error.to_string(),
+            detail: ErrorChain::new(&*error).to_string(),
         }
     }
 

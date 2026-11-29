@@ -72,15 +72,15 @@ impl SqlStateError for TableOptionError {
     }
 
     fn try_into_pg_report(self) -> Result<PgReportError, Self> {
-        let (operation, source) = match self {
+        let (context, source) = match self {
             Self::PersistFailed(source) => {
-                ("failed to persist table options", source)
+                ("Failed to persist table options.", source)
             }
-            Self::LoadFailed(source) => ("failed to load table options", source),
-            Self::DeleteFailed(source) => ("failed to delete table options", source),
+            Self::LoadFailed(source) => ("Failed to load table options.", source),
+            Self::DeleteFailed(source) => ("Failed to delete table options.", source),
             error => return Err(error),
         };
-        Ok(PgReportError::from_pg_error(source).contextualize(operation, None))
+        Ok(PgReportError::from_pg_error(source).with_context_detail(context, None))
     }
 }
 

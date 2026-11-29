@@ -103,7 +103,7 @@ pub(crate) enum IcebergFdwError {
     #[error("Iceberg foreign tables do not support {operation}")]
     UnsupportedOperation { operation: &'static str },
 
-    #[error("Iceberg FDW plan codec failed: {0}")]
+    #[error("Iceberg FDW plan codec failed")]
     PlanData(#[from] PlanDataError),
 
     #[error("invalid Iceberg FDW plan: {detail}")]
@@ -173,6 +173,14 @@ impl SqlStateError for IcebergFdwError {
             }
             Self::Iceberg(error) => error.sql_error_code(),
             Self::Filter(error) => error.sql_error_code(),
+        }
+    }
+
+    fn pg_report_transparent_source(&self) -> Option<&dyn SqlStateError> {
+        match self {
+            Self::Iceberg(error) => Some(error),
+            Self::Filter(error) => Some(error),
+            _ => None,
         }
     }
 
