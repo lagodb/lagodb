@@ -13,6 +13,7 @@ use pgrx::{pg_guard, pg_sys};
 use super::super::error::QueryHostError;
 use super::super::methods;
 use super::path_private::QueryPathPrivate;
+use super::planner_info::PlannerInfoExt;
 
 /// PostgreSQL path-ranking fields that changed together in PG18.
 #[derive(Clone, Copy)]
@@ -132,20 +133,22 @@ pub(super) unsafe fn replace_path(
 
 #[pg_guard]
 pub(in crate::query_host) unsafe extern "C-unwind" fn plan_custom_path(
-    _root: *mut pg_sys::PlannerInfo,
-    _rel: *mut pg_sys::RelOptInfo,
+    root: *mut pg_sys::PlannerInfo,
+    rel: *mut pg_sys::RelOptInfo,
     best_path: *mut pg_sys::CustomPath,
     target_list: *mut pg_sys::List,
     _clauses: *mut pg_sys::List,
     _custom_plans: *mut pg_sys::List,
 ) -> *mut pg_sys::Plan {
-    match unsafe { materialize_plan(best_path, target_list) } {
+    match unsafe { materialize_plan(root, rel, best_path, target_list) } {
         Ok(plan) => plan,
         Err(error) => error.into_report().report(),
     }
 }
 
 unsafe fn materialize_plan(
+    root: *mut pg_sys::PlannerInfo,
+    rel: *mut pg_sys::RelOptInfo,
     best_path: *mut pg_sys::CustomPath,
     target_list: *mut pg_sys::List,
 ) -> Result<*mut pg_sys::Plan, QueryHostError> {
@@ -187,7 +190,66 @@ unsafe fn materialize_plan(
         // from `best_path->path.parent->relids` after this callback returns.
         (*custom_scan).methods = methods::tables().scan();
     }
+    unsafe { CoveredSubqueries::of(root, rel).mark_omitted() };
     Ok(custom_scan.cast())
+}
+
+/// The subquery relations in FROM a CustomScan covers.
+///
+/// The CustomScan has no child plans, so its relation tree computes every
+/// subquery relation it covers and no SubqueryScan represents one.
+/// `set_plan_references` pulls a subquery's range table into the flat range
+/// table through its SubqueryScan, or else when the subquery's final relation
+/// is dummy, which tells it the subquery was omitted from the plan tree
+/// (`add_rtes_to_flat_rtable`, setrefs.c). Marking each covered subquery
+/// omitted keeps its relations' permission checks, executor locks and plan
+/// invalidation; nested subqueries follow through setrefs' recursion.
+struct CoveredSubqueries {
+    root: *mut pg_sys::PlannerInfo,
+    relids: pg_sys::Relids,
+}
+
+impl CoveredSubqueries {
+    /// A base or join relation covers its relids; an upper relation, whose
+    /// relation tree is the query's final join, covers that join's.
+    unsafe fn of(
+        root: *mut pg_sys::PlannerInfo,
+        rel: *mut pg_sys::RelOptInfo,
+    ) -> Self {
+        let relids = match unsafe { (*rel).reloptkind } {
+            pg_sys::RelOptKind::RELOPT_BASEREL
+            | pg_sys::RelOptKind::RELOPT_JOINREL => unsafe { (*rel).relids },
+            _ => unsafe { (*root).final_join_relids() },
+        };
+        Self { root, relids }
+    }
+
+    /// Runs once the CustomScan is complete, at the selected path's
+    /// PlanCustomPath, after which only `set_plan_references` reads it.
+    unsafe fn mark_omitted(&self) {
+        let planner = unsafe { &*self.root };
+        let mut member = -1;
+        loop {
+            member = unsafe { pg_sys::bms_next_member(self.relids, member) };
+            if member < 0 {
+                return;
+            }
+            let relation = unsafe { *planner.simple_rel_array.add(member as usize) };
+            // An outer join's relid has no RelOptInfo.
+            if relation.is_null()
+                || unsafe { (*relation).rtekind } != pg_sys::RTEKind::RTE_SUBQUERY
+            {
+                continue;
+            }
+            unsafe {
+                pg_sys::mark_dummy_rel(pg_sys::fetch_upper_rel(
+                    (*relation).subroot,
+                    pg_sys::UpperRelationKind::UPPERREL_FINAL,
+                    ptr::null_mut(),
+                ));
+            }
+        }
+    }
 }
 
 unsafe fn build_scan_target_list(

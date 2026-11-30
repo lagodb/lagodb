@@ -237,7 +237,7 @@ impl QueryExpressionPlanner {
         let membership = PgScalarArrayOpExpr::try_from_expr(expression)
             .ok_or(ExpressionDecline::InvalidShape)?;
         let (value, array) = membership.operands();
-        let value_type = unsafe { Self::predicate_type(value.as_ptr(), scope) };
+        let value_type = unsafe { self.predicate_type(value.as_ptr(), scope) };
         if value_type.type_oid == pg_sys::BPCHAROID {
             return unsafe { self.lower_bpchar_in_list(membership, scope, domain) };
         }

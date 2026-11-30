@@ -63,9 +63,9 @@ impl QueryExpressionPlanner {
                 } {
                     return Ok(comparison);
                 }
-                let left_type = unsafe { Self::predicate_type(left.as_ptr(), scope) };
+                let left_type = unsafe { self.predicate_type(left.as_ptr(), scope) };
                 let right_type =
-                    unsafe { Self::predicate_type(right.as_ptr(), scope) };
+                    unsafe { self.predicate_type(right.as_ptr(), scope) };
                 if let Some(result) = unsafe {
                     self.lower_decimal_expression_comparison(
                         op,
@@ -187,7 +187,7 @@ impl QueryExpressionPlanner {
         domain: PredicateDomain,
     ) -> ExpressionPlanResult<ExecutionExpr> {
         let column = normalized.column();
-        let column_type = unsafe { Self::predicate_type(column.as_ptr(), scope) };
+        let column_type = unsafe { self.predicate_type(column.as_ptr(), scope) };
         if !domain.supports_type(column_type) {
             return Err(ExpressionDecline::UnsupportedSemantics);
         }
@@ -200,7 +200,7 @@ impl QueryExpressionPlanner {
         Ok(match normalized.outcome() {
             PgDateComparisonOutcome::Compare { operator, bound } => {
                 let bound_type =
-                    unsafe { Self::predicate_type(bound.as_ptr(), scope) };
+                    unsafe { self.predicate_type(bound.as_ptr(), scope) };
                 domain
                     .comparison(operator, column_type, bound_type)
                     .ok_or(ExpressionDecline::UnsupportedSemantics)?;

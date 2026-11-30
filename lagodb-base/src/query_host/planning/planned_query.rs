@@ -19,6 +19,9 @@ pub(super) struct PlannedScanInput {
 }
 
 pub(super) struct PlannedQuery {
+    /// The planner scope the CustomPath belongs to. Nested scopes the tree
+    /// imported are part of its Query. Planning-only; never encoded.
+    pub(super) root: *mut pg_sys::PlannerInfo,
     pub(super) query: QueryPlanData,
     pub(super) runtime_exprs: Vec<ScopedRuntimeBinding>,
     pub(super) scan_target_exprs: Vec<*mut pg_sys::Expr>,

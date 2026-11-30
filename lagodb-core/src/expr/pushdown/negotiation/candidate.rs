@@ -257,8 +257,8 @@ impl<'a> QueryPruningPlanner<'a> {
         })
     }
 
-    /// Flatten the same top-level conjunction that DataFusion presents to
-    /// `supports_filters_pushdown`. PostgreSQL normally supplies an implicit-AND
+    /// Flatten the same top-level conjunction that query offload presents to
+    /// the bound provider at execution. PostgreSQL normally supplies an implicit-AND
     /// restriction list, while a direct Boolean AND can occur in nested query
     /// shapes.
     unsafe fn source_conjuncts(

@@ -12,22 +12,27 @@
 //! input: an aggregate other than COUNT, alone or in strict decimal
 //! arithmetic with constants. COUNT and every target that maps NULL to a
 //! value decline.
+//!
+//! The subquery's relations are read without the correlation equalities
+//! ([`ScopeCorrelation`]); a correlated Param anywhere else declines. Its
+//! joins must be inner joins: an equality on a relation an outer join
+//! NULL-extends does not commute with grouping above that join.
 
 use std::ffi::c_int;
 use std::ptr;
 
-use lagodb_core::expr::{ColumnRef, ExprType, PgComparisonOp};
+use lagodb_core::expr::ExprType;
 use lagodb_query::plan::{
     AggCall, ExecutionExpr, JoinKey, JoinType, OutputId, RelationValueRef,
 };
 use pgrx::pg_sys;
 
 use super::super::{RelationNode, RelationTreePlanner};
+use super::correlation::ScopeCorrelation;
 use crate::query_host::planning::aggregate_block::AggregateBlockBuilder;
 use crate::query_host::planning::expression::{
-    ExpressionScope, OutputCatalog, PredicateDomain, QueryExpressionPlanner,
+    ExpressionScope, OutputCatalog, PredicateDomain,
 };
-use crate::query_host::planning::planner_info::PlannerInfoExt;
 use crate::query_host::planning::query_shape::QueryShape;
 
 /// A restriction comparing a value with a correlated scalar subquery.
@@ -44,13 +49,6 @@ impl LiftedScalarSubPlan {
     ) -> *mut pg_sys::RestrictInfo {
         self.restriction
     }
-}
-
-/// One inner equality `inner = Param` and the outer column setting Param.
-struct Correlation {
-    inner: *mut pg_sys::Expr,
-    operator: *mut pg_sys::OpExpr,
-    outer: ColumnRef,
 }
 
 /// The SubPlan of the lowered restriction, read as the subquery's value over
@@ -150,42 +148,21 @@ impl RelationTreePlanner {
         {
             return None;
         }
-        let rtis = unsafe {
-            Self::collect_base_relids(inner_root, (*inner_root).final_join_relids())
-        }?;
-        let &[rti] = rtis.as_slice() else {
-            return None;
-        };
         let target = unsafe { Self::scalar_target(inner_root) }?;
-        if unsafe { pg_sys::contain_exec_param(target.cast(), parameters) } {
-            return None;
-        }
-        unsafe { self.add_scope(inner_root, rtis) }?;
-        let binding = self.binding(inner_root, rti)?;
-        let (correlations, uncorrelated) = unsafe {
-            self.correlations(
-                outer_root,
-                subplan,
-                (*binding.relation.input_rel).baserestrictinfo,
+        let input = unsafe {
+            self.build_scope_subtree(
+                inner_root,
+                Some(ScopeCorrelation::new(outer_root, subplan)),
+                false,
             )
         }?;
+        let correlations = self.finish_correlations(inner_root)?;
         if correlations
             .iter()
-            .any(|correlation| !left.emits(correlation.outer.scan))
+            .any(|correlation| !left.emits_value(correlation.outer))
         {
             return None;
         }
-        // The subquery has no SubLinks, so no restriction lifts a SubPlan;
-        // removing the correlations leaves the scan's row estimate stale.
-        let input = unsafe {
-            self.build_scan_from_restrictions(
-                inner_root,
-                binding,
-                uncorrelated,
-                false,
-                true,
-            )
-        }?;
 
         let first_output = self.next_output;
         let mut block = AggregateBlockBuilder::new(
@@ -194,9 +171,8 @@ impl RelationTreePlanner {
             first_output,
         );
         let mut keys = Vec::with_capacity(correlations.len());
-        let mut group_expressions = ptr::null_mut();
         for correlation in &correlations {
-            let opno = unsafe { (*correlation.operator).opno };
+            let opno = correlation.comparison.opno;
             let output = match block.group_output(correlation.inner) {
                 Some(output) => output,
                 None => {
@@ -206,18 +182,15 @@ impl RelationTreePlanner {
                             pg_sys::exprType(correlation.inner.cast()),
                         )
                     };
-                    group_expressions = unsafe {
-                        pg_sys::lappend(group_expressions, correlation.inner.cast())
-                    };
                     unsafe { block.add_group(correlation.inner, opno, hashable) }?
                 }
             };
             let value_type = block.group(output)?.result_type();
             keys.push(
                 JoinKey::try_new(
-                    RelationValueRef::Column(correlation.outer),
+                    correlation.outer,
                     RelationValueRef::Output { output, value_type },
-                    unsafe { Self::comparison_operator(correlation.operator) },
+                    correlation.comparison,
                 )
                 .ok()?,
             );
@@ -240,41 +213,20 @@ impl RelationTreePlanner {
         if !Self::is_null_on_empty(&value, &block) {
             return None;
         }
+        let aggregate_rows = unsafe { block.estimate_groups(input.estimated_rows()) };
         let (groups, aggregates) = block.into_parts();
         self.next_output = first_output + groups.len() + aggregates.len();
         for key in &keys {
             self.expressions.record_join_key(*key).ok()?;
         }
 
-        let input_rows = input.estimated_rows();
-        let estimated_width = groups
-            .iter()
-            .map(|group| group.result_type())
-            .chain(aggregates.iter().map(|aggregate| aggregate.result_type()))
-            .map(|value_type| unsafe {
-                pg_sys::get_typavgwidth(value_type.type_oid, value_type.typmod)
-            })
-            .sum();
-        let aggregate = RelationNode::Aggregate {
-            input: Box::new(input),
-            groups,
-            aggregates,
-            estimated_rows: unsafe {
-                pg_sys::estimate_num_groups(
-                    inner_root,
-                    group_expressions,
-                    input_rows,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            },
-            estimated_width,
-        };
+        let aggregate =
+            RelationNode::aggregate(input, groups, aggregates, aggregate_rows);
         let catalog = ScalarSubqueryCatalog { subplan, value };
         let predicate = unsafe {
             self.expressions.lower(
                 (*restriction).clause.cast(),
-                ExpressionScope::output_predicate(
+                ExpressionScope::relation_predicate(
                     outer_root,
                     &catalog,
                     PredicateDomain::Exact,
@@ -282,7 +234,9 @@ impl RelationTreePlanner {
             )
         }
         .ok()?;
-        // Groups are distinct, so each outer row matches at most one.
+        // Groups are distinct, so each outer row matches at most one. The
+        // keys cover every group, which is what makes this LEFT join yield
+        // the subquery's value per outer row.
         let outer_rows = left.estimated_rows();
         Some(RelationNode::Filter {
             input: Box::new(RelationNode::Join {
@@ -299,87 +253,6 @@ impl RelationTreePlanner {
             predicates: vec![predicate],
             estimated_rows,
         })
-    }
-
-    /// Split the inner restrictions into correlation equalities, one or more
-    /// per Param, and the remaining restrictions, which must not read any
-    /// Param.
-    unsafe fn correlations(
-        &self,
-        outer_root: *mut pg_sys::PlannerInfo,
-        subplan: *mut pg_sys::SubPlan,
-        restrictions: *mut pg_sys::List,
-    ) -> Option<(Vec<Correlation>, *mut pg_sys::List)> {
-        let parameters = unsafe { (*subplan).parParam };
-        let parameter_count = unsafe { pg_sys::list_length(parameters) };
-        let mut correlated = vec![false; parameter_count as usize];
-        let mut correlations = Vec::new();
-        let mut uncorrelated = ptr::null_mut();
-        for index in 0..unsafe { pg_sys::list_length(restrictions) } {
-            let restriction = unsafe { pg_sys::list_nth(restrictions, index) }
-                .cast::<pg_sys::RestrictInfo>();
-            let clause = unsafe { (*restriction).clause };
-            if !unsafe { pg_sys::contain_exec_param(clause.cast(), parameters) } {
-                uncorrelated =
-                    unsafe { pg_sys::lappend(uncorrelated, restriction.cast()) };
-                continue;
-            }
-            let (inner, parameter) = unsafe { Self::correlation_operands(clause) }?;
-            let position = (0..parameter_count).find(|&position| unsafe {
-                pg_sys::list_nth_int(parameters, position) == parameter
-            })?;
-            let argument = unsafe { pg_sys::list_nth((*subplan).args, position) }
-                .cast::<pg_sys::Expr>();
-            let outer =
-                unsafe { self.expressions.inspect_join_column(outer_root, argument) }
-                    .ok()?;
-            correlated[position as usize] = true;
-            correlations.push(Correlation {
-                inner,
-                operator: clause.cast(),
-                outer,
-            });
-        }
-        correlated
-            .into_iter()
-            .all(|correlated| correlated)
-            .then_some((correlations, uncorrelated))
-    }
-
-    /// `inner_column = Param` in either argument order: the inner column
-    /// expression and the PARAM_EXEC id.
-    unsafe fn correlation_operands(
-        clause: *mut pg_sys::Expr,
-    ) -> Option<(*mut pg_sys::Expr, i32)> {
-        if unsafe { (*clause).type_ } != pg_sys::NodeTag::T_OpExpr {
-            return None;
-        }
-        let arguments = unsafe { (*clause.cast::<pg_sys::OpExpr>()).args };
-        if unsafe { pg_sys::list_length(arguments) } != 2 {
-            return None;
-        }
-        let [first, second] = [0, 1].map(|index| unsafe {
-            pg_sys::list_nth(arguments, index).cast::<pg_sys::Expr>()
-        });
-        let parameter = |expression: *mut pg_sys::Expr| {
-            let direct =
-                unsafe { QueryExpressionPlanner::unwrap_relabel(expression) };
-            (unsafe { (*direct).type_ } == pg_sys::NodeTag::T_Param)
-                .then(|| direct.cast::<pg_sys::Param>())
-                .filter(|&parameter| unsafe {
-                    (*parameter).paramkind == pg_sys::ParamKind::PARAM_EXEC
-                })
-                .map(|parameter| unsafe { (*parameter).paramid })
-        };
-        let is_column = |expression: *mut pg_sys::Expr| unsafe {
-            (*QueryExpressionPlanner::unwrap_relabel(expression)).type_
-                == pg_sys::NodeTag::T_Var
-        };
-        match (parameter(first), parameter(second)) {
-            (None, Some(parameter)) if is_column(first) => Some((first, parameter)),
-            (Some(parameter), None) if is_column(second) => Some((second, parameter)),
-            _ => None,
-        }
     }
 
     /// The subquery's one output expression.
@@ -417,17 +290,6 @@ impl RelationTreePlanner {
                     || (constant(left) && Self::is_null_on_empty(right, block))
             }
             _ => false,
-        }
-    }
-
-    unsafe fn comparison_operator(operator: *mut pg_sys::OpExpr) -> PgComparisonOp {
-        let operator = unsafe { &*operator };
-        PgComparisonOp {
-            opno: operator.opno,
-            opfuncid: operator.opfuncid,
-            opresulttype: operator.opresulttype,
-            opcollid: operator.opcollid,
-            inputcollid: operator.inputcollid,
         }
     }
 }

@@ -201,6 +201,9 @@ impl QueryPlanData {
                 .iter()
                 .map(DistinctExpr::output)
                 .map(|output| output.index() + 1)
+                .chain(std::iter::once(Self::semantic_output_count(
+                    distinct.input(),
+                )))
                 .max()
                 .unwrap_or(0),
             QueryNode::Filter(filter) => Self::semantic_output_count(filter.input()),

@@ -72,11 +72,7 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                     .filter()
                     .map(|predicate| expressions.compile(predicate))
                     .transpose()?;
-                let input = binding.plan()?;
-                match predicate {
-                    Some(predicate) => input.filter(predicate).map_err(Into::into),
-                    None => Ok(input),
-                }
+                binding.plan(predicate).map_err(Into::into)
             }
             QueryNode::Aggregate(aggregate) => {
                 let input = self.node(aggregate.input())?;

@@ -59,9 +59,16 @@ impl<'a> QuerySessionRules<'a> {
         if estimates.is_none() && !has_having {
             return state;
         }
-        // `push_down_filter` can move HAVING below Aggregate. Keep that
-        // semantic boundary in LagoDB's validated IR and leave all other
-        // DataFusion rewrites enabled.
+        // `push_down_filter` moves a conjunct below Aggregate whenever every
+        // column it reads is a grouping column, with no check for volatility
+        // or for an aggregate without groups, and only after
+        // `simplify_expressions` has rewritten it:
+        // `NOT (count(*) = count(*)) OR random() < 0.5` becomes the
+        // column-free `random() < 0.5` and runs per input row. PostgreSQL's
+        // HAVING classification therefore cannot gate the rule, and the rule
+        // recurses into itself past any wrapper, so a fragment with HAVING
+        // runs without it and keeps all other DataFusion rewrites. Scan
+        // restrictions reach the provider through the scan binding either way.
         let optimizer_rules = has_having.then(|| {
             state
                 .optimizers()

@@ -175,7 +175,7 @@ impl QueryExpressionPlanner {
         let repr = value
             .numeric_repr(|leaf| match *leaf {
                 ExecutionExpr::Output(output) => {
-                    scope.outputs()?.output_execution_type(output)
+                    self.output_execution_type(output, scope)
                 }
                 ExecutionExpr::Value(value) => self
                     .runtime_specs

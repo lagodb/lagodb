@@ -93,6 +93,15 @@ impl ParallelTableProvider {
             .position(attno)
             .map(|position| self.schema.field(position).name().as_str())
     }
+
+    /// How the bound provider evaluates the scan restriction conjunct
+    /// `filter`.
+    pub(in crate::datafusion) fn filter_support(
+        &self,
+        filter: &Expr,
+    ) -> Result<TableProviderFilterPushDown> {
+        StaticFilterSet::support(filter, self.schema.as_ref(), &self.backend.bound)
+    }
 }
 
 impl fmt::Debug for ParallelTableProvider {
@@ -122,13 +131,7 @@ impl TableProvider for ParallelTableProvider {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         filters
             .iter()
-            .map(|filter| {
-                StaticFilterSet::support(
-                    filter,
-                    self.schema.as_ref(),
-                    &self.backend.bound,
-                )
-            })
+            .map(|filter| self.filter_support(filter))
             .collect()
     }
 

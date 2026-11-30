@@ -68,6 +68,17 @@ impl<'query> QueryShape<'query> {
             && self.query.limitCount.is_null()
     }
 
+    /// A grouped subquery in FROM read as an aggregate relation: its rows are
+    /// exactly the aggregate's groups that pass HAVING, with no SubLink
+    /// whose SubPlan or InitPlan the relation tree would have to evaluate.
+    pub(super) fn supports_aggregate_relation(&self) -> bool {
+        self.supports_aggregate()
+            && !self.query.hasSubLinks
+            && self.query.distinctClause.is_null()
+            && self.query.limitOffset.is_null()
+            && self.query.limitCount.is_null()
+    }
+
     /// A correlated scalar subquery decorrelated into an aggregate grouped by
     /// its correlation columns: one ungrouped aggregate row per outer row,
     /// with nothing above the aggregate that could change that row.

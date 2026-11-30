@@ -1,0 +1,154 @@
+//! A correlated scalar subquery's planner scope read without its correlation.
+//!
+//! PostgreSQL plans the subquery once, with each correlated outer value as a
+//! PARAM_EXEC Param that the SubPlan sets per outer row (`build_subplan`,
+//! subselect.c). The decorrelated scope reads the subquery's relations
+//! without the equalities `inner_column = Param`; their inner columns become
+//! grouping columns joined to the outer arguments. The Params then have no
+//! setter, so expression lowering declines every other reference to them,
+//! wherever PostgreSQL placed it: in this scope or in a subquery nested in it
+//! (`subquery_push_qual` pushes `s.c = $n` into a subquery in FROM).
+
+use std::{mem, ptr};
+
+use lagodb_core::expr::PgComparisonOp;
+use lagodb_core::expr::pg::{PgExprRef, PgOpExpr};
+use lagodb_query::plan::RelationValueRef;
+use pgrx::pg_sys;
+
+use super::super::RelationTreePlanner;
+use crate::query_host::planning::expression::QueryExpressionPlanner;
+
+pub(in crate::query_host::planning::relation_tree) struct ScopeCorrelation {
+    outer_root: *mut pg_sys::PlannerInfo,
+    subplan: *mut pg_sys::SubPlan,
+    correlations: Vec<Correlation>,
+}
+
+/// One inner equality `inner = Param` and the outer value setting Param.
+pub(super) struct Correlation {
+    pub(super) inner: *mut pg_sys::Expr,
+    pub(super) comparison: PgComparisonOp,
+    pub(super) outer: RelationValueRef,
+    parameter: i32,
+}
+
+impl ScopeCorrelation {
+    pub(super) const fn new(
+        outer_root: *mut pg_sys::PlannerInfo,
+        subplan: *mut pg_sys::SubPlan,
+    ) -> Self {
+        Self {
+            outer_root,
+            subplan,
+            correlations: Vec::new(),
+        }
+    }
+
+    /// The PARAM_EXEC ids the SubPlan sets: PostgreSQL's own `parParam`.
+    pub(in crate::query_host::planning::relation_tree) fn parameters(
+        &self,
+    ) -> *mut pg_sys::List {
+        unsafe { (*self.subplan).parParam }
+    }
+}
+
+impl RelationTreePlanner {
+    /// Take the correlation equalities out of `restrictions` of a relation in
+    /// `root`'s decorrelated scope, returning the other restrictions. A
+    /// restriction reading a correlated Param in any other form declines.
+    pub(in crate::query_host::planning::relation_tree) unsafe fn take_correlations(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        restrictions: *mut pg_sys::List,
+    ) -> Option<*mut pg_sys::List> {
+        let scope = self.scope(root)?.correlation.as_ref()?;
+        let (outer_root, subplan) = (scope.outer_root, scope.subplan);
+        let parameters = unsafe { (*subplan).parParam };
+        let parameter_count = unsafe { pg_sys::list_length(parameters) };
+        let mut correlations = Vec::new();
+        let mut uncorrelated = ptr::null_mut();
+        for index in 0..unsafe { pg_sys::list_length(restrictions) } {
+            let restriction = unsafe { pg_sys::list_nth(restrictions, index) }
+                .cast::<pg_sys::RestrictInfo>();
+            let clause = unsafe { (*restriction).clause };
+            if !unsafe { pg_sys::contain_exec_param(clause.cast(), parameters) } {
+                uncorrelated =
+                    unsafe { pg_sys::lappend(uncorrelated, restriction.cast()) };
+                continue;
+            }
+            let (inner, parameter, comparison) =
+                unsafe { Self::correlation_operands(clause) }?;
+            let position = (0..parameter_count).find(|&position| unsafe {
+                pg_sys::list_nth_int(parameters, position) == parameter
+            })?;
+            let argument = unsafe { pg_sys::list_nth((*subplan).args, position) }
+                .cast::<pg_sys::Expr>();
+            let outer =
+                unsafe { self.expressions.inspect_join_value(outer_root, argument) }
+                    .ok()?;
+            correlations.push(Correlation {
+                inner,
+                comparison,
+                outer,
+                parameter,
+            });
+        }
+        self.scope_mut(root)?
+            .correlation
+            .as_mut()?
+            .correlations
+            .extend(correlations);
+        Some(uncorrelated)
+    }
+
+    /// The correlation equalities of `root`'s decorrelated scope, once its
+    /// relation tree is built and every correlated Param has one.
+    pub(super) fn finish_correlations(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+    ) -> Option<Vec<Correlation>> {
+        let correlation = self.scope_mut(root)?.correlation.as_mut()?;
+        let parameters = correlation.parameters();
+        let covered =
+            (0..unsafe { pg_sys::list_length(parameters) }).all(|position| {
+                let parameter = unsafe { pg_sys::list_nth_int(parameters, position) };
+                correlation
+                    .correlations
+                    .iter()
+                    .any(|correlation| correlation.parameter == parameter)
+            });
+        covered.then(|| mem::take(&mut correlation.correlations))
+    }
+
+    /// `inner_column = Param` in either argument order: the inner column
+    /// expression, the PARAM_EXEC id and the comparison.
+    unsafe fn correlation_operands(
+        clause: *mut pg_sys::Expr,
+    ) -> Option<(*mut pg_sys::Expr, i32, PgComparisonOp)> {
+        let operator =
+            PgOpExpr::try_from_expr(unsafe { PgExprRef::from_raw(clause) })?;
+        let (first, second) = operator.binary_operands()?;
+        let (first, second) = (first.as_ptr(), second.as_ptr());
+        let parameter = |expression: *mut pg_sys::Expr| {
+            let direct =
+                unsafe { QueryExpressionPlanner::unwrap_relabel(expression) };
+            (unsafe { (*direct).type_ } == pg_sys::NodeTag::T_Param)
+                .then(|| direct.cast::<pg_sys::Param>())
+                .filter(|&parameter| unsafe {
+                    (*parameter).paramkind == pg_sys::ParamKind::PARAM_EXEC
+                })
+                .map(|parameter| unsafe { (*parameter).paramid })
+        };
+        let is_column = |expression: *mut pg_sys::Expr| unsafe {
+            (*QueryExpressionPlanner::unwrap_relabel(expression)).type_
+                == pg_sys::NodeTag::T_Var
+        };
+        let (inner, parameter) = match (parameter(first), parameter(second)) {
+            (None, Some(parameter)) if is_column(first) => (first, parameter),
+            (Some(parameter), None) if is_column(second) => (second, parameter),
+            _ => return None,
+        };
+        Some((inner, parameter, operator.comparison_op()))
+    }
+}

@@ -3,10 +3,16 @@
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
-use datafusion::catalog::TableProvider;
-use datafusion::common::{Column, Result, TableReference};
+use async_trait::async_trait;
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::{Column, DataFusionError, Result, TableReference};
 use datafusion::datasource::{empty::EmptyTable, provider_as_source};
-use datafusion::logical_expr::{LogicalPlanBuilder, TableSource, UNNAMED_TABLE};
+use datafusion::logical_expr::expr_rewriter::unnormalize_col;
+use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
+use datafusion::logical_expr::{
+    Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType, UNNAMED_TABLE,
+};
+use datafusion::physical_plan::ExecutionPlan;
 use lagodb_core::query_contract::ScanId;
 use pgrx::pg_sys;
 
@@ -61,15 +67,14 @@ enum ScanProvider {
 }
 
 impl ScanProvider {
-    fn source(&self) -> Arc<dyn TableSource> {
-        let provider: Arc<dyn TableProvider> = match self {
+    fn table_provider(&self) -> Arc<dyn TableProvider> {
+        match self {
             Self::Serial(provider) => provider.clone(),
             Self::Parallel(provider) => provider.clone(),
             Self::Planning { schema, .. } => {
                 Arc::new(EmptyTable::new(Arc::clone(schema)))
             }
-        };
-        provider_as_source(provider)
+        }
     }
 
     fn column_name(&self, attno: pg_sys::AttrNumber) -> Option<&str> {
@@ -80,6 +85,94 @@ impl ScanProvider {
                 Some(schema.field(positions.position(attno)?).name())
             }
         }
+    }
+
+    /// Admission binds no provider, so every conjunct stays above the scan.
+    fn filter_support(&self, filter: &Expr) -> Result<TableProviderFilterPushDown> {
+        match self {
+            Self::Serial(provider) => provider.filter_support(filter),
+            Self::Parallel(provider) => provider.filter_support(filter),
+            Self::Planning { .. } => Ok(TableProviderFilterPushDown::Unsupported),
+        }
+    }
+}
+
+/// A bound provider reading the scan restriction conjuncts it supports.
+///
+/// The conjuncts stay outside the logical plan, so the provider plans exactly
+/// the expressions whose support it reported. DataFusion would simplify
+/// `TableScan.filters`, rewriting `starts_with` into a LIKE that no provider
+/// predicate represents. They are held unqualified and a filter
+/// `push_down_filter` offers is compared unqualified, since it arrives under
+/// the scan's own table name; the provider maps columns by name.
+#[derive(Debug)]
+struct RestrictedProvider {
+    provider: Arc<dyn TableProvider>,
+    /// Each conjunct with the support the provider reported for it.
+    filters: Box<[(Expr, TableProviderFilterPushDown)]>,
+}
+
+impl RestrictedProvider {
+    fn held(&self, filter: &Expr) -> Option<&TableProviderFilterPushDown> {
+        let filter = unnormalize_col(filter.clone());
+        self.filters
+            .iter()
+            .find(|(held, _)| *held == filter)
+            .map(|(_, support)| support)
+    }
+}
+
+#[async_trait]
+impl TableProvider for RestrictedProvider {
+    fn schema(&self) -> SchemaRef {
+        self.provider.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.provider.table_type()
+    }
+
+    /// A held conjunct keeps the support it was given, and the scan reads
+    /// it once, as `push_down_filter` merges a repeated TableScan filter. It
+    /// returns as the Inexact residual left above, or as a filter DataFusion
+    /// derives across join keys.
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        filters
+            .iter()
+            .map(|&filter| {
+                if let Some(support) = self.held(filter) {
+                    return Ok(support.clone());
+                }
+                self.provider
+                    .supports_filters_pushdown(&[filter])?
+                    .pop()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "table provider reported no filter support".to_owned(),
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let filters = self
+            .filters
+            .iter()
+            .map(|(filter, _)| filter)
+            .chain(filters.iter().filter(|filter| self.held(filter).is_none()))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.provider.scan(state, projection, &filters, limit).await
     }
 }
 
@@ -100,10 +193,47 @@ impl ScanBinding {
         }
     }
 
-    pub(super) fn plan(&self) -> Result<LogicalPlanBuilder> {
+    /// The scan reading `filter`, its PostgreSQL restriction.
+    ///
+    /// The restriction reaches the provider here, whatever DataFusion rules
+    /// run, since HAVING disables `push_down_filter`. The provider reads each
+    /// conjunct it supports for pruning; one it evaluates inexactly or not at
+    /// all stays in the Filter above. A filter DataFusion derives later, such
+    /// as one inferred across join keys, still reaches the provider through
+    /// `push_down_filter`.
+    pub(super) fn plan(&self, filter: Option<Expr>) -> Result<LogicalPlanBuilder> {
+        let mut scan_filters = Vec::new();
+        let mut residual = Vec::new();
+        for conjunct in filter.map(split_conjunction_owned).unwrap_or_default() {
+            match self.provider.filter_support(&conjunct)? {
+                support @ TableProviderFilterPushDown::Exact => {
+                    scan_filters.push((unnormalize_col(conjunct), support));
+                }
+                support @ TableProviderFilterPushDown::Inexact => {
+                    scan_filters.push((unnormalize_col(conjunct.clone()), support));
+                    residual.push(conjunct);
+                }
+                TableProviderFilterPushDown::Unsupported => residual.push(conjunct),
+            }
+        }
+        let mut provider = self.provider.table_provider();
+        if !scan_filters.is_empty() {
+            provider = Arc::new(RestrictedProvider {
+                provider,
+                filters: scan_filters.into_boxed_slice(),
+            });
+        }
         // Preserve SessionContext::read_table(...).alias(...) plan shape.
-        LogicalPlanBuilder::scan(UNNAMED_TABLE, self.provider.source(), None)?
-            .alias(self.qualifier.clone())
+        let scan = LogicalPlanBuilder::scan(
+            UNNAMED_TABLE,
+            provider_as_source(provider),
+            None,
+        )?
+        .alias(self.qualifier.clone())?;
+        match conjunction(residual) {
+            Some(predicate) => scan.filter(predicate),
+            None => Ok(scan),
+        }
     }
 
     pub(super) fn column(&self, attno: pg_sys::AttrNumber) -> Option<Column> {

@@ -37,7 +37,7 @@ pub use semantics::{
 pub use sort::{SortExpr, SortNode};
 
 use lagodb_core::expr::ColumnRef;
-use lagodb_core::query_contract::{OutputId, ScanId};
+use lagodb_core::query_contract::ScanId;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum QueryPlanError {
@@ -251,17 +251,38 @@ impl QueryFragment {
         }
     }
 
-    /// Whether the validated operator tree contains a post-aggregate filter.
+    /// Whether the validated operator tree contains a post-aggregate filter:
+    /// the query's HAVING, or that of an aggregate in its relation tree.
     ///
     /// Join post-filters are also standalone Filter nodes, so only a Filter
     /// directly above Aggregate represents HAVING.
     pub(crate) fn has_having_filter(&self) -> bool {
-        matches!(
-            self.output_project(),
-            Some(project)
-                if matches!(project.input(), QueryNode::Filter(filter)
-                    if matches!(filter.input(), QueryNode::Aggregate(_)))
-        )
+        Self::contains_having_filter(&self.root)
+    }
+
+    fn contains_having_filter(node: &QueryNode) -> bool {
+        match node {
+            QueryNode::Scan(_) => false,
+            QueryNode::Filter(filter) => {
+                matches!(filter.input(), QueryNode::Aggregate(_))
+                    || Self::contains_having_filter(filter.input())
+            }
+            QueryNode::Join(join) => {
+                Self::contains_having_filter(join.left())
+                    || Self::contains_having_filter(join.right())
+            }
+            QueryNode::Aggregate(aggregate) => {
+                Self::contains_having_filter(aggregate.input())
+            }
+            QueryNode::Distinct(distinct) => {
+                Self::contains_having_filter(distinct.input())
+            }
+            QueryNode::Sort(sort) => Self::contains_having_filter(sort.input()),
+            QueryNode::Limit(limit) => Self::contains_having_filter(limit.input()),
+            QueryNode::Project(project) => {
+                Self::contains_having_filter(project.input())
+            }
+        }
     }
 
     pub(crate) fn validate(
@@ -310,51 +331,20 @@ impl QueryFragment {
 
     fn validate_join(join: &JoinNode) -> Result<(), QueryPlanError> {
         Self::validate_relation_tree(join.left())?;
-        match join.right() {
-            QueryNode::Aggregate(aggregate) => {
-                Self::validate_scalar_aggregate_join(join, aggregate)
-            }
-            right => Self::validate_relation_tree(right),
-        }
+        Self::validate_relation_tree(join.right())
     }
 
-    /// A decorrelated scalar subquery: a LEFT join of the outer rows to the
-    /// subquery's aggregate grouped by its correlation columns, keyed by outer
-    /// column = grouping output. Keys covering every group match each outer
-    /// row with at most one aggregate row. Every other aggregate stays above
-    /// the tree.
-    fn validate_scalar_aggregate_join(
-        join: &JoinNode,
-        aggregate: &AggregateNode,
-    ) -> Result<(), QueryPlanError> {
-        let keyed = |output: OutputId| {
-            join.keys().iter().any(|key| {
-                matches!(key.right(), RelationValueRef::Output { output: keyed, .. }
-                    if keyed == output)
-            })
-        };
-        if join.join_type() != JoinType::Left
-            || join.null_aware()
-            || join.mark_filter().is_some()
-            || join.on_filter().is_some()
-            || aggregate.groups().is_empty()
-            || !join.keys().iter().all(|key| {
-                matches!(key.left(), RelationValueRef::Column(_))
-                    && matches!(key.right(), RelationValueRef::Output { output, .. }
-                        if aggregate.groups().iter().any(|group| group.output() == output))
-            })
-            || !aggregate.groups().iter().all(|group| keyed(group.output()))
-        {
-            return Err(QueryPlanError::UnsupportedTopology);
-        }
-        Self::validate_relation_tree(aggregate.input())
-    }
-
+    /// A relation tree: scans, filters and joins, with grouped aggregates as
+    /// inputs (a decorrelated scalar subquery, or a grouped subquery in
+    /// FROM). Their outputs are scoped by the node validator below.
     fn validate_relation_tree(node: &QueryNode) -> Result<(), QueryPlanError> {
         match node {
             QueryNode::Scan(_) => Ok(()),
             QueryNode::Filter(filter) => Self::validate_relation_tree(filter.input()),
             QueryNode::Join(join) => Self::validate_join(join),
+            QueryNode::Aggregate(aggregate) => {
+                Self::validate_relation_tree(aggregate.input())
+            }
             _ => Err(QueryPlanError::UnsupportedTopology),
         }
     }

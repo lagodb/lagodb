@@ -1,5 +1,6 @@
 //! Base-restriction classification and exact SubPlan lifting.
 
+mod correlation;
 mod extraction;
 mod scalar;
 
@@ -9,10 +10,10 @@ use lagodb_query::plan::JoinType;
 use pgrx::pg_sys;
 
 use super::node::{RelationScan, RelationScanFilter};
-use super::{RelationBinding, RelationNode, RelationTreePlanner};
+use super::{RelationNode, RelationTreePlanner, ScanBinding};
 use crate::query_host::planning::candidate::SingleRelationCandidate;
 use crate::query_host::planning::expression::{ExpressionScope, PredicateDomain};
-use crate::query_host::planning::planner_info::PlannerInfoExt;
+pub(super) use correlation::ScopeCorrelation;
 pub(super) use scalar::LiftedScalarSubPlan;
 
 #[derive(Clone, Copy)]
@@ -54,19 +55,35 @@ impl ClassifiedRestrictions {
 }
 
 impl RelationTreePlanner {
-    pub(super) unsafe fn build_scan_with_restrictions(
+    /// Build the scan of `binding` under its base restrictions. In a scope
+    /// read without its correlation, the correlation equalities are taken
+    /// out first.
+    pub(super) unsafe fn build_scan_in_scope(
         &mut self,
         root: *mut pg_sys::PlannerInfo,
-        binding: RelationBinding,
+        binding: ScanBinding,
         allow_mark: bool,
     ) -> Option<RelationNode> {
+        let restrictions = unsafe { (*binding.relation.input_rel).baserestrictinfo };
+        if !self.is_decorrelated(root) {
+            return unsafe {
+                self.build_scan_from_restrictions(
+                    root,
+                    binding,
+                    restrictions,
+                    allow_mark,
+                    false,
+                )
+            };
+        }
+        let uncorrelated = unsafe { self.take_correlations(root, restrictions) }?;
         unsafe {
             self.build_scan_from_restrictions(
                 root,
                 binding,
-                (*binding.relation.input_rel).baserestrictinfo,
+                uncorrelated,
                 allow_mark,
-                false,
+                true,
             )
         }
     }
@@ -77,7 +94,7 @@ impl RelationTreePlanner {
     unsafe fn build_scan_from_restrictions(
         &mut self,
         root: *mut pg_sys::PlannerInfo,
-        binding: RelationBinding,
+        binding: ScanBinding,
         restrictions: *mut pg_sys::List,
         allow_mark: bool,
         partial: bool,
@@ -283,7 +300,7 @@ impl RelationTreePlanner {
         .ok()?;
         let key = unsafe { self.orient_join_key(&left, &right, key) }?;
         let null_test = key.left().column()?;
-        if null_test.scan != self.binding(outer_root, lifted.null_varno)?.scan
+        if null_test.scan != self.scan_binding(outer_root, lifted.null_varno)?.scan
             || null_test.attno != lifted.null_attno
         {
             return None;
@@ -327,17 +344,8 @@ impl RelationTreePlanner {
         {
             return None;
         }
-        let inner_relation = unsafe { Self::find_final_relation(inner_root) }?;
-        let rtis = unsafe {
-            Self::collect_base_relids(inner_root, (*inner_root).final_join_relids())
-        }?;
-        if rtis.is_empty() {
-            return None;
-        }
-        unsafe { self.add_scope(inner_root, rtis) }?;
-        let inner = unsafe {
-            self.build_selected_subtree(inner_root, inner_relation, allow_mark)
-        }?;
+        let inner =
+            unsafe { self.build_scope_subtree(inner_root, None, allow_mark) }?;
         let output = if unsafe { (*subplan).testexpr.is_null() } {
             None
         } else {
@@ -348,7 +356,7 @@ impl RelationTreePlanner {
 
     unsafe fn estimate_scan_rows(
         root: *mut pg_sys::PlannerInfo,
-        binding: RelationBinding,
+        binding: ScanBinding,
         ordinary: *mut pg_sys::List,
     ) -> f64 {
         let source_rows = unsafe { (*binding.relation.input_rel).tuples };

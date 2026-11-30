@@ -32,9 +32,7 @@ impl QueryExpressionPlanner {
         scope: ExpressionScope<'_>,
         decimal: FixedDecimalType,
     ) -> ExpressionPlanResult<ExecutionExpr> {
-        if let Some(value) = scope
-            .outputs()
-            .and_then(|catalog| unsafe { catalog.resolve_output(expression) })
+        if let Some(value) = unsafe { self.resolve_output(expression, scope) }
             && value.decimal_type() == Some(decimal)
         {
             return Ok(value.clone());
@@ -83,10 +81,7 @@ impl QueryExpressionPlanner {
         scope: ExpressionScope<'_>,
     ) -> ExpressionPlanResult<(ExecutionExpr, FixedDecimalType)> {
         // An expression an input already computes is read from that input.
-        if let Some(value) = scope
-            .outputs()
-            .and_then(|catalog| unsafe { catalog.resolve_output(expression) })
-        {
+        if let Some(value) = unsafe { self.resolve_output(expression, scope) } {
             let decimal = value
                 .decimal_type()
                 .ok_or(ExpressionDecline::UnsupportedSemantics)?;
@@ -170,10 +165,7 @@ impl QueryExpressionPlanner {
         let operand = operand.as_ptr();
         // An output in another representation, such as an integer AVG,
         // compares on the representation path.
-        if let Some(value) = scope
-            .outputs()
-            .and_then(|catalog| unsafe { catalog.resolve_output(operand) })
-        {
+        if let Some(value) = unsafe { self.resolve_output(operand, scope) } {
             value.decimal_type()?;
         }
         self.attempt(|planner| {

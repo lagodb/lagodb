@@ -165,6 +165,7 @@ impl DistinctPlanBuilder {
         )
         .ok()?;
         Some(PlannedQuery {
+            root: self.root,
             query,
             runtime_exprs: self.expressions.take_runtime_exprs(),
             scan_target_exprs,

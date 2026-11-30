@@ -1,7 +1,5 @@
 //! Aggregate expression recognition and provider-neutral query IR construction.
 
-use std::ffi::c_int;
-
 use lagodb_core::expr::RuntimeValueLayout;
 use lagodb_core::query_contract::OutputId;
 use lagodb_query::plan::{
@@ -12,9 +10,8 @@ use pgrx::pg_sys;
 
 use super::aggregate_block::AggregateBlockBuilder;
 use super::aggregate_output::AggregateScanSlots;
-use super::expression::{PredicateDomain, QueryExpressionPlanner};
+use super::expression::QueryExpressionPlanner;
 use super::planned_query::PlannedQuery;
-use super::planner_info::PlannerInfoExt;
 use super::relation_tree::{PlannedRelationInput, PlannedRelationTree};
 
 pub(super) struct AggregatePlanBuilder {
@@ -52,24 +49,7 @@ impl AggregatePlanBuilder {
         let parse = unsafe { &*(*self.root).parse };
         let mut block =
             AggregateBlockBuilder::new(self.root, &mut self.expressions, 0);
-        let processed_groups = unsafe { (*self.root).processed_group_clause() };
-        let group_count = unsafe { pg_sys::list_length(processed_groups) };
-        for index in 0..group_count {
-            let clause = unsafe { pg_sys::list_nth(processed_groups, index) }
-                .cast::<pg_sys::SortGroupClause>();
-            let target = unsafe {
-                pg_sys::get_sortgroupref_tle(
-                    (*clause).tleSortGroupRef,
-                    parse.targetList,
-                )
-            };
-            if target.is_null() {
-                return None;
-            }
-            unsafe {
-                block.add_group((*target).expr, (*clause).eqop, (*clause).hashable)
-            }?;
-        }
+        unsafe { block.add_query_groups() }?;
 
         let mut scan_slots = AggregateScanSlots::default();
         let output_target = self.path_target;
@@ -112,28 +92,7 @@ impl AggregatePlanBuilder {
         let having = if parse.havingQual.is_null() {
             None
         } else {
-            let pulled = unsafe {
-                pg_sys::pull_var_clause(
-                    parse.havingQual,
-                    pg_sys::PVC_INCLUDE_AGGREGATES as c_int,
-                )
-            };
-            let count = unsafe { pg_sys::list_length(pulled) };
-            for index in 0..count {
-                let expression =
-                    unsafe { pg_sys::list_nth(pulled, index) }.cast::<pg_sys::Expr>();
-                if unsafe { (*expression).type_ } != pg_sys::NodeTag::T_Aggref {
-                    continue;
-                }
-                // Register the Aggref so HAVING can reference its output.
-                unsafe { block.aggregate_output(expression) }?;
-            }
-            Some(unsafe {
-                block.lower_over_outputs(
-                    parse.havingQual,
-                    Some(PredicateDomain::Having),
-                )
-            }?)
+            Some(unsafe { block.lower_having(parse.havingQual) }?)
         };
         let (groups, aggregates) = block.into_parts();
 
@@ -166,6 +125,7 @@ impl AggregatePlanBuilder {
         )
         .ok()?;
         Some(PlannedQuery {
+            root: self.root,
             query,
             runtime_exprs: self.expressions.take_runtime_exprs(),
             scan_target_exprs,

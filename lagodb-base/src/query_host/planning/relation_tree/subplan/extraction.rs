@@ -198,7 +198,7 @@ impl RelationTreePlanner {
         QueryShape::new(parse).supports_lifted_subquery()
     }
 
-    pub(super) unsafe fn find_final_relation(
+    pub(in crate::query_host::planning::relation_tree) unsafe fn find_final_relation(
         root: *mut pg_sys::PlannerInfo,
     ) -> Option<*mut pg_sys::RelOptInfo> {
         let count = unsafe { pg_sys::list_length((*root).join_rel_list) };

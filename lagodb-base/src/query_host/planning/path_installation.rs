@@ -92,10 +92,13 @@ impl QueryPathInstallation {
         self.encode_and_install(scans, settings.execution, cost, parallel_safe)
     }
 
+    /// PostgreSQL's parallel-hazard walk descends from the Query into its
+    /// subqueries in FROM and judges each SubPlan by its own flag
+    /// (`max_parallel_hazard_walker`, clauses.c), so the CustomPath's own
+    /// Query covers every scope its relation tree imported.
     fn parallel_safe(&self) -> bool {
-        self.planned.scans.first().is_some_and(|scan| unsafe {
-            pg_sys::is_parallel_safe(scan.root, (*scan.root).parse.cast())
-        })
+        let root = self.planned.root;
+        unsafe { pg_sys::is_parallel_safe(root, (*root).parse.cast()) }
     }
 
     fn declines_auto_fallback(&self) -> bool {

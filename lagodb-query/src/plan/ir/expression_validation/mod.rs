@@ -167,14 +167,25 @@ impl<'a> PlanExpressionValidator<'a> {
                 }
                 let mut joined_columns = left.columns.clone();
                 joined_columns.extend_from_slice(&right.columns);
-                // Topology validation proves the inputs' outputs disjoint.
+                // Topology validation proves the inputs' outputs disjoint. An
+                // output of a NULL-extended input is nullable above the join.
+                let join_type = join.join_type();
+                let extend = |fact: &Option<OutputFact>, null_extended: bool| {
+                    fact.map(|fact| OutputFact {
+                        nullable: fact.nullable || null_extended,
+                        ..fact
+                    })
+                };
                 let joined = NodeFacts {
                     columns: joined_columns,
                     outputs: left
                         .outputs
                         .iter()
                         .zip(&right.outputs)
-                        .map(|(left, right)| left.or(*right))
+                        .map(|(left, right)| {
+                            extend(left, join_type.null_extends_left())
+                                .or(extend(right, join_type.null_extends_right()))
+                        })
                         .collect(),
                 };
                 if let Some(filter) = join.on_filter() {
@@ -183,7 +194,7 @@ impl<'a> PlanExpressionValidator<'a> {
                 if let Some(filter) = join.mark_filter() {
                     let _ = Self::column_type(filter.null_test(), &left)?;
                 }
-                if join.join_type().emits_right() {
+                if join_type.emits_right() {
                     Ok(joined)
                 } else {
                     Ok(left)
@@ -237,12 +248,14 @@ impl<'a> PlanExpressionValidator<'a> {
                         if matches!(filter.input(), QueryNode::Aggregate(_))
                 );
                 for expression in project.expressions() {
-                    let supported = if projects_semantic_outputs {
-                        matches!(expression.expression(), ExecutionExpr::Output(_))
-                    } else {
-                        !matches!(expression.expression(), ExecutionExpr::Output(_))
-                    };
-                    if !supported {
+                    // A relation tree's outputs are those of aggregates inside
+                    // it, which a relation projection may read directly.
+                    if projects_semantic_outputs
+                        && !matches!(
+                            expression.expression(),
+                            ExecutionExpr::Output(_)
+                        )
+                    {
                         return Err(QueryPlanError::UnsupportedTopology);
                     }
                     let (result_type, nullable) = match expression.expression() {
@@ -268,7 +281,8 @@ impl<'a> PlanExpressionValidator<'a> {
                     if result_type != expression.result_type() {
                         return Err(QueryPlanError::TupleLayoutTypeMismatch);
                     }
-                    if nullable != expression.nullable() {
+                    // A slot may declare a non-null value nullable.
+                    if nullable && !expression.nullable() {
                         return Err(QueryPlanError::TupleLayoutNullabilityMismatch);
                     }
                     outputs[expression.output().index()] = Some(OutputFact {

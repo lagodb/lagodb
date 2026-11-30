@@ -309,6 +309,22 @@ CROSS JOIN LATERAL jsonb_path_query_first(plan,
     AS selected(scan);
 ROLLBACK;
 
+-- The scan's WHERE reaches the provider even under HAVING, which prunes the
+-- data file whose bounds exclude it.
+CREATE TABLE query_offload_explain_files (id integer, key integer) USING iceberg;
+INSERT INTO query_offload_explain_files VALUES (1, 1), (2, 1);
+INSERT INTO query_offload_explain_files VALUES (11, 2), (12, 2);
+SELECT (scan->>'Data Files Selected')::int AS selected,
+       (scan->>'Data Files Pruned')::int AS pruned
+FROM query_offload_explain_json(
+    'ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF',
+    'SELECT key, count(*) FROM query_offload_explain_files
+     WHERE id > 10 GROUP BY key HAVING count(*) > 1'
+) AS document(plan)
+CROSS JOIN LATERAL jsonb_path_query_first(plan,
+    '$[0].Plan.** ? (@."Node Type" == "Table Scan")') AS scan;
+DROP TABLE query_offload_explain_files;
+
 DROP FUNCTION query_offload_explain_json(text, text);
 DROP FUNCTION pg_temp.explain_analyze_text(text, boolean, boolean, boolean);
 DROP TABLE query_offload_explain_right;

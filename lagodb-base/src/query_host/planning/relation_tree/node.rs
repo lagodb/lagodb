@@ -1,10 +1,10 @@
 //! Planner relation-tree nodes and late scan materialization.
 
 use lagodb_core::expr::ColumnRef;
-use lagodb_core::query_contract::ScanId;
+use lagodb_core::query_contract::{OutputId, ScanId};
 use lagodb_query::plan::{
     AggCall, AggregateNode, ExecutionExpr, FilterNode, GroupExpr, JoinKey, JoinNode,
-    JoinType, QueryNode, ScanNode,
+    JoinType, QueryNode, RelationValueRef, ScanNode,
 };
 use pgrx::pg_sys;
 
@@ -56,16 +56,23 @@ pub(super) enum RelationNode {
         predicates: Vec<ExecutionExpr>,
         estimated_rows: f64,
     },
-    /// A decorrelated scalar subquery's aggregate, grouped by its correlation
-    /// columns. It is only the right input of a LEFT join, which reads its
-    /// outputs; its scans belong to the subquery's planner scope and are
-    /// emitted to no ancestor.
+    /// An aggregate over another planner scope's relation tree: a decorrelated
+    /// scalar subquery grouped by its correlation columns, or a grouped
+    /// subquery in FROM. Ancestors read only its outputs; its scans belong to
+    /// the subquery's planner scope and are emitted to no ancestor.
     Aggregate {
         input: Box<Self>,
         groups: Box<[GroupExpr]>,
         aggregates: Box<[AggCall]>,
         estimated_rows: f64,
         estimated_width: i32,
+    },
+    /// The boundary of a subquery RTE of this tree's planner scope. It names
+    /// the RTE for the outer scope's selectivity estimation and is no
+    /// operator of its own.
+    Subquery {
+        range_table_index: pg_sys::Index,
+        input: Box<Self>,
     },
 }
 
@@ -95,6 +102,31 @@ impl RelationNode {
             Self::Join { estimated_rows, .. } => *estimated_rows,
             Self::Filter { estimated_rows, .. }
             | Self::Aggregate { estimated_rows, .. } => *estimated_rows,
+            Self::Subquery { input, .. } => input.estimated_rows(),
+        }
+    }
+
+    /// An Aggregate over `input`, whose width is that of its outputs.
+    pub(super) fn aggregate(
+        input: Self,
+        groups: Box<[GroupExpr]>,
+        aggregates: Box<[AggCall]>,
+        estimated_rows: f64,
+    ) -> Self {
+        let estimated_width = groups
+            .iter()
+            .map(GroupExpr::result_type)
+            .chain(aggregates.iter().map(AggCall::result_type))
+            .map(|value_type| unsafe {
+                pg_sys::get_typavgwidth(value_type.type_oid, value_type.typmod)
+            })
+            .sum();
+        Self::Aggregate {
+            input: Box::new(input),
+            groups,
+            aggregates,
+            estimated_rows,
+            estimated_width,
         }
     }
 
@@ -102,9 +134,9 @@ impl RelationNode {
         match self {
             Self::Scan(_) => false,
             Self::Join { .. } => true,
-            Self::Filter { input, .. } | Self::Aggregate { input, .. } => {
-                input.contains_join()
-            }
+            Self::Filter { input, .. }
+            | Self::Aggregate { input, .. }
+            | Self::Subquery { input, .. } => input.contains_join(),
         }
     }
 
@@ -119,7 +151,42 @@ impl RelationNode {
                 ..
             } => left.emits(scan) || (join_type.emits_right() && right.emits(scan)),
             Self::Filter { input, .. } => input.emits(scan),
-            Self::Aggregate { .. } => false,
+            Self::Aggregate { .. } | Self::Subquery { .. } => false,
+        }
+    }
+
+    /// Whether this subtree emits `output`, defined by an Aggregate in it.
+    pub(super) fn emits_output(&self, output: OutputId) -> bool {
+        match self {
+            Self::Scan(_) => false,
+            Self::Join {
+                join_type,
+                left,
+                right,
+                ..
+            } => {
+                left.emits_output(output)
+                    || (join_type.emits_right() && right.emits_output(output))
+            }
+            Self::Filter { input, .. } | Self::Subquery { input, .. } => {
+                input.emits_output(output)
+            }
+            Self::Aggregate {
+                groups, aggregates, ..
+            } => {
+                groups.iter().any(|group| group.output() == output)
+                    || aggregates
+                        .iter()
+                        .any(|aggregate| aggregate.output() == output)
+            }
+        }
+    }
+
+    /// Whether this subtree emits the value `value` reads.
+    pub(super) fn emits_value(&self, value: RelationValueRef) -> bool {
+        match value {
+            RelationValueRef::Column(column) => self.emits(column.scan),
+            RelationValueRef::Output { output, .. } => self.emits_output(output),
         }
     }
 
@@ -138,6 +205,9 @@ impl RelationNode {
             Self::Filter { input, .. } => unsafe { input.add_relids(relids) },
             // The subquery's relids name its own planner's range table.
             Self::Aggregate { .. } => relids,
+            Self::Subquery {
+                range_table_index, ..
+            } => unsafe { pg_sys::bms_add_member(relids, *range_table_index as i32) },
         }
     }
 
@@ -269,6 +339,7 @@ impl RelationNode {
                 )
                 .ok()?,
             )),
+            Self::Subquery { input, .. } => input.materialize(expressions, scans),
         }
     }
 

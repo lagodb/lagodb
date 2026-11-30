@@ -2,9 +2,11 @@
 
 mod costing;
 mod equivalence;
+mod join_path;
 mod node;
 mod selected_path;
 mod subplan;
+mod subquery;
 
 use std::ptr;
 
@@ -12,11 +14,14 @@ use lagodb_core::expr::planning::PlanRelationResolver;
 use lagodb_core::query_contract::ScanId;
 use pgrx::pg_sys;
 
-use super::candidate::{ScannableRelation, SingleRelationCandidate};
+use super::candidate::{
+    ScannableRelation, SingleRelationCandidate, SubqueryRelation,
+};
 use super::expression::{ExpressionSourceCatalog, QueryExpressionPlanner};
 use super::planner_info::PlannerInfoExt;
 pub(super) use node::PlannedRelationInput;
 use node::RelationNode;
+use subplan::ScopeCorrelation;
 
 pub(super) struct PlannedRelationTree {
     input: PlannedRelationInput,
@@ -34,17 +39,20 @@ impl PlannedRelationTree {
 }
 
 /// One PostgreSQL PlannerInfo namespace. RTIs are dense inside this scope but
-/// can repeat in another scope belonging to a lifted SubPlan.
+/// can repeat in another scope belonging to a lifted SubPlan or an imported
+/// subquery.
 struct PlannerRelationScope {
     root: *mut pg_sys::PlannerInfo,
     relations_by_rti: Box<[Option<RelationBinding>]>,
+    /// The correlation of a scalar subquery scope read without it. Its
+    /// relations' restrictions and join rows then differ from PostgreSQL's.
+    correlation: Option<ScopeCorrelation>,
 }
 
 /// Origin needed for planner-scope-local equivalence-class inspection.
 #[derive(Clone, Copy)]
 struct ScanOrigin {
     root: *mut pg_sys::PlannerInfo,
-    rti: pg_sys::Index,
 }
 
 /// Reconstructs PostgreSQL relation trees into the provider-neutral form used
@@ -60,8 +68,16 @@ pub(super) struct RelationTreePlanner {
     next_output: usize,
 }
 
+/// The relation-tree input an RTI of a scope stands for.
 #[derive(Clone, Copy)]
-pub(super) struct RelationBinding {
+pub(super) enum RelationBinding {
+    Scan(ScanBinding),
+    AggregateSubquery(SubqueryRelation),
+}
+
+/// A physical scan; ScanIds are allocated to these alone.
+#[derive(Clone, Copy)]
+pub(super) struct ScanBinding {
     pub(super) scan: ScanId,
     pub(super) relation: ScannableRelation,
 }
@@ -131,10 +147,7 @@ impl RelationTreePlanner {
                 &mut mappings,
             )
         }?;
-        let scan_origins = mappings
-            .iter()
-            .map(|&(rti, _)| ScanOrigin { root, rti })
-            .collect();
+        let scan_origins = mappings.iter().map(|_| ScanOrigin { root }).collect();
         let sources = ExpressionSourceCatalog::for_relations(
             root,
             &mappings,
@@ -148,17 +161,34 @@ impl RelationTreePlanner {
         })
     }
 
+    /// Import `root`'s complete relation tree as a subtree of this tree: an
+    /// uncorrelated subquery, or a correlated scalar subquery read without
+    /// its `correlation`.
+    unsafe fn build_scope_subtree(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        correlation: Option<ScopeCorrelation>,
+        allow_mark: bool,
+    ) -> Option<RelationNode> {
+        let relation = unsafe { Self::find_final_relation(root) }?;
+        let rtis =
+            unsafe { Self::collect_base_relids(root, (*root).final_join_relids()) }?;
+        unsafe { self.add_scope(root, rtis, correlation) }?;
+        unsafe { self.build_selected_subtree(root, relation, allow_mark) }
+    }
+
     unsafe fn add_scope(
         &mut self,
         root: *mut pg_sys::PlannerInfo,
         rtis: Vec<pg_sys::Index>,
+        correlation: Option<ScopeCorrelation>,
     ) -> Option<()> {
         if self.scopes.iter().any(|scope| scope.root == root) {
             return None;
         }
         let start = self.scan_origins.len();
         let mut mappings = Vec::with_capacity(rtis.len());
-        let scope = unsafe {
+        let mut scope = unsafe {
             Self::build_scope(
                 root,
                 rtis,
@@ -169,8 +199,13 @@ impl RelationTreePlanner {
             )
         }?;
         self.expressions.add_source_relations(root, &mappings)?;
+        if let Some(correlation) = &correlation {
+            self.expressions
+                .add_unset_parameters(correlation.parameters());
+        }
         self.scan_origins
-            .extend(mappings.iter().map(|&(rti, _)| ScanOrigin { root, rti }));
+            .extend(mappings.iter().map(|_| ScanOrigin { root }));
+        scope.correlation = correlation;
         self.scopes.push(scope);
         Some(())
     }
@@ -185,7 +220,8 @@ impl RelationTreePlanner {
     ) -> Option<PlannerRelationScope> {
         let planner = unsafe { &*root };
         let mut relations_by_rti = vec![None; planner.simple_rel_array_size as usize];
-        for (offset, rti) in rtis.into_iter().enumerate() {
+        let mut next_scan = scan_start;
+        for rti in rtis {
             let relation = unsafe { *planner.simple_rel_array.add(rti as usize) };
             let rte = unsafe { PlanRelationResolver::new(root).query_rte(rti) };
             if relation.is_null()
@@ -196,22 +232,32 @@ impl RelationTreePlanner {
             {
                 return None;
             }
-            let relation = unsafe {
-                ScannableRelation::inspect(
-                    relation,
-                    rti,
-                    rte,
-                    local_relids,
-                    runtime_outer_relids,
-                )
-            }?;
-            let scan = ScanId::from_index(scan_start.checked_add(offset)?);
-            relations_by_rti[rti as usize] = Some(RelationBinding { scan, relation });
-            mappings.push((rti, scan));
+            let binding =
+                if unsafe { (*rte).rtekind } == pg_sys::RTEKind::RTE_SUBQUERY {
+                    RelationBinding::AggregateSubquery(unsafe {
+                        SubqueryRelation::inspect(relation, rti, rte)
+                    }?)
+                } else {
+                    let relation = unsafe {
+                        ScannableRelation::inspect(
+                            relation,
+                            rti,
+                            rte,
+                            local_relids,
+                            runtime_outer_relids,
+                        )
+                    }?;
+                    let scan = ScanId::from_index(next_scan);
+                    next_scan = next_scan.checked_add(1)?;
+                    mappings.push((rti, scan));
+                    RelationBinding::Scan(ScanBinding { scan, relation })
+                };
+            relations_by_rti[rti as usize] = Some(binding);
         }
         Some(PlannerRelationScope {
             root,
             relations_by_rti: relations_by_rti.into_boxed_slice(),
+            correlation: None,
         })
     }
 
@@ -225,18 +271,45 @@ impl RelationTreePlanner {
         }
     }
 
+    fn scope(&self, root: *mut pg_sys::PlannerInfo) -> Option<&PlannerRelationScope> {
+        self.scopes.iter().find(|scope| scope.root == root)
+    }
+
+    fn scope_mut(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+    ) -> Option<&mut PlannerRelationScope> {
+        self.scopes.iter_mut().find(|scope| scope.root == root)
+    }
+
+    /// Whether `root`'s scope is read without a correlation, so that its
+    /// relation estimates are not PostgreSQL's.
+    fn is_decorrelated(&self, root: *mut pg_sys::PlannerInfo) -> bool {
+        self.scope(root)
+            .is_some_and(|scope| scope.correlation.is_some())
+    }
+
     fn binding(
         &self,
         root: *mut pg_sys::PlannerInfo,
         rti: pg_sys::Index,
     ) -> Option<RelationBinding> {
-        self.scopes
-            .iter()
-            .find(|scope| scope.root == root)?
+        self.scope(root)?
             .relations_by_rti
             .get(rti as usize)
             .copied()
             .flatten()
+    }
+
+    fn scan_binding(
+        &self,
+        root: *mut pg_sys::PlannerInfo,
+        rti: pg_sys::Index,
+    ) -> Option<ScanBinding> {
+        match self.binding(root, rti)? {
+            RelationBinding::Scan(binding) => Some(binding),
+            RelationBinding::AggregateSubquery(_) => None,
+        }
     }
 
     fn scan_origin(&self, scan: ScanId) -> Option<ScanOrigin> {
@@ -250,10 +323,19 @@ impl RelationTreePlanner {
         rti: pg_sys::Index,
         allow_mark: bool,
     ) -> Option<RelationNode> {
-        let binding = self.binding(root, rti)?;
-        if binding.relation.input_rel != relation {
-            return None;
+        match self.binding(root, rti)? {
+            RelationBinding::Scan(binding) => {
+                if binding.relation.input_rel != relation {
+                    return None;
+                }
+                unsafe { self.build_scan_in_scope(root, binding, allow_mark) }
+            }
+            RelationBinding::AggregateSubquery(subquery) => {
+                if subquery.input_rel != relation {
+                    return None;
+                }
+                unsafe { self.build_aggregate_subquery(root, subquery, allow_mark) }
+            }
         }
-        unsafe { self.build_scan_with_restrictions(root, binding, allow_mark) }
     }
 }

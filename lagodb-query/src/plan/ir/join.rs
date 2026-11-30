@@ -53,6 +53,18 @@ impl JoinType {
     pub const fn emits_right(self) -> bool {
         !matches!(self, Self::LeftSemi | Self::LeftAnti | Self::LeftMark)
     }
+
+    /// Whether the join NULL-extends rows of its left input.
+    #[inline]
+    pub const fn null_extends_left(self) -> bool {
+        matches!(self, Self::Right | Self::Full)
+    }
+
+    /// Whether the join NULL-extends rows of its right input.
+    #[inline]
+    pub const fn null_extends_right(self) -> bool {
+        matches!(self, Self::Left | Self::Full)
+    }
 }
 
 /// The only supported Mark Join shape: test (or invert) the synthetic mark,

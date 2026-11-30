@@ -1,6 +1,6 @@
-//! Transactional expression-planning state and dense source/input catalogs.
+//! Transactional expression-planning state, runtime bindings and expression
+//! scopes.
 
-use core::ffi::c_int;
 use std::mem;
 
 use lagodb_core::expr::{
@@ -60,87 +60,6 @@ impl ScopedRuntimeBinding {
     }
 }
 
-/// One PostgreSQL planner scope with its dense RTI-to-ScanId mapping.
-struct ExpressionSourceScope {
-    root: *mut pg_sys::PlannerInfo,
-    sources: Box<[Option<ScanId>]>,
-    runtime_outer_relids: *mut pg_sys::Bitmapset,
-}
-
-/// Query-local source catalog. RTIs are only unique inside one PlannerInfo;
-/// ScanIds remain unique across the complete offloaded relation tree.
-pub(in crate::query_host::planning) struct ExpressionSourceCatalog {
-    scopes: Vec<ExpressionSourceScope>,
-}
-
-impl ExpressionSourceCatalog {
-    pub(in crate::query_host::planning) fn for_relations(
-        root: *mut pg_sys::PlannerInfo,
-        relations: &[(pg_sys::Index, ScanId)],
-        runtime_outer_relids: *mut pg_sys::Bitmapset,
-    ) -> Option<Self> {
-        let mut catalog = Self { scopes: Vec::new() };
-        catalog.add_relations(root, relations, runtime_outer_relids)?;
-        Some(catalog)
-    }
-
-    pub(in crate::query_host::planning) fn add_relations(
-        &mut self,
-        root: *mut pg_sys::PlannerInfo,
-        relations: &[(pg_sys::Index, ScanId)],
-        runtime_outer_relids: *mut pg_sys::Bitmapset,
-    ) -> Option<()> {
-        if root.is_null() || self.scopes.iter().any(|scope| scope.root == root) {
-            return None;
-        }
-        let maximum = relations.iter().map(|(rti, _)| *rti as usize).max()?;
-        let mut sources = vec![None; maximum + 1];
-        for &(rti, scan) in relations {
-            if rti == 0 {
-                return None;
-            }
-            let entry = &mut sources[rti as usize];
-            if entry.replace(scan).is_some() {
-                return None;
-            }
-        }
-        self.scopes.push(ExpressionSourceScope {
-            root,
-            sources: sources.into_boxed_slice(),
-            runtime_outer_relids,
-        });
-        Some(())
-    }
-
-    pub(super) fn resolve(
-        &self,
-        root: *mut pg_sys::PlannerInfo,
-        varno: c_int,
-    ) -> Option<ScanId> {
-        let scope = self.scopes.iter().find(|scope| scope.root == root)?;
-        usize::try_from(varno)
-            .ok()
-            .and_then(|index| scope.sources.get(index))
-            .copied()
-            .flatten()
-    }
-
-    pub(super) fn is_runtime_outer(
-        &self,
-        root: *mut pg_sys::PlannerInfo,
-        varno: c_int,
-    ) -> bool {
-        varno > 0
-            && self
-                .scopes
-                .iter()
-                .find(|scope| scope.root == root)
-                .is_some_and(|scope| unsafe {
-                    pg_sys::bms_is_member(varno, scope.runtime_outer_relids)
-                })
-    }
-}
-
 /// PostgreSQL expressions whose values an input node already computes.
 pub(in crate::query_host::planning) trait OutputCatalog {
     /// The engine expression reading `expression`'s value: an aggregate
@@ -165,9 +84,24 @@ pub(in crate::query_host::planning) trait OutputCatalog {
 #[derive(Clone, Copy)]
 pub(in crate::query_host::planning) struct ExpressionScope<'a> {
     source_root: *mut pg_sys::PlannerInfo,
-    outputs: Option<&'a dyn OutputCatalog>,
+    input: ExpressionInput<'a>,
     predicate: Option<PredicateDomain>,
     scalar_domain: PredicateDomain,
+}
+
+/// The row an expression reads.
+#[derive(Clone, Copy)]
+enum ExpressionInput<'a> {
+    /// A relation-tree row: scan columns and the outputs of subqueries the
+    /// tree imported, plus the values `extra` names, such as a joined scalar
+    /// subquery's value.
+    Relation {
+        extra: Option<&'a dyn OutputCatalog>,
+    },
+    /// An aggregate's row, whose values the catalog alone defines. OutputIds
+    /// are scoped by the node defining them, so the relation tree's outputs
+    /// below the aggregate are not readable here.
+    Outputs(&'a dyn OutputCatalog),
 }
 
 impl<'a> ExpressionScope<'a> {
@@ -176,7 +110,7 @@ impl<'a> ExpressionScope<'a> {
     ) -> Self {
         Self {
             source_root,
-            outputs: None,
+            input: ExpressionInput::Relation { extra: None },
             predicate: None,
             scalar_domain: PredicateDomain::Exact,
         }
@@ -188,12 +122,27 @@ impl<'a> ExpressionScope<'a> {
     ) -> Self {
         Self {
             source_root,
-            outputs: None,
+            input: ExpressionInput::Relation { extra: None },
             predicate: Some(domain),
             scalar_domain: domain,
         }
     }
 
+    /// A predicate over a relation-tree row that also reads `extra`'s values.
+    pub(in crate::query_host::planning) const fn relation_predicate(
+        source_root: *mut pg_sys::PlannerInfo,
+        extra: &'a dyn OutputCatalog,
+        domain: PredicateDomain,
+    ) -> Self {
+        Self {
+            source_root,
+            input: ExpressionInput::Relation { extra: Some(extra) },
+            predicate: Some(domain),
+            scalar_domain: domain,
+        }
+    }
+
+    /// A predicate over an aggregate's outputs, such as HAVING.
     pub(in crate::query_host::planning) const fn output_predicate(
         source_root: *mut pg_sys::PlannerInfo,
         outputs: &'a dyn OutputCatalog,
@@ -201,7 +150,7 @@ impl<'a> ExpressionScope<'a> {
     ) -> Self {
         Self {
             source_root,
-            outputs: Some(outputs),
+            input: ExpressionInput::Outputs(outputs),
             predicate: Some(domain),
             scalar_domain: domain,
         }
@@ -215,7 +164,7 @@ impl<'a> ExpressionScope<'a> {
     ) -> Self {
         Self {
             source_root,
-            outputs: Some(outputs),
+            input: ExpressionInput::Outputs(outputs),
             predicate: None,
             scalar_domain: PredicateDomain::Exact,
         }
@@ -224,7 +173,7 @@ impl<'a> ExpressionScope<'a> {
     pub(super) const fn as_scalar(self) -> Self {
         Self {
             source_root: self.source_root,
-            outputs: self.outputs,
+            input: self.input,
             predicate: None,
             scalar_domain: self.scalar_domain,
         }
@@ -233,14 +182,23 @@ impl<'a> ExpressionScope<'a> {
     pub(super) const fn with_predicate(self, domain: PredicateDomain) -> Self {
         Self {
             source_root: self.source_root,
-            outputs: self.outputs,
+            input: self.input,
             predicate: Some(domain),
             scalar_domain: domain,
         }
     }
 
+    /// The catalog of values computed below the expression, if any.
     pub(super) const fn outputs(self) -> Option<&'a dyn OutputCatalog> {
-        self.outputs
+        match self.input {
+            ExpressionInput::Relation { extra } => extra,
+            ExpressionInput::Outputs(outputs) => Some(outputs),
+        }
+    }
+
+    /// Whether the expression reads a relation-tree row.
+    pub(super) const fn reads_relation(self) -> bool {
+        matches!(self.input, ExpressionInput::Relation { .. })
     }
 
     pub(super) const fn source_root(self) -> *mut pg_sys::PlannerInfo {

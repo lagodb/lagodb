@@ -1,25 +1,28 @@
 //! The grouping and aggregate outputs of one aggregate node.
 //!
-//! The top-level aggregate of a query block and the grouped aggregate of a
-//! decorrelated scalar subquery both allocate their outputs here: each group
-//! and distinct Aggref is numbered in the order added, from the block's first
-//! output.
+//! The top-level aggregate of a query block, the grouped aggregate of a
+//! decorrelated scalar subquery and that of a grouped subquery in FROM all
+//! allocate their outputs here: each group and distinct Aggref is numbered
+//! in the order added, from the block's first output.
 //! Outputs are scoped to the node that defines them, so two aggregate nodes
 //! in one relation tree start from disjoint first outputs.
 
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
+use std::ptr;
 
 use lagodb_core::expr::{ExprType, PgOrderingDirection};
 use lagodb_core::query_contract::OutputId;
 use lagodb_query::plan::{
-    AggCall, AggregateArguments, AggregateOrderExpr, ExecutionExpr, FixedDecimalType,
-    GroupExpr, ScalarSemantics,
+    AggCall, AggregateArguments, AggregateOrderExpr, ExecutionExpr, GroupExpr,
+    ScalarSemantics,
 };
 use pgrx::pg_sys;
 
 use super::expression::{
-    ExpressionScope, OutputCatalog, PredicateDomain, QueryExpressionPlanner,
+    ExpressionScope, OutputCatalog, OutputValue, PredicateDomain,
+    QueryExpressionPlanner,
 };
+use super::planner_info::PlannerInfoExt;
 
 pub(super) struct AggregateBlockBuilder<'a> {
     root: *mut pg_sys::PlannerInfo,
@@ -128,6 +131,117 @@ impl<'a> AggregateBlockBuilder<'a> {
         Some(output)
     }
 
+    /// PostgreSQL's estimate of the groups of `root`'s query over `rows`
+    /// input rows, from the keys left once redundant ones are removed
+    /// (`get_number_of_groups`, planner.c).
+    ///
+    /// # Safety
+    ///
+    /// `root` must be a live PlannerInfo of the current planning callback.
+    pub(super) unsafe fn estimate_query_groups(
+        root: *mut pg_sys::PlannerInfo,
+        rows: f64,
+    ) -> f64 {
+        let clauses = unsafe { (*root).processed_group_clause() };
+        if clauses.is_null() {
+            return 1.0;
+        }
+        let groups = unsafe {
+            pg_sys::get_sortgrouplist_exprs(clauses, (*(*root).parse).targetList)
+        };
+        unsafe {
+            pg_sys::estimate_num_groups(
+                root,
+                groups,
+                rows,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        }
+    }
+
+    /// PostgreSQL's estimate of the groups of the keys added so far over
+    /// `rows` input rows.
+    pub(super) unsafe fn estimate_groups(&self, rows: f64) -> f64 {
+        let mut groups = ptr::null_mut();
+        for (expression, _) in &self.groups {
+            groups = unsafe { pg_sys::lappend(groups, expression.cast()) };
+        }
+        unsafe {
+            pg_sys::estimate_num_groups(
+                self.root,
+                groups,
+                rows,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        }
+    }
+
+    /// Add every GROUP BY clause of the block's query as a grouping output.
+    ///
+    /// PostgreSQL removes the keys EquivalenceClasses prove redundant from
+    /// `processed_groupClause` only, and still aggregates by group whenever
+    /// the original `groupClause` is non-empty (`parse->groupClause ?
+    /// AGG_SORTED : AGG_PLAIN`, planner.c): a grouped aggregate over no rows
+    /// yields no row, a plain one a single row. A redundant key equals one
+    /// kept or a constant, so grouping by it too yields the same groups.
+    pub(super) unsafe fn add_query_groups(&mut self) -> Option<()> {
+        let parse = unsafe { &*(*self.root).parse };
+        let (target_list, clauses) = (parse.targetList, parse.groupClause);
+        for index in 0..unsafe { pg_sys::list_length(clauses) } {
+            let clause = unsafe { pg_sys::list_nth(clauses, index) }
+                .cast::<pg_sys::SortGroupClause>();
+            // get_sortgroupref_tle raises an ERROR rather than return NULL.
+            let target = unsafe {
+                pg_sys::get_sortgroupref_tle((*clause).tleSortGroupRef, target_list)
+            };
+            unsafe {
+                self.add_group((*target).expr, (*clause).eqop, (*clause).hashable)
+            }?;
+        }
+        Some(())
+    }
+
+    /// Lower the block query's HAVING `qual` over the block's outputs,
+    /// adding an output for every Aggref it reads.
+    pub(super) unsafe fn lower_having(
+        &mut self,
+        qual: *mut pg_sys::Node,
+    ) -> Option<ExecutionExpr> {
+        let pulled = unsafe {
+            pg_sys::pull_var_clause(qual, pg_sys::PVC_INCLUDE_AGGREGATES as c_int)
+        };
+        for index in 0..unsafe { pg_sys::list_length(pulled) } {
+            let expression =
+                unsafe { pg_sys::list_nth(pulled, index) }.cast::<pg_sys::Expr>();
+            if unsafe { (*expression).type_ } == pg_sys::NodeTag::T_Aggref {
+                unsafe { self.aggregate_output(expression) }?;
+            }
+        }
+        unsafe { self.lower_over_outputs(qual, Some(PredicateDomain::Having)) }
+    }
+
+    /// The output `output` and the engine expression reading it.
+    pub(super) fn output_value(&self, output: OutputId) -> Option<OutputValue> {
+        self.groups
+            .iter()
+            .map(|(_, group)| {
+                (group.output(), group.result_type(), group.execution_type())
+            })
+            .chain(self.aggregates.iter().map(|(_, aggregate)| {
+                (
+                    aggregate.output(),
+                    aggregate.result_type(),
+                    aggregate.execution_result_type(),
+                )
+            }))
+            .find(|(candidate, ..)| *candidate == output)
+            .map(|(output, value_type, execution_type)| {
+                OutputValue::new(output, value_type, execution_type)
+            })
+    }
+
     /// Lower an expression over this block's outputs: HAVING, or a scalar
     /// subquery's target. Every Aggref it reads must already have an output.
     ///
@@ -170,30 +284,26 @@ impl<'a> AggregateBlockBuilder<'a> {
             .groups
             .iter()
             .map(|(expression, group)| {
-                (*expression, group.output(), group.execution_type())
+                (
+                    *expression,
+                    OutputValue::new(
+                        group.output(),
+                        group.result_type(),
+                        group.execution_type(),
+                    ),
+                )
             })
             .chain(self.aggregates.iter().map(|(expression, aggregate)| {
                 (
                     *expression,
-                    aggregate.output(),
-                    aggregate.execution_result_type(),
+                    OutputValue::new(
+                        aggregate.output(),
+                        aggregate.result_type(),
+                        aggregate.execution_result_type(),
+                    ),
                 )
             }))
-            .map(|(expression, output, execution_type)| {
-                let value = match FixedDecimalType::for_type(execution_type) {
-                    Some(decimal_type) => ExecutionExpr::DecimalOutput {
-                        output,
-                        decimal_type,
-                    },
-                    None => ExecutionExpr::Output(output),
-                };
-                CatalogEntry {
-                    expression,
-                    output,
-                    execution_type,
-                    value,
-                }
-            })
+            .map(|(expression, value)| CatalogEntry { expression, value })
             .collect();
         AggregateOutputCatalog { entries }
     }
@@ -380,9 +490,7 @@ struct AggregateOutputCatalog {
 
 struct CatalogEntry {
     expression: *mut pg_sys::Expr,
-    output: OutputId,
-    execution_type: ExprType,
-    value: ExecutionExpr,
+    value: OutputValue,
 }
 
 impl OutputCatalog for AggregateOutputCatalog {
@@ -397,14 +505,14 @@ impl OutputCatalog for AggregateOutputCatalog {
                     expression.cast::<c_void>(),
                 )
             }
-            .then_some(&entry.value)
+            .then_some(entry.value.value())
         })
     }
 
     fn output_execution_type(&self, output: OutputId) -> Option<ExprType> {
         self.entries
             .iter()
-            .find(|entry| entry.output == output)
-            .map(|entry| entry.execution_type)
+            .find(|entry| entry.value.output() == output)
+            .map(|entry| entry.value.execution_type())
     }
 }

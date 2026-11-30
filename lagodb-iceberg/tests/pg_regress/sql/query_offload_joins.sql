@@ -559,7 +559,297 @@ WHERE s.__lagodb_output_0 <= (
 )
 ORDER BY s.id;
 
+-- The subquery's relations join among themselves; the correlation reaches
+-- one of them, and the minimum is compared by equality.
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.measure * 10 = (
+    SELECT min(r.measure)
+    FROM query_offload_join_right AS r
+    JOIN query_offload_join_aux AS a ON a.key_i4 = r.key_i4
+    WHERE r.key_i8 = l.key_i8
+)
+ORDER BY l.id;
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.measure * 10 = (
+    SELECT min(r.measure)
+    FROM query_offload_join_right AS r
+    JOIN query_offload_join_aux AS a ON a.key_i4 = r.key_i4
+    WHERE r.key_i8 = l.key_i8
+)
+ORDER BY l.id;
+SET lagodb.query_offload_mode = 'off';
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.measure * 10 = (
+    SELECT min(r.measure)
+    FROM query_offload_join_right AS r
+    JOIN query_offload_join_aux AS a ON a.key_i4 = r.key_i4
+    WHERE r.key_i8 = l.key_i8
+)
+ORDER BY l.id;
+
+-- PostgreSQL derives g.key_i8 = $n from the correlation and pushes it into
+-- the grouped subquery, where the decorrelated SubPlan no longer sets $n;
+-- the subquery stays a PostgreSQL SubPlan rather than failing to plan.
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.measure * 10 = (
+    SELECT min(r.measure)
+    FROM query_offload_join_right AS r
+    JOIN (
+        SELECT x.key_i4, x.key_i8
+        FROM query_offload_join_left AS x
+        GROUP BY x.key_i4, x.key_i8
+    ) AS g ON g.key_i4 = r.key_i4 AND g.key_i8 = r.key_i8
+    WHERE r.key_i8 = l.key_i8
+)
+ORDER BY l.id;
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.measure * 10 = (
+    SELECT min(r.measure)
+    FROM query_offload_join_right AS r
+    JOIN (
+        SELECT x.key_i4, x.key_i8
+        FROM query_offload_join_left AS x
+        GROUP BY x.key_i4, x.key_i8
+    ) AS g ON g.key_i4 = r.key_i4 AND g.key_i8 = r.key_i8
+    WHERE r.key_i8 = l.key_i8
+)
+ORDER BY l.id;
+
+-- A correlation in the ON clause of an outer join restricts only the
+-- NULL-extended side; grouping by it would drop the preserved rows. The
+-- subquery stays a PostgreSQL SubPlan.
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.measure * 10 = (
+    SELECT min(r.measure)
+    FROM query_offload_join_aux AS a
+    LEFT JOIN query_offload_join_right AS r
+      ON r.key_i4 = a.key_i4 AND r.key_i8 = l.key_i8
+)
+ORDER BY l.id;
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.measure * 10 = (
+    SELECT min(r.measure)
+    FROM query_offload_join_aux AS a
+    LEFT JOIN query_offload_join_right AS r
+      ON r.key_i4 = a.key_i4 AND r.key_i8 = l.key_i8
+)
+ORDER BY l.id;
+
 DROP TABLE query_offload_join_scalar;
+
+-- ============================================================================
+-- Grouped subqueries in FROM, which PostgreSQL never pulls up, are read as an
+-- aggregate and its HAVING filter inside the join tree, below the query's own
+-- aggregate. The NULL group passes HAVING but joins no row.
+-- ============================================================================
+
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT l.key_i4, sum(l.measure) AS total
+FROM query_offload_join_left AS l
+WHERE l.key_i4 IN (
+    SELECT r.key_i4
+    FROM query_offload_join_right AS r
+    GROUP BY r.key_i4
+    HAVING sum(r.measure) > 250
+)
+GROUP BY l.key_i4
+ORDER BY l.key_i4;
+SELECT l.key_i4, sum(l.measure) AS total
+FROM query_offload_join_left AS l
+WHERE l.key_i4 IN (
+    SELECT r.key_i4
+    FROM query_offload_join_right AS r
+    GROUP BY r.key_i4
+    HAVING sum(r.measure) > 250
+)
+GROUP BY l.key_i4
+ORDER BY l.key_i4;
+SET lagodb.query_offload_mode = 'off';
+SELECT l.key_i4, sum(l.measure) AS total
+FROM query_offload_join_left AS l
+WHERE l.key_i4 IN (
+    SELECT r.key_i4
+    FROM query_offload_join_right AS r
+    GROUP BY r.key_i4
+    HAVING sum(r.measure) > 250
+)
+GROUP BY l.key_i4
+ORDER BY l.key_i4;
+
+-- g.key_i4 equals l.key_i4, so PostgreSQL 16 and later group by l.id and
+-- l.key_i4 alone. HAVING still reads g.key_i4 as the query's own grouping
+-- key, not as the subquery's output of the same number.
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT l.id, l.key_i4, max(g.top) AS top
+FROM query_offload_join_left AS l
+JOIN (
+    SELECT r.key_i4, max(r.measure) AS top
+    FROM query_offload_join_right AS r
+    GROUP BY r.key_i4
+) AS g ON g.key_i4 = l.key_i4
+GROUP BY l.id, l.key_i4, g.key_i4
+HAVING max(g.top) > g.key_i4 * 100
+ORDER BY l.id;
+SELECT l.id, l.key_i4, max(g.top) AS top
+FROM query_offload_join_left AS l
+JOIN (
+    SELECT r.key_i4, max(r.measure) AS top
+    FROM query_offload_join_right AS r
+    GROUP BY r.key_i4
+) AS g ON g.key_i4 = l.key_i4
+GROUP BY l.id, l.key_i4, g.key_i4
+HAVING max(g.top) > g.key_i4 * 100
+ORDER BY l.id;
+SET lagodb.query_offload_mode = 'off';
+SELECT l.id, l.key_i4, max(g.top) AS top
+FROM query_offload_join_left AS l
+JOIN (
+    SELECT r.key_i4, max(r.measure) AS top
+    FROM query_offload_join_right AS r
+    GROUP BY r.key_i4
+) AS g ON g.key_i4 = l.key_i4
+GROUP BY l.id, l.key_i4, g.key_i4
+HAVING max(g.top) > g.key_i4 * 100
+ORDER BY l.id;
+
+-- A grouped subquery nested in another one is imported the same way.
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT a.label, s.groups
+FROM query_offload_join_aux AS a
+JOIN (
+    SELECT n.key_i4, count(*) AS groups
+    FROM (
+        SELECT r.key_i4, r.key_i8
+        FROM query_offload_join_right AS r
+        GROUP BY r.key_i4, r.key_i8
+        HAVING sum(r.measure) > 150
+    ) AS n
+    GROUP BY n.key_i4
+) AS s ON s.key_i4 = a.key_i4
+ORDER BY a.label;
+SELECT a.label, s.groups
+FROM query_offload_join_aux AS a
+JOIN (
+    SELECT n.key_i4, count(*) AS groups
+    FROM (
+        SELECT r.key_i4, r.key_i8
+        FROM query_offload_join_right AS r
+        GROUP BY r.key_i4, r.key_i8
+        HAVING sum(r.measure) > 150
+    ) AS n
+    GROUP BY n.key_i4
+) AS s ON s.key_i4 = a.key_i4
+ORDER BY a.label;
+SET lagodb.query_offload_mode = 'off';
+SELECT a.label, s.groups
+FROM query_offload_join_aux AS a
+JOIN (
+    SELECT n.key_i4, count(*) AS groups
+    FROM (
+        SELECT r.key_i4, r.key_i8
+        FROM query_offload_join_right AS r
+        GROUP BY r.key_i4, r.key_i8
+        HAVING sum(r.measure) > 150
+    ) AS n
+    GROUP BY n.key_i4
+) AS s ON s.key_i4 = a.key_i4
+ORDER BY a.label;
+
+-- A subquery's HAVING stays above its aggregate: random() < 0 passes no
+-- group, so the outer count is zero, where filtering the aggregated rows
+-- instead would leave one group counting zero.
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows
+FROM (
+    SELECT count(*) AS n
+    FROM query_offload_join_right AS r
+    HAVING random() < 0
+) AS s;
+SELECT count(*) AS rows
+FROM (
+    SELECT count(*) AS n
+    FROM query_offload_join_right AS r
+    HAVING random() < 0
+) AS s;
+
+-- Grouping by two columns leaves the subquery not unique on its EXISTS
+-- column, so the semijoin stays. Its clause comes first in the equivalence
+-- class, so PostgreSQL writes the join above with the subquery's column,
+-- which the semijoin hides: the native join condition must read g.key_i4,
+-- and the offloaded plan reads its equivalent l.key_i4 instead.
+-- join_collapse_limit keeps the semijoin below the join with aux.
+SET join_collapse_limit = 1;
+SET lagodb.query_offload_mode = 'off';
+EXPLAIN (COSTS OFF)
+SELECT s.id, a.label
+FROM (
+    SELECT l.*
+    FROM query_offload_join_left AS l
+    WHERE EXISTS (
+        SELECT 1
+        FROM (
+            SELECT r.key_i4, r.key_i8
+            FROM query_offload_join_right AS r
+            GROUP BY r.key_i4, r.key_i8
+        ) AS g
+        WHERE g.key_i4 = l.key_i4
+    )
+) AS s
+JOIN query_offload_join_aux AS a ON a.key_i4 = s.key_i4
+ORDER BY s.id;
+
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT s.id, a.label
+FROM (
+    SELECT l.*
+    FROM query_offload_join_left AS l
+    WHERE EXISTS (
+        SELECT 1
+        FROM (
+            SELECT r.key_i4, r.key_i8
+            FROM query_offload_join_right AS r
+            GROUP BY r.key_i4, r.key_i8
+        ) AS g
+        WHERE g.key_i4 = l.key_i4
+    )
+) AS s
+JOIN query_offload_join_aux AS a ON a.key_i4 = s.key_i4
+ORDER BY s.id;
+SELECT s.id, a.label
+FROM (
+    SELECT l.*
+    FROM query_offload_join_left AS l
+    WHERE EXISTS (
+        SELECT 1
+        FROM (
+            SELECT r.key_i4, r.key_i8
+            FROM query_offload_join_right AS r
+            GROUP BY r.key_i4, r.key_i8
+        ) AS g
+        WHERE g.key_i4 = l.key_i4
+    )
+) AS s
+JOIN query_offload_join_aux AS a ON a.key_i4 = s.key_i4
+ORDER BY s.id;
+RESET join_collapse_limit;
 
 -- ============================================================================
 -- Negative capability gates: forcing query offload cannot bypass an
@@ -662,10 +952,74 @@ ORDER BY r.id;
 RESET enable_nestloop;
 RESET enable_mergejoin;
 
+-- With only nested loops, PostgreSQL scans an inner relation parameterized
+-- by part of the outer side and drops the join clauses that scan enforces
+-- from the join's own restrictions. The native plan must keep such a scan
+-- below a join that still has a clause of its own, or the offloaded plan no
+-- longer covers recovering them. Every pair row must name a joined pair:
+-- (1, 102) matches each relation alone but not the pair.
+CREATE TABLE query_offload_join_pair (
+    left_id integer,
+    right_id integer
+) USING iceberg;
+
+INSERT INTO query_offload_join_pair VALUES
+    (1, 101),
+    (2, 103),
+    (1, 102);
+
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET lagodb.query_offload_mode = 'off';
+EXPLAIN (COSTS OFF)
+SELECT p.left_id, p.right_id
+FROM query_offload_join_left AS l
+JOIN query_offload_join_right AS r ON r.key_i4 = l.key_i4
+JOIN query_offload_join_pair AS p ON p.left_id = l.id AND p.right_id = r.id
+ORDER BY p.left_id, p.right_id;
+
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT p.left_id, p.right_id
+FROM query_offload_join_left AS l
+JOIN query_offload_join_right AS r ON r.key_i4 = l.key_i4
+JOIN query_offload_join_pair AS p ON p.left_id = l.id AND p.right_id = r.id
+ORDER BY p.left_id, p.right_id;
+SELECT p.left_id, p.right_id
+FROM query_offload_join_left AS l
+JOIN query_offload_join_right AS r ON r.key_i4 = l.key_i4
+JOIN query_offload_join_pair AS p ON p.left_id = l.id AND p.right_id = r.id
+ORDER BY p.left_id, p.right_id;
+
+-- PostgreSQL also implements a semijoin as an inner join over its
+-- unique-ified subquery input, which the native plan must show. The
+-- duplicate inner key 2 must still match each outer row once.
+SET lagodb.query_offload_mode = 'off';
+EXPLAIN (COSTS OFF)
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.key_i4 IN (SELECT r.key_i4 FROM query_offload_join_right AS r)
+ORDER BY l.id;
+
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.key_i4 IN (SELECT r.key_i4 FROM query_offload_join_right AS r)
+ORDER BY l.id;
+SELECT l.id
+FROM query_offload_join_left AS l
+WHERE l.key_i4 IN (SELECT r.key_i4 FROM query_offload_join_right AS r)
+ORDER BY l.id;
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+
 -- ============================================================================
 -- Cleanup
 -- ============================================================================
 
+DROP TABLE query_offload_join_pair;
 DROP TABLE query_offload_join_aux;
 DROP TABLE query_offload_join_right;
 DROP TABLE query_offload_join_left;

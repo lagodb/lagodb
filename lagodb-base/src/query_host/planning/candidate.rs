@@ -2,6 +2,8 @@
 
 use pgrx::pg_sys;
 
+use super::query_shape::QueryShape;
+
 #[derive(Clone, Copy)]
 pub(super) struct ScannableRelation {
     pub(super) input_rel: *mut pg_sys::RelOptInfo,
@@ -63,6 +65,47 @@ impl ScannableRelation {
                 return false;
             }
         }
+    }
+}
+
+/// A grouped subquery in FROM that a relation tree imports as an aggregate
+/// over the subquery's own relation tree.
+#[derive(Clone, Copy)]
+pub(super) struct SubqueryRelation {
+    pub(super) input_rel: *mut pg_sys::RelOptInfo,
+    pub(super) range_table_index: pg_sys::Index,
+    /// The PlannerInfo PostgreSQL planned the subquery with
+    /// (`set_subquery_pathlist`); every non-dummy subquery relation has one.
+    pub(super) subroot: *mut pg_sys::PlannerInfo,
+}
+
+impl SubqueryRelation {
+    pub(super) unsafe fn inspect(
+        input_rel: *mut pg_sys::RelOptInfo,
+        range_table_index: pg_sys::Index,
+        range_table_entry: *mut pg_sys::RangeTblEntry,
+    ) -> Option<Self> {
+        let relation = unsafe { &*input_rel };
+        let range_table_entry = unsafe { &*range_table_entry };
+        // PostgreSQL pushes every restriction it can into the subquery's
+        // WHERE or HAVING (`set_subquery_pathlist`); one left on the relation
+        // is one it judged unsafe to evaluate below the subquery's output.
+        if relation.reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
+            || unsafe { pg_sys::is_dummy_rel(input_rel) }
+            || range_table_entry.rtekind != pg_sys::RTEKind::RTE_SUBQUERY
+            || range_table_entry.inh
+            || !relation.lateral_relids.is_null()
+            || !relation.baserestrictinfo.is_null()
+            || !QueryShape::new(unsafe { &*(*relation.subroot).parse })
+                .supports_aggregate_relation()
+        {
+            return None;
+        }
+        Some(Self {
+            input_rel,
+            range_table_index,
+            subroot: relation.subroot,
+        })
     }
 }
 

@@ -235,6 +235,28 @@ FROM query_offload_aggregate_basic
 GROUP BY group_i4, group_i8
 ORDER BY group_i4, group_i8;
 
+-- PostgreSQL 16 and later drop a GROUP BY key equal to a constant from the
+-- keys they group by, but still aggregate by group: no input row yields no
+-- group, not one row counting zero.
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows
+FROM query_offload_aggregate_basic
+WHERE group_i4 = 42
+GROUP BY group_i4;
+
+SELECT count(*) AS rows
+FROM query_offload_aggregate_basic
+WHERE group_i4 = 42
+GROUP BY group_i4;
+
+-- PostgreSQL native result.
+SET lagodb.query_offload_mode = 'off';
+SELECT count(*) AS rows
+FROM query_offload_aggregate_basic
+WHERE group_i4 = 42
+GROUP BY group_i4;
+
 -- Boolean and date keys share query DISTINCT's native grouping domain.
 SET lagodb.query_offload_mode = 'force';
 EXPLAIN (COSTS OFF)

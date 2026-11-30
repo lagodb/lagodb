@@ -3,34 +3,33 @@
 mod bpchar;
 mod decimal;
 mod fallback;
+mod join_key;
 mod native;
 mod numeric;
 mod predicate;
 mod runtime_value;
 mod shape;
+mod source;
 mod state;
 
+use std::ffi::c_int;
 use std::ptr;
 
 use lagodb_core::expr::pg::{PgExprRef, PgScalarExprRef};
-use lagodb_core::expr::{
-    ColumnRef, ExprType, PgComparisonOp, RuntimeValueSource, RuntimeValueSpec,
-};
-use lagodb_core::query_contract::ScanId;
+use lagodb_core::expr::{ColumnRef, ExprType, RuntimeValueSource, RuntimeValueSpec};
+use lagodb_core::query_contract::{OutputId, ScanId};
 use lagodb_query::plan::{
-    ExecutionExpr, ExecutionScalarRepr, FixedDecimalType, JoinKey, RelationValueRef,
-    ScalarSemantics,
+    ExecutionExpr, ExecutionScalarRepr, FixedDecimalType, ScalarSemantics,
 };
 use pgrx::pg_sys;
 
 use fallback::PostgresExpressionBuilder;
 use native::NativeScalarCall;
+pub(super) use source::{ExpressionSourceCatalog, OutputValue};
 pub(in crate::query_host::planning) use state::{
     ExpressionDecline, ExpressionPlanResult,
 };
-pub(super) use state::{
-    ExpressionScope, ExpressionSourceCatalog, OutputCatalog, ScopedRuntimeBinding,
-};
+pub(super) use state::{ExpressionScope, OutputCatalog, ScopedRuntimeBinding};
 
 pub(super) type PredicateDomain = ScalarSemantics;
 
@@ -70,6 +69,80 @@ impl QueryExpressionPlanner {
         relations: &[(pg_sys::Index, ScanId)],
     ) -> Option<()> {
         self.sources.add_relations(root, relations, ptr::null_mut())
+    }
+
+    /// Record the PARAM_EXEC ids a decorrelated SubPlan set: no expression of
+    /// the plan may read them.
+    pub(super) fn add_unset_parameters(&mut self, parameters: *mut pg_sys::List) {
+        self.sources.add_unset_parameters(parameters);
+    }
+
+    /// The planner scope whose subquery column reads `output`.
+    pub(super) fn output_root(
+        &self,
+        output: OutputId,
+    ) -> Option<*mut pg_sys::PlannerInfo> {
+        self.sources.output_root(output)
+    }
+
+    /// Bind a subquery RTI of `root`'s scope to the outputs its columns read.
+    pub(super) fn add_relation_outputs(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        rti: pg_sys::Index,
+        outputs: Vec<(pg_sys::AttrNumber, OutputValue)>,
+    ) -> Option<()> {
+        self.sources.add_relation_outputs(root, rti, outputs)
+    }
+
+    /// The engine expression reading `expression`'s value when an input
+    /// already computes it: an output of the scope's catalog, or, over a
+    /// relation-tree row, a column of a subquery the tree imported.
+    ///
+    /// # Safety
+    ///
+    /// `expression` must be a live planner-owned expression node.
+    unsafe fn resolve_output<'s>(
+        &'s self,
+        expression: *mut pg_sys::Expr,
+        scope: ExpressionScope<'s>,
+    ) -> Option<&'s ExecutionExpr> {
+        scope
+            .outputs()
+            .and_then(|catalog| unsafe { catalog.resolve_output(expression) })
+            .or_else(|| {
+                scope.reads_relation().then_some(())?;
+                unsafe {
+                    self.sources
+                        .expression_output(scope.source_root(), expression)
+                }
+                .map(OutputValue::value)
+            })
+    }
+
+    /// The engine type of an output a resolved value reads.
+    fn output_execution_type(
+        &self,
+        output: OutputId,
+        scope: ExpressionScope<'_>,
+    ) -> Option<ExprType> {
+        scope
+            .outputs()
+            .and_then(|catalog| catalog.output_execution_type(output))
+            .or_else(|| {
+                scope.reads_relation().then_some(())?;
+                self.sources.output_execution_type(output)
+            })
+    }
+
+    /// The scan a column of `varno` reads, over a relation-tree row only.
+    fn column_scan(
+        &self,
+        scope: ExpressionScope<'_>,
+        varno: c_int,
+    ) -> Option<ScanId> {
+        scope.reads_relation().then_some(())?;
+        self.sources.resolve(scope.source_root(), varno)
     }
 
     /// The PG-expression capability/lowering entry point. Physical representation
@@ -231,10 +304,7 @@ impl QueryExpressionPlanner {
         expression: *mut pg_sys::Expr,
         scope: ExpressionScope<'_>,
     ) -> ExpressionPlanResult<ExecutionExpr> {
-        if let Some(value) = scope
-            .outputs()
-            .and_then(|catalog| unsafe { catalog.resolve_output(expression) })
-        {
+        if let Some(value) = unsafe { self.resolve_output(expression, scope) } {
             return Ok(value.clone());
         }
         let expression_ref = unsafe { PgExprRef::from_raw(expression) };
@@ -248,9 +318,7 @@ impl QueryExpressionPlanner {
                 if var.varattno() <= 0 {
                     return Err(ExpressionDecline::UnsupportedSource);
                 }
-                let Some(scan) =
-                    self.sources.resolve(scope.source_root(), var.varno())
-                else {
+                let Some(scan) = self.column_scan(scope, var.varno()) else {
                     if var.varlevelsup() == 0
                         && self
                             .sources
@@ -284,9 +352,7 @@ impl QueryExpressionPlanner {
                 if var.varattno() <= 0 {
                     return Err(ExpressionDecline::UnsupportedSource);
                 }
-                let Some(scan) =
-                    self.sources.resolve(scope.source_root(), var.varno())
-                else {
+                let Some(scan) = self.column_scan(scope, var.varno()) else {
                     return Err(ExpressionDecline::UnsupportedSource);
                 };
                 let declared_type = ExprType {
@@ -319,6 +385,12 @@ impl QueryExpressionPlanner {
                     pg_sys::ParamKind::PARAM_EXTERN => {
                         RuntimeValueSource::ExternalParam
                     }
+                    // A decorrelated SubPlan's parameter has no setter left.
+                    pg_sys::ParamKind::PARAM_EXEC
+                        if self.sources.is_unset_parameter(parameter.paramid()) =>
+                    {
+                        return Err(ExpressionDecline::UnsupportedRuntimeSource);
+                    }
                     pg_sys::ParamKind::PARAM_EXEC => RuntimeValueSource::ExecParam,
                     _ => return Err(ExpressionDecline::UnsupportedRuntimeSource),
                 };
@@ -346,10 +418,7 @@ impl QueryExpressionPlanner {
                 // An evaluator input reads an output by identity in
                 // PostgreSQL's value type; an expression over outputs, such
                 // as a scalar subquery's target, is no evaluator input.
-                let lowered = match scope
-                    .outputs()
-                    .and_then(|catalog| catalog.resolve_output(dependency.cast()))
-                {
+                let lowered = match self.resolve_output(dependency.cast(), scope) {
                     Some(
                         &ExecutionExpr::Output(output)
                         | &ExecutionExpr::DecimalOutput { output, .. },
@@ -425,217 +494,12 @@ impl QueryExpressionPlanner {
     /// keeps a fixed decimal execution type that PostgreSQL's type erased: an
     /// aggregate result, or a scalar subquery's decimal target.
     unsafe fn predicate_type(
+        &self,
         expression: *mut pg_sys::Expr,
         scope: ExpressionScope<'_>,
     ) -> ExprType {
-        scope
-            .outputs()
-            .and_then(|catalog| unsafe { catalog.resolve_output(expression) })
-            .and_then(|value| value.decimal_type())
+        unsafe { self.resolve_output(expression, scope) }
+            .and_then(ExecutionExpr::decimal_type)
             .map_or_else(|| Self::expr_type(expression), FixedDecimalType::value_type)
-    }
-
-    /// Inspect a direct join-key column through type-preserving RelabelType
-    /// wrappers without changing the eventual scan projection. PlaceHolderVar
-    /// remains outside the query executor contract.
-    pub(in crate::query_host::planning) unsafe fn inspect_join_column(
-        &self,
-        source_root: *mut pg_sys::PlannerInfo,
-        expression: *mut pg_sys::Expr,
-    ) -> ExpressionPlanResult<ColumnRef> {
-        let direct = unsafe { Self::unwrap_relabel(expression) };
-        if unsafe { (*direct).type_ } != pg_sys::NodeTag::T_Var {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        let var = unsafe { &*direct.cast::<pg_sys::Var>() };
-        if var.varlevelsup != 0 || var.varattno <= 0 {
-            return Err(ExpressionDecline::UnsupportedSource);
-        }
-        let scan = self
-            .sources
-            .resolve(source_root, var.varno)
-            .ok_or(ExpressionDecline::UnsupportedSource)?;
-        let declared_type = ExprType {
-            type_oid: var.vartype,
-            typmod: var.vartypmod,
-            collation: var.varcollid,
-        };
-        let column = ColumnRef {
-            scan,
-            attno: var.varattno,
-            declared_type,
-            value_type: Self::expr_type(expression),
-        };
-        if !column.has_binary_compatible_value() {
-            return Err(ExpressionDecline::UnsupportedSemantics);
-        }
-        Ok(column)
-    }
-
-    /// Translate one PostgreSQL equality expression into the shared join-key
-    /// contract without registering either input column. Relation-tree key
-    /// orientation is the single commit point, including EC substitutions.
-    pub(in crate::query_host::planning) unsafe fn lower_join_key(
-        &self,
-        source_root: *mut pg_sys::PlannerInfo,
-        expression: *mut pg_sys::Node,
-    ) -> ExpressionPlanResult<JoinKey> {
-        if unsafe { (*expression).type_ } != pg_sys::NodeTag::T_OpExpr {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        let operator = expression.cast::<pg_sys::OpExpr>();
-        if unsafe { pg_sys::list_length((*operator).args) } != 2 {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        let left = unsafe {
-            self.inspect_join_column(
-                source_root,
-                pg_sys::list_nth((*operator).args, 0).cast(),
-            )
-        }?;
-        let right = unsafe {
-            self.inspect_join_column(
-                source_root,
-                pg_sys::list_nth((*operator).args, 1).cast(),
-            )
-        }?;
-        if left.scan == right.scan
-            || !unsafe {
-                pg_sys::op_hashjoinable((*operator).opno, left.value_type.type_oid)
-            }
-        {
-            return Err(ExpressionDecline::UnsupportedSemantics);
-        }
-        JoinKey::try_new(
-            RelationValueRef::Column(left),
-            RelationValueRef::Column(right),
-            PgComparisonOp {
-                opno: unsafe { (*operator).opno },
-                opfuncid: unsafe { (*operator).opfuncid },
-                opresulttype: unsafe { (*operator).opresulttype },
-                opcollid: unsafe { (*operator).opcollid },
-                inputcollid: unsafe { (*operator).inputcollid },
-            },
-        )
-        .map_err(|_| ExpressionDecline::UnsupportedSemantics)
-    }
-
-    /// Translate the equality carried by an ANY/IN SubPlan. PostgreSQL's
-    /// `build_subplan` has replaced the parser's PARAM_SUBLINK with the
-    /// PARAM_EXEC recorded in `SubPlan::paramIds`, so the two column endpoints
-    /// must be validated and resolved in different PlannerInfo namespaces.
-    ///
-    /// # Safety
-    ///
-    /// Both planner roots, `subplan`, and `inner_output` must remain live for
-    /// the current PostgreSQL planning callback.
-    pub(in crate::query_host::planning) unsafe fn lower_subplan_join_key(
-        &self,
-        outer_root: *mut pg_sys::PlannerInfo,
-        inner_root: *mut pg_sys::PlannerInfo,
-        subplan: *mut pg_sys::SubPlan,
-        inner_output: *mut pg_sys::Expr,
-    ) -> ExpressionPlanResult<JoinKey> {
-        if unsafe { pg_sys::list_length((*subplan).paramIds) } != 1 {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        let test_expression = unsafe { (*subplan).testexpr };
-        if test_expression.is_null()
-            || unsafe { (*test_expression).type_ } != pg_sys::NodeTag::T_OpExpr
-        {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        let operator = test_expression.cast::<pg_sys::OpExpr>();
-        if unsafe { pg_sys::list_length((*operator).args) } != 2 {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        let first =
-            unsafe { pg_sys::list_nth((*operator).args, 0).cast::<pg_sys::Expr>() };
-        let second =
-            unsafe { pg_sys::list_nth((*operator).args, 1).cast::<pg_sys::Expr>() };
-        let first_direct = unsafe { Self::unwrap_relabel(first) };
-        let second_direct = unsafe { Self::unwrap_relabel(second) };
-        let subplan_param_id =
-            unsafe { pg_sys::list_nth_int((*subplan).paramIds, 0) };
-        let outer_expression = match (unsafe { (*first_direct).type_ }, unsafe {
-            (*second_direct).type_
-        }) {
-            (pg_sys::NodeTag::T_Var, pg_sys::NodeTag::T_Param) => {
-                let parameter = second_direct.cast::<pg_sys::Param>();
-                if unsafe { (*parameter).paramkind } != pg_sys::ParamKind::PARAM_EXEC
-                    || unsafe { (*parameter).paramid } != subplan_param_id
-                {
-                    return Err(ExpressionDecline::UnsupportedRuntimeSource);
-                }
-                first
-            }
-            (pg_sys::NodeTag::T_Param, pg_sys::NodeTag::T_Var) => {
-                let parameter = first_direct.cast::<pg_sys::Param>();
-                if unsafe { (*parameter).paramkind } != pg_sys::ParamKind::PARAM_EXEC
-                    || unsafe { (*parameter).paramid } != subplan_param_id
-                {
-                    return Err(ExpressionDecline::UnsupportedRuntimeSource);
-                }
-                second
-            }
-            _ => return Err(ExpressionDecline::InvalidShape),
-        };
-        let outer =
-            unsafe { self.inspect_join_column(outer_root, outer_expression) }?;
-        let inner = unsafe { self.inspect_join_column(inner_root, inner_output) }?;
-        if !unsafe {
-            pg_sys::op_hashjoinable((*operator).opno, outer.value_type.type_oid)
-        } {
-            return Err(ExpressionDecline::UnsupportedSemantics);
-        }
-        JoinKey::try_new(
-            RelationValueRef::Column(outer),
-            RelationValueRef::Column(inner),
-            PgComparisonOp {
-                opno: unsafe { (*operator).opno },
-                opfuncid: unsafe { (*operator).opfuncid },
-                opresulttype: unsafe { (*operator).opresulttype },
-                opcollid: unsafe { (*operator).opcollid },
-                inputcollid: unsafe { (*operator).inputcollid },
-            },
-        )
-        .map_err(|_| ExpressionDecline::UnsupportedSemantics)
-    }
-
-    /// RestrictInfo-aware entry point used for predicates selected by the
-    /// PostgreSQL join planner. The metadata check prevents an arbitrary
-    /// equality expression from being reclassified as a planner join key.
-    pub(in crate::query_host::planning) unsafe fn lower_restrictinfo_join_key(
-        &self,
-        source_root: *mut pg_sys::PlannerInfo,
-        restriction: &pg_sys::RestrictInfo,
-    ) -> ExpressionPlanResult<JoinKey> {
-        if !restriction.can_join
-            || restriction.hashjoinoperator == pg_sys::InvalidOid
-            || unsafe { (*restriction.clause).type_ } != pg_sys::NodeTag::T_OpExpr
-            || unsafe { (*restriction.clause.cast::<pg_sys::OpExpr>()).opno }
-                != restriction.hashjoinoperator
-        {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        unsafe { self.lower_join_key(source_root, restriction.clause.cast()) }
-    }
-
-    /// Register both column endpoints selected for one relational Join key.
-    /// An output endpoint reads a grouping output its aggregate registered.
-    ///
-    /// This is also the commit point for equivalence-class substitutions: if
-    /// either endpoint conflicts with the scan projection contract, neither
-    /// newly registered endpoint survives the failed planning attempt.
-    pub(in crate::query_host::planning) fn record_join_key(
-        &mut self,
-        key: JoinKey,
-    ) -> ExpressionPlanResult<()> {
-        self.attempt(|planner| {
-            [key.left(), key.right()]
-                .into_iter()
-                .filter_map(RelationValueRef::column)
-                .try_for_each(|column| planner.record_column(column))
-        })
     }
 }
