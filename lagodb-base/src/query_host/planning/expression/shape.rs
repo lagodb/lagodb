@@ -9,8 +9,7 @@ use lagodb_core::expr::{
     ExprType, PgComparisonKind, PgComparisonOp, PgIntegerWidening,
 };
 use lagodb_query::plan::{
-    CaseWhen, Decimal128Semantics, ExecutionExpr, FixedDecimalType,
-    ScalarFunctionKind,
+    CaseWhen, ExecutionExpr, FixedDecimalType, ScalarFunctionKind,
 };
 use pgrx::pg_sys;
 
@@ -258,9 +257,8 @@ impl QueryExpressionPlanner {
             return Err(ExpressionDecline::UnsupportedSemantics);
         }
         let operator = membership.comparison_op();
-        // An IN-list operand is a storage column or a Decimal128 aggregate.
-        let decimal =
-            Decimal128Semantics::for_type(value_type).map(FixedDecimalType::from);
+        // An IN-list operand is a storage column or a decimal aggregate.
+        let decimal = FixedDecimalType::for_type(value_type);
         let comparison = if decimal.is_some() {
             domain
                 .decimal_comparison(operator, value_type, value_type)
@@ -277,9 +275,16 @@ impl QueryExpressionPlanner {
             .iter()
             .map(|element| Self::expr_type((*element).cast()));
         if let Some(decimal) = decimal {
-            // A Const element carries no typmod; each must be exactly
-            // encodable in the column's representation.
-            if element_types.any(|element_type| {
+            // A folded array's Const elements carry no typmod, and a Const
+            // element whose typmod needs Decimal256 counts as unbounded; each
+            // must be exactly encodable in the column's representation.
+            if elements.iter().any(|&element| {
+                let element_type = unsafe {
+                    Self::decimal_comparison_type(
+                        element.cast(),
+                        Self::expr_type(element.cast()),
+                    )
+                };
                 domain.decimal_comparison(operator, value_type, element_type)
                     != Some((comparison, decimal, decimal))
             }) {

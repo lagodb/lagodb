@@ -87,9 +87,10 @@ impl<'a> QuerySessionRules<'a> {
             builder = builder.with_physical_optimizer_rules(rules);
         }
         if let Some(estimates) = estimates {
-            let mut registry = StatisticsRegistry::default_with_builtin_providers();
-            registry.register(Arc::new(PlanStatisticsProvider::new(estimates)));
-            builder = builder.with_statistics_registry(registry);
+            builder =
+                builder.with_statistics_registry(StatisticsRegistry::with_providers(
+                    vec![Arc::new(PlanStatisticsProvider::new(estimates))],
+                ));
         }
         builder.build()
     }

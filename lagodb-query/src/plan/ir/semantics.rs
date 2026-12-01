@@ -34,9 +34,9 @@ pub enum ScalarSemantics {
 /// ([`ScalarSemantics::numeric_repr_comparison`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumericRepr {
-    /// Decimal128 in a fixed precision and scale: bounded columns, constants,
-    /// decimal arithmetic, integer casts, conditionals over these, and the
-    /// decimal aggregates.
+    /// A fixed decimal type: Decimal128 for bounded columns, constants and
+    /// integer casts, and decimal arithmetic, conditionals and aggregates over
+    /// these in DataFusion's result type, which may be Decimal256.
     Decimal(FixedDecimalType),
     /// An exact Int16, Int32 or Int64 value with its lossless decimal image
     /// ([`FixedDecimalType::for_integer`]): `extract(year ...)`
@@ -81,7 +81,7 @@ impl ScalarSemantics {
         if value_type.type_oid == pg_sys::NUMERICOID {
             return value_type.collation == pg_sys::InvalidOid
                 && !matches!(self, Self::Integer)
-                && Decimal128Semantics::for_type(value_type).is_some();
+                && FixedDecimalType::for_type(value_type).is_some();
         }
         if value_type.typmod != -1
             && !matches!(
@@ -104,19 +104,13 @@ impl ScalarSemantics {
                     && value_type.collation == pg_sys::InvalidOid
             }
             pg_sys::BOOLOID
-            // For floats, DataFusion 55 normalizes -0 to +0 before every
-            // comparison kernel (datafusion-physical-expr-common `apply_cmp`),
-            // so only NaN differs from PostgreSQL: Arrow's IEEE totalOrder
-            // places a negative-sign NaN below every number and keeps NaN
-            // payloads distinct, where PostgreSQL treats every NaN as one
-            // value above +Infinity. Comparisons with a NaN constant are
+            // For floats, DataFusion normalizes -0 to +0 before every
+            // comparison kernel (datafusion-physical-expr-common `apply_cmp`)
+            // and in its IN-list, so only NaN differs from PostgreSQL: Arrow's
+            // IEEE totalOrder places a negative-sign NaN below every number and
+            // keeps NaN payloads distinct, where PostgreSQL treats every NaN as
+            // one value above +Infinity. Comparisons with a NaN constant are
             // lowered to exact NaN tests before reaching this domain.
-            // DataFusion 55's IN-list skips that normalization and compares
-            // float bits, so `f IN (0.0)` misses -0 rows. This is an
-            // upstream-owned defect, not worked around here; it is fixed on
-            // main by https://github.com/apache/datafusion/pull/25186, which
-            // DataFusion 55.3 does not include, and recorded in
-            // docs/query-offload-semantics.md.
             | pg_sys::FLOAT4OID
             | pg_sys::FLOAT8OID => {
                 !matches!(self, Self::Integer)
@@ -138,7 +132,7 @@ impl ScalarSemantics {
     /// Resolve a PostgreSQL NUMERIC comparison to the fixed decimal types of
     /// its left and right operands. Two bounded operands may differ; they
     /// compare in their lossless common type ([`FixedDecimalType::common`]),
-    /// which must exist within Decimal128. One unbounded-typmod operand is
+    /// which must exist. One unbounded-typmod operand is
     /// admitted only so the planner can prove that it is a direct Const
     /// exactly encodable in the bounded operand's representation, which both
     /// sides then share.
@@ -246,8 +240,7 @@ impl ScalarSemantics {
         right: ExprType,
     ) -> Option<ComparisonKind> {
         // A built-in NUMERIC operator compares only in a representation both
-        // operands share; two fixed decimals without a Decimal128 common type
-        // have none.
+        // operands share; two fixed decimals without a common type have none.
         if self.numeric_comparison(operator).is_some() {
             return self
                 .decimal_comparison(operator, left, right)
@@ -306,9 +299,11 @@ impl ScalarSemantics {
     ///
     /// GROUP BY and query DISTINCT both lower to DataFusion grouping keys and
     /// share this one domain. Fixed-width keys compare their Arrow values,
-    /// which is PostgreSQL's equality for these types. Float keys fold -0 into
-    /// one +0 group but keep distinct NaN payloads apart, where PostgreSQL
-    /// treats every NaN as equal; see docs/query-offload-semantics.md.
+    /// which is PostgreSQL's equality for these types; a NUMERIC key compares
+    /// the coefficients of its fixed decimal type, Decimal128 or Decimal256.
+    /// Float keys fold -0 into one +0 group but keep distinct NaN payloads
+    /// apart, where PostgreSQL treats every NaN as equal; see
+    /// docs/query-offload-semantics.md.
     /// Text-family keys use Arrow byte equality
     /// ([`Self::supports_text_distinct_key`]). Timestamp OIDs cover both Arrow
     /// microseconds and nanoseconds; DataFusion admission declines a
@@ -336,7 +331,7 @@ impl ScalarSemantics {
             | pg_sys::VARCHAROID
             | pg_sys::BPCHAROID
             | pg_sys::NAMEOID => Self::supports_text_distinct_key(value_type),
-            pg_sys::NUMERICOID => Decimal128Semantics::for_type(value_type).is_some(),
+            pg_sys::NUMERICOID => FixedDecimalType::for_type(value_type).is_some(),
             _ => false,
         }
     }

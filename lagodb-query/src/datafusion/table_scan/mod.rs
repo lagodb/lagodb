@@ -130,7 +130,7 @@ impl TableProvider for ExternalTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -146,7 +146,7 @@ impl TableProvider for ExternalTableProvider {
         let static_filters =
             StaticFilterSet::plan(filters, self.schema.as_ref(), &self.bound)?;
         let projection = projection
-            .cloned()
+            .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let output_schema =
             Arc::new(self.schema.project(&projection).map_err(|error| {

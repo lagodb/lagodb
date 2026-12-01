@@ -4,7 +4,6 @@ use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
-use datafusion::arrow::compute::concat_batches;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::utils::memory::{
     RecordBatchMemoryCounter, estimate_memory_size,
@@ -105,34 +104,10 @@ impl StagedBuild {
         }
     }
 
-    /// Concatenate the kept batches within the reservation `push` made for the
-    /// copy, release the originals, and yield the single batch as `replay`.
-    ///
-    /// TODO(datafusion-hash-join-concat): DataFusion 55's `HashJoinExec`
-    /// concatenates its build batches without reserving the copy
-    /// (apache/datafusion#25496, fixed in 56.0.0). Arrow returns a lone array
-    /// as a slice, so a single handed-over batch leaves the join nothing to
-    /// copy. Once the join reserves the copy itself, replay the batches
-    /// unchanged; `push` still counts the copy because the join cannot spill.
-    /// Recheck on every DataFusion upgrade.
-    pub(super) fn into_coalesced(
-        mut self,
-    ) -> Result<impl Stream<Item = Result<RecordBatch>> + Send + 'static> {
-        if self.batches.len() > 1 {
-            let schema = self.batches[0].0.schema();
-            let batch =
-                concat_batches(&schema, self.batches.iter().map(|(batch, _)| batch))?;
-            let bytes = RecordBatchMemoryCounter::new().count_batch(&batch);
-            self.batches = vec![(batch, bytes)];
-            self.batch_bytes = bytes;
-            self.reservation
-                .resize(bytes + Self::index_bytes(self.rows)?);
-        }
-        Ok(self.replay())
-    }
-
     /// Yield the kept batches, returning each one's bytes as its consumer
-    /// takes over, so a batch is never charged twice.
+    /// takes over, so a batch is never charged twice. The copy and index that
+    /// `push` also counted stay reserved until the stream is dropped, which
+    /// `HashJoinExec` does before it reserves them itself.
     pub(super) fn replay(
         self,
     ) -> impl Stream<Item = Result<RecordBatch>> + Send + 'static {
@@ -152,31 +127,27 @@ impl StagedBuild {
 ///
 /// `AdaptiveHashJoinExec` opens its inputs before it builds the plan that
 /// continues the join, and a network input can be opened only once. This node
-/// exists only in that run-time plan, which no optimizer rewrites.
+/// exists only in that run-time plan, which no optimizer rewrites, and is a
+/// leaf of it.
 pub(super) struct StagedInputExec {
     stream: Mutex<Option<SendableRecordBatchStream>>,
     properties: Arc<PlanProperties>,
-    /// The input `stream` was opened from. It is never executed here.
-    source: Option<Arc<dyn ExecutionPlan>>,
 }
 
 impl StagedInputExec {
-    /// Stand in for `source` under the join that already validated it. It stays
-    /// the child because `HashJoinExec` looks through its probe input for the
-    /// scan consuming its dynamic filter.
+    /// Stand in for `source`, whose `stream` is already open, under the join
+    /// that validated `source`'s properties.
     pub(super) fn opened(
-        source: Arc<dyn ExecutionPlan>,
+        source: &Arc<dyn ExecutionPlan>,
         stream: SendableRecordBatchStream,
     ) -> Self {
         Self {
             stream: Mutex::new(Some(stream)),
             properties: Arc::clone(source.properties()),
-            source: Some(source),
         }
     }
 
     /// One unordered partition, for a plan private to a single join partition.
-    /// A leaf, so walking that plan stops at the operators it added.
     pub(super) fn single_partition(stream: SendableRecordBatchStream) -> Self {
         let properties = PlanProperties::new(
             EquivalenceProperties::new(stream.schema()),
@@ -187,7 +158,6 @@ impl StagedInputExec {
         Self {
             stream: Mutex::new(Some(stream)),
             properties: Arc::new(properties),
-            source: None,
         }
     }
 }
@@ -218,7 +188,7 @@ impl ExecutionPlan for StagedInputExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        self.source.iter().collect()
+        Vec::new()
     }
 
     fn apply_expressions(

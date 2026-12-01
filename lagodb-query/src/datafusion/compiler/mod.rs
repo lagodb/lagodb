@@ -9,6 +9,7 @@ mod null_sensitive;
 mod plan;
 mod runtime_value;
 
+use arrow_schema::DataType;
 use datafusion::common::DataFusionError;
 use pgrx::pg_sys;
 
@@ -47,4 +48,12 @@ pub(super) enum DataFusionPlanError {
     UnsupportedPostgresExpression,
     #[error("NUMERIC expression operand has no fixed decimal execution type")]
     UntypedDecimalOperand,
+    #[error(
+        "aggregate output {output} has DataFusion type {found}, not planned {planned}"
+    )]
+    AggregateTypeMismatch {
+        output: usize,
+        planned: DataType,
+        found: DataType,
+    },
 }

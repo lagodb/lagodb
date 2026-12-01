@@ -178,7 +178,7 @@ impl<'a> QueryExplainPlan<'a> {
                 if let Some(filter) = join.on_filter() {
                     properties.push(PlanExplainNode::property(
                         "Join Filter",
-                        self.expressions.expression(filter).to_string(),
+                        self.expressions.expression_from(filter, node).to_string(),
                     ));
                 }
                 if let Some(filter) = join.mark_filter() {
@@ -211,7 +211,10 @@ impl<'a> QueryExplainPlan<'a> {
                             .iter()
                             .map(|group| {
                                 self.expressions
-                                    .expression(group.expression())
+                                    .expression_from(
+                                        group.expression(),
+                                        aggregate.input(),
+                                    )
                                     .to_string()
                             })
                             .collect::<Vec<_>>()
@@ -224,7 +227,9 @@ impl<'a> QueryExplainPlan<'a> {
                         aggregate
                             .aggregates()
                             .iter()
-                            .map(|aggregate| self.expressions.aggregate(aggregate))
+                            .map(|call| {
+                                self.expressions.aggregate(call, aggregate.input())
+                            })
                             .collect::<Vec<_>>()
                             .join(", "),
                     ));
@@ -243,7 +248,9 @@ impl<'a> QueryExplainPlan<'a> {
                         .keys()
                         .iter()
                         .map(|key| {
-                            self.expressions.expression(key.expression()).to_string()
+                            self.expressions
+                                .expression_from(key.expression(), distinct.input())
+                                .to_string()
                         })
                         .collect::<Vec<_>>()
                         .join(", "),

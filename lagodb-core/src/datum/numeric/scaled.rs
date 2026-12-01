@@ -2,26 +2,44 @@
 //!
 //! This is the PostgreSQL side of a fixed-width decimal engine value: the
 //! coefficient is exchanged as a signed big-endian 256-bit integer, so the
-//! core layer stays independent of Arrow and a domain may exceed the engine's
-//! 128-bit coefficients, as the bound of a comparison over them does.
+//! core layer stays independent of Arrow. A domain bounds its coefficients
+//! either by its declared precision or by a signed integer width, the values
+//! an engine column of that width can hold whatever precision it declares.
 
 use pgrx::{pg_sys, varlena_to_byte_slice};
 
 use super::coefficient::{I256_BYTES, Unsigned256};
 use super::{
-    DecimalCodecError, NUMERIC_NAN, NUMERIC_NEG, NUMERIC_NINF, NUMERIC_PINF,
-    NUMERIC_POS, numeric_precision_scale, pg_numeric_send,
+    DEC_DIGITS, DecimalCodecError, NBASE, NUMERIC_NAN, NUMERIC_NEG, NUMERIC_NINF,
+    NUMERIC_PINF, NUMERIC_POS, numeric_precision_scale, pg_numeric_send,
 };
-
-const DECIMAL_DIGITS_PER_GROUP: i32 = 4;
-const NUMERIC_BASE: u64 = 10_000;
 
 /// A finite `NUMERIC(precision, scale)` domain whose coefficients fit a
 /// signed 256-bit integer.
+///
+/// The coefficients are those below `10^precision` in magnitude, or with
+/// [`Self::with_coefficient_width`] every integer of a signed width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NumericScaledDomain {
     precision: u8,
     scale: u8,
+    width: Option<NumericCoefficientWidth>,
+}
+
+/// A signed two's-complement coefficient width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NumericCoefficientWidth {
+    I128,
+    I256,
+}
+
+impl NumericCoefficientWidth {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::I128 => 128,
+            Self::I256 => 256,
+        }
+    }
 }
 
 /// Direction that selects a domain value for a value between two of them.
@@ -85,18 +103,18 @@ impl<'a> NumericSendValue<'a> {
         let mut trailing = 0i32;
         for (index, &group) in self.digits.as_chunks::<2>().0.iter().enumerate() {
             let group = u64::from(u16::from_be_bytes(group));
-            let exponent = (self.weight - index as i32) * DECIMAL_DIGITS_PER_GROUP
+            let exponent = (self.weight - index as i32) * i32::from(DEC_DIGITS)
                 + i32::from(scale);
-            if exponent <= -DECIMAL_DIGITS_PER_GROUP {
+            if exponent <= -i32::from(DEC_DIGITS) {
                 exact &= group == 0;
                 continue;
             }
             let (multiplier, retained) = if exponent < 0 {
                 let divisor = 10_u64.pow(exponent.unsigned_abs());
                 exact &= group % divisor == 0;
-                (NUMERIC_BASE / divisor, group / divisor)
+                (u64::from(NBASE) / divisor, group / divisor)
             } else {
-                (NUMERIC_BASE, group)
+                (u64::from(NBASE), group)
             };
             match magnitude.checked_mul_add(multiplier, retained) {
                 Some(next) if next < limit => magnitude = next,
@@ -124,7 +142,25 @@ impl NumericScaledDomain {
         if precision == 0 || precision > Self::MAX_PRECISION || scale > precision {
             None
         } else {
-            Some(Self { precision, scale })
+            Some(Self {
+                precision,
+                scale,
+                width: None,
+            })
+        }
+    }
+
+    /// This domain with every coefficient of a signed `width` integer, at the
+    /// same scale. An engine computing in that width holds such coefficients
+    /// without validating the declared precision.
+    #[must_use]
+    pub const fn with_coefficient_width(
+        self,
+        width: NumericCoefficientWidth,
+    ) -> Self {
+        Self {
+            width: Some(width),
+            ..self
         }
     }
 
@@ -237,7 +273,7 @@ impl NumericScaledDomain {
         } else {
             NumericScaledValue::Above
         };
-        let limit = Unsigned256::pow10(u32::from(self.precision));
+        let limit = self.magnitude_limit(negative);
         let ScaledMagnitude::Fits {
             mut magnitude,
             exact,
@@ -259,6 +295,22 @@ impl NumericScaledDomain {
             coefficient: magnitude.to_signed_be_bytes(negative),
             exact,
         })
+    }
+
+    /// The exclusive bound of a coefficient magnitude with this sign: a
+    /// two's-complement width holds one more negative magnitude.
+    fn magnitude_limit(self, negative: bool) -> Unsigned256 {
+        let Some(width) = self.width else {
+            return Unsigned256::pow10(u32::from(self.precision));
+        };
+        let limit = Unsigned256::pow2(width.bits() - 1);
+        if negative {
+            limit
+                .checked_mul_add(1, 1)
+                .expect("2^255 + 1 fits 256 bits")
+        } else {
+            limit
+        }
     }
 
     /// # Safety

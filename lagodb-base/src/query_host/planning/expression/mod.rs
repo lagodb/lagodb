@@ -120,6 +120,22 @@ impl QueryExpressionPlanner {
             })
     }
 
+    /// The engine type `value`, lowered in `scope`, executes in. An output
+    /// carries no type of its own; it executes in its producer's.
+    pub(super) fn execution_type(
+        &self,
+        value: &ExecutionExpr,
+        scope: ExpressionScope<'_>,
+    ) -> Option<ExprType> {
+        match *value {
+            ExecutionExpr::Output(output)
+            | ExecutionExpr::DecimalOutput { output, .. } => {
+                self.output_execution_type(output, scope)
+            }
+            ref value => value.execution_type_hint(),
+        }
+    }
+
     /// The engine type of an output a resolved value reads.
     fn output_execution_type(
         &self,

@@ -863,8 +863,8 @@ DROP TABLE query_offload_int8_sum;
 
 -- sum(numeric) over more than 18 digits accumulates in 128-bit integers and
 -- raises when the sum leaves them, where PostgreSQL returns 39 digits. The
--- native avg keeps 4 more fractional digits, so a 38-digit average leaves
--- its 38-digit result type and raises the same error.
+-- native avg keeps 4 more fractional digits in DataFusion's result type,
+-- Decimal256 from 35 input digits on, so a 38-digit average is exact.
 CREATE TABLE query_offload_wide_sum (value numeric(38, 0)) USING iceberg;
 INSERT INTO query_offload_wide_sum VALUES
     (99999999999999999999999999999999999999),
@@ -872,6 +872,162 @@ INSERT INTO query_offload_wide_sum VALUES
 SELECT sum(value) AS total FROM query_offload_wide_sum;
 SELECT avg(value) AS average FROM query_offload_wide_sum;
 DROP TABLE query_offload_wide_sum;
+
+-- A Decimal256 average keeps its type where it is used: HAVING binds the
+-- constant in it, a correlated subquery's average compares with the
+-- numeric(36, 2) column in their common type, and the averages of a grouped
+-- subquery are counted, summed and maximized, and grouped by.
+CREATE TABLE query_offload_wide_avg (group_id integer, value numeric(36, 2))
+USING iceberg;
+INSERT INTO query_offload_wide_avg VALUES
+    (1, 1.00), (1, 2.00), (1, 2.00),
+    (2, -9999999999999999999999999999999999.99), (2, -0.01),
+    (3, NULL), (4, 0.05), (5, 0.05);
+EXPLAIN (COSTS OFF)
+SELECT group_id, avg(value) AS average
+FROM query_offload_wide_avg
+GROUP BY group_id
+HAVING avg(value) < 1.67
+ORDER BY group_id;
+
+SELECT group_id, avg(value) AS average
+FROM query_offload_wide_avg
+GROUP BY group_id
+HAVING avg(value) < 1.67
+ORDER BY group_id;
+
+EXPLAIN (COSTS OFF)
+SELECT o.group_id, o.value
+FROM query_offload_wide_avg AS o
+WHERE o.value > (
+    SELECT avg(i.value)
+    FROM query_offload_wide_avg AS i
+    WHERE i.group_id = o.group_id
+)
+ORDER BY o.group_id, o.value;
+
+SELECT o.group_id, o.value
+FROM query_offload_wide_avg AS o
+WHERE o.value > (
+    SELECT avg(i.value)
+    FROM query_offload_wide_avg AS i
+    WHERE i.group_id = o.group_id
+)
+ORDER BY o.group_id, o.value;
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS groups, count(DISTINCT average) AS averages,
+       sum(average) AS total, max(average) AS highest
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    GROUP BY group_id
+) AS g;
+
+SELECT count(*) AS groups, count(DISTINCT average) AS averages,
+       sum(average) AS total, max(average) AS highest
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    GROUP BY group_id
+) AS g;
+
+SELECT average, count(*) AS groups
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    GROUP BY group_id
+) AS g
+GROUP BY average
+HAVING count(*) > 1;
+
+-- Over 56 input digits, sum and avg accumulate in checked 256-bit integers.
+-- Doubling an average computes in the operands' common Decimal256 type, so
+-- the product and both aggregates keep its 76 digits and scale 12, where
+-- PostgreSQL's product keeps scale 6. A group without values sums and
+-- averages to NULL.
+
+EXPLAIN (COSTS OFF)
+SELECT sum(average * 2) AS doubled, avg(average * 2) AS doubled_average
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    GROUP BY group_id
+) AS g;
+
+SELECT sum(average * 2) AS doubled, avg(average * 2) AS doubled_average
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    GROUP BY group_id
+) AS g;
+
+EXPLAIN (COSTS OFF)
+SELECT group_id, sum(average * 2) AS doubled,
+       avg(average * 2) AS doubled_average
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    GROUP BY group_id
+) AS g
+GROUP BY group_id
+ORDER BY group_id;
+
+SELECT group_id, sum(average * 2) AS doubled,
+       avg(average * 2) AS doubled_average
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    GROUP BY group_id
+) AS g
+GROUP BY group_id
+ORDER BY group_id;
+
+-- A constant whose typmod needs Decimal256 is bound exactly in the column's
+-- type instead, so the comparison stays a filter of the scan.
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS matches
+FROM query_offload_wide_avg
+WHERE value = 0.05::numeric(50, 2);
+
+SELECT count(*) AS matches
+FROM query_offload_wide_avg
+WHERE value = 0.05::numeric(50, 2);
+
+-- The square of a 33-digit average fits 256-bit integers; the sum of two
+-- leaves them and raises instead of wrapping. The average of one keeps 4
+-- more fractional digits, which leave them too, where PostgreSQL returns the
+-- square.
+INSERT INTO query_offload_wide_avg VALUES
+    (6, 240000000000000000000000000000000.00),
+    (7, 240000000000000000000000000000000.00);
+
+SELECT sum(average * average) AS squared
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    WHERE group_id = 6
+    GROUP BY group_id
+) AS g;
+
+SELECT sum(average * average) AS squared
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    WHERE group_id >= 6
+    GROUP BY group_id
+) AS g;
+
+SELECT avg(average * average) AS squared_average
+FROM (
+    SELECT group_id, avg(value) AS average
+    FROM query_offload_wide_avg
+    WHERE group_id = 6
+    GROUP BY group_id
+) AS g;
+
+DROP TABLE query_offload_wide_avg;
 
 -- avg(numeric) keeps the input scale plus 4 digits and truncates: group 1
 -- averages to 1.666666, where PostgreSQL returns 1.6666666666666667, so the

@@ -23,22 +23,22 @@ homepage = "https://github.com/lagodb/lagodb"
 repository = "https://github.com/lagodb/lagodb"
 
 [workspace.dependencies]
-arrow-arith = "59.2.0"
-arrow-array = "59.2.0"
-arrow-buffer = "59.2.0"
-arrow-cast = "59.2.0"
-arrow-ord = "59.2.0"
-arrow-schema = { version = "59.2.0", features = ["serde", "canonical_extension_types"] }
-arrow-select = "59.2.0"
-arrow-string = "59.2.0"
-datafusion = { version = "=55.3.0", default-features = false }
+arrow-arith = "60.1.0"
+arrow-array = "60.1.0"
+arrow-buffer = "60.1.0"
+arrow-cast = "60.1.0"
+arrow-ord = "60.1.0"
+arrow-schema = { version = "60.1.0", features = ["serde", "canonical_extension_types"] }
+arrow-select = "60.1.0"
+arrow-string = "60.1.0"
+datafusion = { version = "=56.0.0", default-features = false }
 datafusion-distributed = {
     git = "https://github.com/lagodb/datafusion-distributed.git",
-    rev = "305d893abb065f33acf6980c40fd4dae78e4d77e",
+    rev = "bf26555d37201976e0cdc90e451284c6383987c8",
     default-features = false,
     features = ["grpc"],
 }
-datafusion-proto = { version = "=55.3.0", default-features = false }
+datafusion-proto = { version = "=56.0.0", default-features = false }
 pgrx = { version = "=0.20.1" }
 pgrx-pg-config = { version = "=0.20.1" }
 pgrx-pg-sys = { version = "=0.20.1" }
@@ -49,7 +49,7 @@ tonic = { version = "0.14.1", features = ["transport"] }
 tower = { version = "0.5.2", default-features = false, features = ["util"] }
 roaring = { version = "0.11" }
 url = "2.5.7"
-lagodb-storage = { git = "https://github.com/lagodb/lagodb-storage.git", rev = "ac0cb731de70137e4e00a51890e80005c838fdc8" }
+lagodb-storage = { git = "https://github.com/lagodb/lagodb-storage.git", rev = "dc997df52ba092e4c7f1d3d3862570ec5dba7c63" }
 
 # The 'dev' profile is used when you run `cargo build`.
 [profile.dev]

@@ -1,8 +1,9 @@
 -- query_offload_joins.sql
 -- Integrated serial join semantics and capability-boundary coverage.
 -- _1.out is the PostgreSQL 17 output: it prints the sublink kind but has no
--- right semi join. _2.out is the PostgreSQL 15 and 16 output: it also uses
--- the older generic SubPlan rendering.
+-- right semi join. _3.out is the PostgreSQL 16 output: it also uses the older
+-- generic SubPlan rendering. _2.out is the PostgreSQL 15 output: it also keeps
+-- a GROUP BY key that an equivalence class makes redundant.
 DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
 CREATE EXTENSION IF NOT EXISTS lagodb_iceberg;
 SET lagodb.query_batch_rows = 2;
@@ -1440,27 +1441,29 @@ JOIN (
     GROUP BY n.key_i4
 ) AS s ON s.key_i4 = a.key_i4
 ORDER BY a.label;
-                                        QUERY PLAN                                        
-------------------------------------------------------------------------------------------
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
  Sort
    Sort Key: a.label
-   ->  Hash Join
-         Hash Cond: (a.key_i4 = s.key_i4)
-         ->  Seq Scan on query_offload_join_aux a
-         ->  Hash
-               ->  Subquery Scan on s
-                     ->  HashAggregate
-                           Group Key: key_i4
-                           ->  Custom Scan (LagoDB Query Offload)
-                                 Engine: DataFusion
-                                 ->  Filter
-                                       Filter: ((SUM(measure) > runtime value))
-                                       ->  Aggregate
-                                             Group Key: key_i4, key_i8
-                                             Aggregates: SUM(measure)
-                                             ->  Table Scan on query_offload_join_right r
-                                                   Access Method: iceberg
-(18 rows)
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: a.key_i4 = r.key_i4
+                     ->  Table Scan on query_offload_join_aux a
+                           Access Method: iceberg
+                     ->  Aggregate
+                           Group Key: r.key_i4
+                           Aggregates: COUNT(*)
+                           ->  Filter
+                                 Filter: ((SUM(r.measure) > runtime value))
+                                 ->  Aggregate
+                                       Group Key: r.key_i4, r.key_i8
+                                       Aggregates: SUM(r.measure)
+                                       ->  Table Scan on query_offload_join_right r
+                                             Access Method: iceberg
+(20 rows)
 
 SELECT a.label, s.groups
 FROM query_offload_join_aux AS a

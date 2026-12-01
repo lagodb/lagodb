@@ -147,8 +147,11 @@ impl QueryExecutionError {
     /// PostgreSQL's error for one raised by a native DataFusion operator over
     /// fixed decimals: Arrow's checked decimal arithmetic, casts and division,
     /// and native AVG, whose overflow is only an execution message
-    /// (`datafusion-functions-aggregate-common` `DecimalAverager`, pinned by
-    /// the wide `avg(numeric)` regress case). The mapping by error kind holds
+    /// (`datafusion-functions-aggregate-common` `DecimalAverager`). LagoDB's
+    /// checked AVG (`decimal_average`) divides through the same
+    /// `DecimalAverager` and raises the same message, pinned by the regress
+    /// case averaging the square of a 33-digit average. The mapping by error
+    /// kind holds
     /// because no other native operator that raises these is pushed down:
     /// integer arithmetic and `abs` report their own errors, and DataFusion's
     /// unary minus wraps (`neg_wrapping`).

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow_schema::DataType;
-use datafusion::common::DataFusionError;
+use datafusion::common::{DFSchema, DataFusionError};
 use datafusion::functions_aggregate::expr_fn::{
     array_agg, avg, bool_and, bool_or, count, max, min, stddev, stddev_pop, sum,
     var_pop, var_sample,
@@ -13,7 +13,9 @@ use datafusion::logical_expr::expr_fn::cast;
 use datafusion::logical_expr::{Expr, ScalarUDF, lit};
 use pgrx::pg_sys;
 
-use crate::datafusion::{decimal_sum, postgres_string_agg, real_sum};
+use crate::datafusion::{
+    decimal_average, decimal_sum, postgres_string_agg, real_sum,
+};
 use crate::plan::{
     AggCall, AggregateKind, ExecutionExpr, FixedDecimalType, SortDirection,
 };
@@ -71,19 +73,21 @@ impl DataFusionLogicalPlanCompiler<'_> {
                 }
             }
             (AggregateKind::Average, Some(argument)) => avg(argument),
-            // NUMERIC SUM stays native while its wrapping accumulator holds
-            // every sum (FixedDecimalType::sum), and otherwise accumulates in
-            // checked i128. NUMERIC AVG is native; its sum cannot wrap.
+            // NUMERIC SUM and AVG stay native while their wrapping
+            // accumulator holds every sum (FixedDecimalType::sum, ::average),
+            // and otherwise accumulate in their width's checked integer.
             (AggregateKind::NumericSum, Some(argument)) => {
                 match Self::decimal_argument(aggregate)?.native_sum_input() {
                     Some(input) => sum(cast(argument, input)),
                     None => decimal_sum::sum(argument),
                 }
             }
-            (AggregateKind::NumericAverage, Some(argument)) => avg(cast(
-                argument,
-                Self::decimal_argument(aggregate)?.native_average_input(),
-            )),
+            (AggregateKind::NumericAverage, Some(argument)) => {
+                match Self::decimal_argument(aggregate)?.native_average_input() {
+                    Some(input) => avg(cast(argument, input)),
+                    None => decimal_average::average(argument),
+                }
+            }
             // Native variance/stddev coerces integer input to Float64 before
             // accumulation, then the output codec constructs the declared PG
             // NUMERIC result. Values beyond exact Float64 integer precision do
@@ -118,6 +122,33 @@ impl DataFusionLogicalPlanCompiler<'_> {
         )))
     }
 
+    /// A decimal aggregate result must have the fixed type planning gave it
+    /// ([`AggCall::execution_result_type`]), from which every parent
+    /// expression is typed. That type is DataFusion's own result type, whose
+    /// rules DataFusion may change; a divergence then declines at admission,
+    /// which compiles the same plan, instead of failing execution.
+    pub(super) fn check_decimal_result(
+        aggregate: &AggCall,
+        schema: &DFSchema,
+    ) -> Result<(), DataFusionPlanError> {
+        let Some(planned) =
+            FixedDecimalType::for_type(aggregate.execution_result_type())
+        else {
+            return Ok(());
+        };
+        let name = DataFusionExpressionCompiler::output_name(aggregate.output());
+        let found = schema.field_with_unqualified_name(&name)?.data_type();
+        let planned = planned.data_type();
+        if *found != planned {
+            return Err(DataFusionPlanError::AggregateTypeMismatch {
+                output: aggregate.output().index(),
+                planned,
+                found: found.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// The fixed decimal type of a NUMERIC aggregate's argument.
     fn decimal_argument(
         aggregate: &AggCall,
@@ -142,7 +173,7 @@ impl DataFusionLogicalPlanCompiler<'_> {
             .into());
         };
         // The first aggregate-DISTINCT capability intentionally uses
-        // DataFusion's native state semantics. In DataFusion 55, floating-point
+        // DataFusion's native state semantics. In DataFusion, floating-point
         // DISTINCT keys use their bit representation: -0/+0 and distinct NaN
         // payloads remain separate even though PostgreSQL considers each pair
         // equal. DataFusion's own `=`, join keys and GROUP BY fold -0 into +0,

@@ -92,9 +92,11 @@ impl RuntimeFilterSet {
         Ok(TreeNodeRecursion::Continue)
     }
 
-    /// Classify each filter at the first scan poll. HashJoin filters are
-    /// complete at that point and become immutable snapshots; TopK filters
-    /// remain watched and are refreshed only after a generation change.
+    /// Classify each filter at the first scan poll. A complete filter becomes
+    /// an immutable snapshot, as a HashJoin filter is once its join has read
+    /// its build. Any other filter remains watched and is refreshed only after
+    /// a generation change: a TopK filter, or the filter of a hash join whose
+    /// partition overflowed to another algorithm and never publishes it.
     pub(super) fn activate(
         &self,
         source_position_by_output: &[usize],

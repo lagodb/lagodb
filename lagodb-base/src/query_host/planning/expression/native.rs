@@ -35,7 +35,7 @@ impl NativeScalarCall {
             pg_sys::NodeTag::T_MinMaxExpr => unsafe {
                 Self::classify_minmax(node.cast())
             },
-            // Conditional nodes are lowered by the shape planner. DataFusion 55
+            // Conditional nodes are lowered by the shape planner. DataFusion
             // lowers COALESCE to CASE and its physical CASE expression evaluates
             // branch expressions only for the selected row subset. Keep these
             // nodes out of ordinary function classification so that conditional

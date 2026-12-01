@@ -79,7 +79,15 @@ impl QueryExpressionPlanner {
                     return result;
                 }
                 let decimal = domain
-                    .decimal_comparison(op, left_type, right_type)
+                    .decimal_comparison(
+                        op,
+                        unsafe {
+                            Self::decimal_comparison_type(left.as_ptr(), left_type)
+                        },
+                        unsafe {
+                            Self::decimal_comparison_type(right.as_ptr(), right_type)
+                        },
+                    )
                     .map(|(_, left, right)| (left, right));
                 // The decimal path binds an operand of no fixed type only as a
                 // direct Const. Any other NUMERIC comparison without two fixed

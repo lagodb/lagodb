@@ -65,6 +65,7 @@ impl QueryPlanData {
                     writer.append_nested(|record| {
                         ExecutionExprCodec::encode(group.expression(), record);
                         group.result_type().encode_plan_data(record);
+                        group.execution_type().encode_plan_data(record);
                         record.append_count(group.output().index());
                     });
                 }
@@ -229,6 +230,7 @@ impl QueryPlanData {
                     groups.push(reader.read_nested(|record| {
                         GroupExpr::try_new(
                             ExecutionExprCodec::decode(record, runtime_value_count)?,
+                            ExprType::decode_plan_data(record, ())?,
                             ExprType::decode_plan_data(record, ())?,
                             OutputId::from_index(record.read_count()?),
                         )

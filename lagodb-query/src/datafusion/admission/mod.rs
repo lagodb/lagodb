@@ -3,8 +3,10 @@
 //! PostgreSQL expression semantics have already been checked by QueryPlanData.
 //! This stage uses the execution compiler with typed leaves, then DataFusion's
 //! own coercion rules. No runtime values, scans, or UDF state are evaluated.
-//! It supplements the IR's operator capabilities with physical type checks and
-//! explicit representation restrictions; success is not a separate proof of
+//! It supplements the IR's operator capabilities with physical type checks,
+//! explicit representation restrictions and the executor's own output
+//! binding, so a type that DataFusion derives differently from planning
+//! declines here rather than at execution; success is not a separate proof of
 //! full PG equivalence. Provider mapping contracts and existing IR limitations
 //! still apply. Declines retain their causes for the host's planning diagnostics.
 
@@ -19,6 +21,8 @@ use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use crate::plan::QueryPlanData;
 
 use super::compiler::{DataFusionLogicalPlanCompiler, DataFusionPlanError};
+use super::error::QueryExecutionError;
+use super::execution::QueryOutputDecoder;
 use super::scan_binding::ScanBindings;
 use semantics::RepresentationSemantics;
 
@@ -44,6 +48,8 @@ enum AdmissionDeclineReason {
     NanosecondPromotion,
     #[error("Arrow strings do not represent PG text outside a UTF-8 server encoding")]
     NonUtf8String,
+    #[error("query output does not bind to its PostgreSQL slots")]
+    OutputBinding(#[source] QueryExecutionError),
 }
 
 /// Admits a validated query using the projected schemas returned by scan
@@ -82,6 +88,9 @@ impl<'a> DataFusionPlanAdmission<'a> {
         let plan = TypeCoercion::new()
             .analyze(plan, &ConfigOptions::new())
             .map_err(AdmissionDeclineReason::TypeCoercion)?;
-        RepresentationSemantics::for_server_encoding().check_plan(&plan)
+        RepresentationSemantics::for_server_encoding().check_plan(&plan)?;
+        QueryOutputDecoder::bind(self.plan.tuple_layout(), plan.schema().inner())
+            .map(drop)
+            .map_err(AdmissionDeclineReason::OutputBinding)
     }
 }

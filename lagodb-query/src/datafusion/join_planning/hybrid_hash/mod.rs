@@ -11,6 +11,7 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::joins::HashJoinExecBuilder;
 use datafusion::physical_plan::metrics::{Count, MetricBuilder, SpillMetrics};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::future::BoxFuture;
@@ -154,27 +155,32 @@ impl HybridHashJoin {
         )
     }
 
-    /// The planned join over one group. `reset_state` drops the build future
-    /// and the dynamic filter: the probe scan has already been read, and each
-    /// group's bounds cover only its own keys. It keeps `fetch`, which the
-    /// planned join never has: `JoinStrategyRule` wraps it before
-    /// LimitPushdown runs, and the wrapper takes no fetch.
+    /// A new join over one group, built from the planned join's semantics and
+    /// none of its run-time state. Above all it takes no dynamic filter: that
+    /// filter is shared with the probe scan, which the first group of a level
+    /// is still reading, and a group's table holds only its own keys, so
+    /// publishing it would drop the probe rows of every later group. The
+    /// planned join has no `fetch`, because `JoinStrategyRule` wraps it before
+    /// LimitPushdown runs and the wrapper takes no fetch, and is never
+    /// null-aware.
     fn hash(
         &self,
         build: SendableRecordBatchStream,
         probe: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        self.run
-            .join()
-            .builder()
-            .with_new_children(vec![
-                Arc::new(StagedInputExec::single_partition(build))
-                    as Arc<dyn ExecutionPlan>,
-                Arc::new(StagedInputExec::single_partition(probe)),
-            ])?
-            .reset_state()
-            .build()?
-            .execute(0, Arc::clone(self.run.context()))
+        let join = self.run.join();
+        HashJoinExecBuilder::new(
+            Arc::new(StagedInputExec::single_partition(build)),
+            Arc::new(StagedInputExec::single_partition(probe)),
+            join.on().to_vec(),
+            *join.join_type(),
+        )
+        .with_filter(join.filter().cloned())
+        .with_projection_ref(join.projection.clone())
+        .with_partition_mode(*join.partition_mode())
+        .with_null_equality(join.null_equality())
+        .build()?
+        .execute(0, Arc::clone(self.run.context()))
     }
 
     fn sort_merge(

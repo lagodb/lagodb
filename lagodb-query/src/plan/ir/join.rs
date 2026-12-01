@@ -210,16 +210,9 @@ impl JoinKey {
             | pg_sys::INT8OID
             | pg_sys::DATEOID
             | pg_sys::UUIDOID
-            // For floats, DataFusion 55's hash and key comparator fold -0 into
+            // For floats, DataFusion's hash and key comparator fold -0 into
             // +0 and keep NaN payloads apart, an accepted engine difference
-            // from PostgreSQL's float4eq/float8eq. One upstream-owned defect
-            // of DataFusion 55.3 is recorded in
-            // docs/query-offload-semantics.md and is not worked around here:
-            // a small build side is pushed to the probe scan as an IN-list
-            // dynamic filter, which compares float bits and drops probe rows
-            // whose key is the other-signed zero. It is fixed on main by
-            // https://github.com/apache/datafusion/pull/25186, which 55.3
-            // does not include.
+            // from PostgreSQL's float4eq/float8eq.
             | pg_sys::FLOAT4OID
             | pg_sys::FLOAT8OID => {
                 value_type.typmod == -1 && value_type.collation == pg_sys::InvalidOid

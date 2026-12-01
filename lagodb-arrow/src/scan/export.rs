@@ -71,12 +71,17 @@ pub(super) unsafe fn stream<S: TableScanStream>(
         stream: provider_stream,
         error,
     });
-    FFI_ArrowArrayStream {
-        get_schema: Some(get_schema::<S>),
-        get_next: Some(get_next::<S>),
-        get_last_error: Some(get_last_error),
-        release: Some(release::<S>),
-        private_data: Box::into_raw(state).cast(),
+    // SAFETY: `release::<S>` frees exactly the `StreamState<S>` installed here
+    // and then marks the stream released; every callback reads that same
+    // private data until release.
+    unsafe {
+        FFI_ArrowArrayStream::new_unchecked(
+            Some(get_schema::<S>),
+            Some(get_next::<S>),
+            Some(get_last_error),
+            Some(release::<S>),
+            Box::into_raw(state).cast(),
+        )
     }
 }
 
@@ -159,15 +164,13 @@ unsafe extern "C" fn release<S: TableScanStream>(stream: *mut FFI_ArrowArrayStre
     }
     // SAFETY: Arrow calls release with the live stream value created by
     // `stream`; the null case was handled above.
-    let stream = unsafe { &mut *stream };
-    // Clear the release callback before invoking provider Drop. Even when Drop
+    let private_data = unsafe { (*stream).private_data() }.cast::<StreamState<S>>();
+    // Mark the stream released before invoking provider Drop. Even when Drop
     // panics, ownership has been consumed and a second release is forbidden.
-    let private_data = stream.private_data.cast::<StreamState<S>>();
-    stream.get_schema = None;
-    stream.get_next = None;
-    stream.get_last_error = None;
-    stream.release = None;
-    stream.private_data = ptr::null_mut::<c_void>();
+    // `ptr::write` skips the old value's Drop, which would call this release
+    // again.
+    // SAFETY: `stream` is the valid, aligned stream Arrow is releasing.
+    unsafe { ptr::write(stream, FFI_ArrowArrayStream::empty()) };
 
     // Preserve an earlier schema/batch error as the primary diagnostic. A
     // release panic is recorded only when release itself is the first failure.
@@ -194,5 +197,5 @@ unsafe extern "C" fn release<S: TableScanStream>(stream: *mut FFI_ArrowArrayStre
 unsafe fn state<'a, S>(stream: *mut FFI_ArrowArrayStream) -> &'a mut StreamState<S> {
     // SAFETY: every callback is installed only by `stream`, which stores a
     // live `StreamState<S>` in `private_data` until `release` clears it.
-    unsafe { &mut *(*stream).private_data.cast::<StreamState<S>>() }
+    unsafe { &mut *(*stream).private_data().cast::<StreamState<S>>() }
 }

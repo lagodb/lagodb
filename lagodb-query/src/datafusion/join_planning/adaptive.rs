@@ -61,12 +61,15 @@ type FallbackPlans = Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>;
 /// plain hash join, unless a `NullSensitiveAntiJoinExec` runs it as one
 /// partition over all of its probe.
 ///
-/// Recheck four `HashJoinExec` behaviors on every DataFusion upgrade, because
+/// Recheck three `HashJoinExec` behaviors on every DataFusion upgrade, because
 /// a change to them need not fail loudly here: `builder()` keeps the dynamic
-/// filter when it replaces the children, `reset_state()` drops it with the
-/// build, the filter's consumer is found by walking the probe input, and an
-/// empty build finishes without polling the probe. Delete this node once
-/// DataFusion ships a hash join that spills.
+/// filter when it replaces the children, a join that holds a dynamic filter
+/// publishes it whatever its probe input is, so a join over other inputs is
+/// built without one, and an empty build finishes without polling the probe.
+/// `HybridHashJoin` rebuilds each group's join field by field through
+/// `HashJoinExecBuilder`, so also check every builder field it does not copy
+/// still defaults to the planned join's behavior.
+/// Delete this node once DataFusion ships a hash join that spills.
 #[derive(Debug)]
 pub(in crate::datafusion) struct AdaptiveHashJoinExec {
     join: Arc<dyn ExecutionPlan>,
@@ -325,7 +328,7 @@ pub(super) struct PartitionRun {
 
 /// Build input read under the partition's `hash_mem` share.
 pub(super) enum StagedInput {
-    /// Every batch, coalesced for a hash table.
+    /// Every batch, for a hash table.
     Fits(SendableRecordBatchStream),
     /// The staged batches followed by the unread rest.
     Overflows(SendableRecordBatchStream),
@@ -392,9 +395,9 @@ impl PartitionRun {
                 )));
             }
         }
-        let input = stage.into_coalesced()?;
         Ok(StagedInput::Fits(Box::pin(RecordBatchStreamAdapter::new(
-            schema, input,
+            schema,
+            stage.replay(),
         ))))
     }
 
@@ -406,8 +409,8 @@ impl PartitionRun {
         probe: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
         let join = self.join();
-        let build = StagedInputExec::opened(Arc::clone(join.left()), build);
-        let probe = StagedInputExec::opened(Arc::clone(join.right()), probe);
+        let build = StagedInputExec::opened(join.left(), build);
+        let probe = StagedInputExec::opened(join.right(), probe);
         join.builder()
             .with_new_children(vec![
                 Arc::new(build) as Arc<dyn ExecutionPlan>,

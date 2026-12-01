@@ -138,7 +138,7 @@ impl TableProvider for ParallelTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -157,7 +157,7 @@ impl TableProvider for ParallelTableProvider {
             &self.backend.bound,
         )?;
         let projection = projection
-            .cloned()
+            .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let schema =
             Arc::new(self.schema.project(&projection).map_err(|error| {

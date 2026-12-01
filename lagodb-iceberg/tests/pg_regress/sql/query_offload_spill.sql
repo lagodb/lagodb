@@ -292,18 +292,21 @@ FROM query_offload_spill_dim AS d
 WHERE d.key NOT IN (SELECT f.key FROM query_offload_spill_fact AS f);
 RESET lagodb.query_offload_parallel_min_scan_rows;
 
--- Known limitation (apache/datafusion#25851): an aggregate writes its spill
--- runs in batches of rows, not bytes. Each run here holds fewer groups than
--- one batch, so it is a single batch about the size of hash_mem, and reading
--- it back needs more than hash_mem. The query fails with out of memory where
--- PostgreSQL would continue past its soft work_mem.
-\set VERBOSITY sqlstate
+-- Each spill run of this aggregate holds fewer groups than one batch of rows,
+-- so its batches are bounded by bytes, and reading them back stays within
+-- hash_mem.
+SELECT jsonb_path_exists(pg_temp.explain_json($$
+SELECT key, count(*) AS n, sum(id) AS total
+FROM query_offload_spill_fact
+GROUP BY key
+$$), '$.** ? (@."Node Type" == "AggregateExec" && @."Metric: spill_count" > 0)')
+       AS spilled;
+
 SELECT count(*), sum(n), sum(total) FROM (
     SELECT key, count(*) AS n, sum(id) AS total
     FROM query_offload_spill_fact
     GROUP BY key
 ) AS grouped;
-\set VERBOSITY default
 
 -- With spilling off, the same aggregate keeps everything in memory.
 SET lagodb.query_offload_spill = off;

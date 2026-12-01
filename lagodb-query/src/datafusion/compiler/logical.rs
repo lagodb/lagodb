@@ -4,7 +4,6 @@
 //! execution uses bound providers, evaluated values and PostgreSQL UDF state.
 
 use datafusion::common::{Column, DataFusionError};
-use datafusion::logical_expr::logical_plan::builder::LogicalPlanBuilderOptions;
 use datafusion::logical_expr::{
     Expr, JoinType as DataFusionJoinType, LogicalPlan, LogicalPlanBuilder, lit,
 };
@@ -90,12 +89,15 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                     .iter()
                     .map(|aggregate| Self::aggregate(aggregate, expressions))
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut output = input
-                    .with_options(
-                        LogicalPlanBuilderOptions::new()
-                            .with_add_implicit_group_by_exprs(true),
-                    )
-                    .aggregate(groups, aggregates)?;
+                // Parents read only the node's own outputs, so DataFusion
+                // adds no input column that the keys functionally determine
+                // (its SQL planner's implicit GROUP BY expansion): that would
+                // hash an extra key per row, and an input aggregate's output
+                // would share an output name with this node's.
+                let mut output = input.aggregate(groups, aggregates)?;
+                for call in aggregate.aggregates() {
+                    Self::check_decimal_result(call, output.schema())?;
+                }
                 // Finalize only SUM(real), after native partial/final
                 // aggregation and before any parent HAVING or expression.
                 for call in aggregate.aggregates() {
@@ -176,7 +178,7 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                         .map(Expr::Column)
                         .collect::<Vec<_>>()
                 });
-                // DataFusion 55 lowers join_on through join_detailed with
+                // DataFusion lowers join_on through join_detailed with
                 // NullEqualsNothing. That matches ordinary PostgreSQL
                 // equality and filter-only semi/anti join semantics.
                 let joined =
@@ -220,11 +222,9 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                         ))
                     })
                     .collect::<Result<Vec<_>, DataFusionPlanError>>()?;
+                // As for an aggregate, the keys group without the input
+                // columns they functionally determine.
                 input
-                    .with_options(
-                        LogicalPlanBuilderOptions::new()
-                            .with_add_implicit_group_by_exprs(true),
-                    )
                     .aggregate(keys, Vec::<Expr>::new())?
                     .alias(DataFusionExpressionCompiler::output_relation())
                     .map_err(Into::into)

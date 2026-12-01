@@ -365,6 +365,7 @@ $$, verbose_plan => true);
                        Metric: spill_count: 0
                        Metric: spilled_bytes: 0
                        Metric: spilled_rows: 0
+                       Metric: output_rows_skew: 0%
                        ->  AdaptiveHashJoinExec
                              Details: AdaptiveHashJoinExec
                              Metric: fallback_partitions: 0
@@ -380,6 +381,7 @@ $$, verbose_plan => true);
                                    Metric: input_batches: 2
                                    Metric: input_rows: 3
                                    Metric: avg_fanout: 100% (3/3)
+                                   Metric: output_rows_skew: 0%
                                    Metric: probe_hit_rate: 100% (3/3)
                                    ->  CooperativeExec
                                          Details: CooperativeExec
@@ -399,7 +401,7 @@ $$, verbose_plan => true);
                                                Metric: planned_bytes: 1293
                                                Metric: planned_files: 1
                                                Metric: planned_tasks: 1
-(96 rows)
+(98 rows)
 
 -- Like JIT timing, engine setup time appears only when EXPLAIN collects timing.
 SELECT ln FROM pg_temp.explain_analyze_text($$

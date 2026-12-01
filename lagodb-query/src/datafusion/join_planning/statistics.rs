@@ -16,8 +16,9 @@ use super::null_sensitive::NullSensitiveAntiJoinExec;
 use crate::datafusion::parallel::ParallelTableScanExec;
 use crate::datafusion::table_scan::ExternalTableScanExec;
 
-/// Answers for the operators that correspond to a relation-tree node, and
-/// leaves pass-through operators to DataFusion's built-in providers.
+/// Answers for the operators that correspond to a relation-tree node. Every
+/// other operator derives its statistics from its inputs' walk results, so
+/// these answers propagate through pass-through operators.
 #[derive(Debug)]
 pub(super) struct PlanStatisticsProvider {
     estimates: Arc<PlanEstimates>,

@@ -286,23 +286,25 @@ impl AggCall {
 
     /// Result type of SUM(numeric) ([`FixedDecimalType::sum`]): the exact
     /// type of a native SUM whose wrapping accumulator holds every sum, or
-    /// `(38, s)` from the checked i128 SUM.
+    /// `(38, s)` or `(76, s)` from the checked SUM.
     pub fn numeric_sum_type(&self) -> Option<FixedDecimalType> {
         if self.kind != AggregateKind::NumericSum {
             return None;
         }
-        self.argument()?.decimal_type()?.sum()
+        self.argument()?.decimal_type().map(FixedDecimalType::sum)
     }
 
-    /// Result type of AVG(numeric): DataFusion's native AVG result for its
-    /// widened input ([`FixedDecimalType::average`]). Its scale is the input
-    /// scale plus 4 and the division truncates, unlike PostgreSQL's
-    /// value-dependent, rounded division scale.
+    /// Result type of AVG(numeric): DataFusion's AVG result for its input
+    /// ([`FixedDecimalType::average`]), Decimal256 beyond 38 digits. Its
+    /// scale is the input scale plus 4 and the division truncates, unlike
+    /// PostgreSQL's value-dependent, rounded division scale.
     pub fn numeric_average_type(&self) -> Option<FixedDecimalType> {
         if self.kind != AggregateKind::NumericAverage {
             return None;
         }
-        self.argument()?.decimal_type()?.average()
+        self.argument()?
+            .decimal_type()
+            .map(FixedDecimalType::average)
     }
 
     /// Result decimal of SUM(int8), whose PostgreSQL result is NUMERIC.
@@ -341,28 +343,41 @@ impl AggCall {
 pub struct GroupExpr {
     expression: ExecutionExpr,
     result_type: ExprType,
+    execution_type: ExprType,
     output: OutputId,
 }
 
 impl GroupExpr {
-    /// A grouping key of PostgreSQL type `result_type` whose engine values
-    /// ([`Self::execution_type`]) DataFusion hash grouping compares exactly.
+    /// A grouping key of PostgreSQL type `result_type` whose engine values,
+    /// of `execution_type`, DataFusion hash grouping compares exactly.
+    ///
+    /// An output of the aggregate's input carries neither type, which only
+    /// the input's facts hold, so the key carries them as a join key's output
+    /// does ([`RelationValueRef::Output`](super::RelationValueRef::Output)),
+    /// and plan validation proves them against those facts.
     pub fn try_new(
         expression: ExecutionExpr,
         result_type: ExprType,
+        execution_type: ExprType,
         output: OutputId,
     ) -> Result<Self, QueryPlanError> {
-        let execution_type = expression
-            .execution_type_hint()
-            .ok_or(QueryPlanError::UnsupportedGroupKey)?;
-        if expression.result_type_hint() != Some(result_type)
-            || !ScalarSemantics::Exact.supports_hash_group_key(execution_type)
-        {
+        let typed = match &expression {
+            ExecutionExpr::Output(_) => true,
+            ExecutionExpr::DecimalOutput { decimal_type, .. } => {
+                decimal_type.value_type() == execution_type
+            }
+            expression => {
+                expression.result_type_hint() == Some(result_type)
+                    && expression.execution_type_hint() == Some(execution_type)
+            }
+        };
+        if !typed || !ScalarSemantics::Exact.supports_hash_group_key(execution_type) {
             return Err(QueryPlanError::UnsupportedGroupKey);
         }
         Ok(Self {
             expression,
             result_type,
+            execution_type,
             output,
         })
     }
@@ -380,10 +395,9 @@ impl GroupExpr {
     /// The key's engine type, as for [`AggCall::execution_result_type`]: a
     /// NUMERIC key executes in its fixed decimal type, and
     /// `extract(year ...)` as Int32, while PostgreSQL types both `numeric`.
-    pub fn execution_type(&self) -> ExprType {
-        self.expression
-            .execution_type_hint()
-            .expect("GroupExpr::try_new proved an execution type")
+    #[inline]
+    pub const fn execution_type(&self) -> ExprType {
+        self.execution_type
     }
 
     #[inline]

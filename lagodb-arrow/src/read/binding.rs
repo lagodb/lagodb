@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use arrow_schema::{DataType, FieldRef, TimeUnit};
-use lagodb_core::datum::{Decimal128NumericCodec, PgType};
+use lagodb_core::datum::{
+    ColumnDatumTarget, Decimal128NumericCodec, Decimal256NumericCodec, PgType,
+};
 use pgrx::pg_sys;
 
 use crate::error::{ArrowConversionError, ArrowConversionResult};
@@ -45,6 +47,11 @@ pub enum ReadRepresentation {
     NumericFromFloat64,
     /// Query-engine `Int32` result materialized as PostgreSQL `numeric`.
     NumericFromInt32,
+    /// Query-engine `Decimal256` result materialized as PostgreSQL
+    /// `numeric`. Separated from [`Self::Canonical`] because no storage
+    /// column is Decimal256, and any i256 coefficient decodes, whatever the
+    /// declared precision.
+    NumericFromDecimal256,
 }
 
 /// Validated Arrow → PostgreSQL conversion binding for one column or nested
@@ -101,6 +108,10 @@ pub(super) enum ScalarReadKind {
     },
     NumericFromFloat64,
     NumericFromInt32,
+    NumericFromDecimal256 {
+        codec: Decimal256NumericCodec,
+        typmod: i32,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -295,6 +306,32 @@ impl ReadBinding {
                     node: ReadNodeKind::Scalar(ScalarReadKind::NumericFromInt32),
                 })
             }
+            ReadRepresentation::NumericFromDecimal256 => {
+                let DataType::Decimal256(precision, scale) = *field.data_type()
+                else {
+                    return Err(Self::incompatible(&field, pg_type));
+                };
+                if base.oid != pg_sys::NUMERICOID {
+                    return Err(Self::incompatible(&field, pg_type));
+                }
+                let codec = Decimal256NumericCodec::new(precision, scale)
+                    .ok_or_else(|| {
+                        ArrowConversionError::incompatible_column(
+                            format!("Decimal256({precision}, {scale})"),
+                            "require 1 <= precision <= 76 and 0 <= scale <= precision",
+                        )
+                    })?;
+                let kind = ScalarReadKind::NumericFromDecimal256 {
+                    codec,
+                    typmod: base.typmod,
+                };
+                Ok(Self {
+                    pg_type,
+                    base_type: base,
+                    field,
+                    node: ReadNodeKind::Scalar(kind),
+                })
+            }
         }
     }
 
@@ -408,6 +445,16 @@ impl ReadBinding {
             | ReadNodeKind::Struct(_)
             | ReadNodeKind::Interval => true,
         }
+    }
+
+    /// Fails when the server encoding is not UTF-8 and this binding reads
+    /// text. Callers check it before building readers, so a plan can decline
+    /// what its readers would reject.
+    pub fn validate_server_encoding(&self) -> ArrowConversionResult<()> {
+        if self.requires_utf8_server_encoding() {
+            ColumnDatumTarget::validate_utf8_server_encoding()?;
+        }
+        Ok(())
     }
 
     pub(super) fn requires_utf8_server_encoding(&self) -> bool {

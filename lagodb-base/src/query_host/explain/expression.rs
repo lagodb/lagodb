@@ -31,17 +31,8 @@ impl<'a> ExpressionFormatter<'a> {
         }
     }
 
-    pub(super) fn expression<'expression>(
-        &self,
-        expression: &'expression ExecutionExpr,
-    ) -> ExpressionExplain<'_, 'a, 'expression> {
-        ExpressionExplain {
-            formatter: self,
-            expression,
-            output_source: None,
-        }
-    }
-
+    /// `expression` as its node evaluates it, reading the outputs `input`
+    /// produces: the node's input, or a join itself for its join filter.
     pub(super) fn expression_from<'expression>(
         &self,
         expression: &'expression ExecutionExpr,
@@ -50,7 +41,7 @@ impl<'a> ExpressionFormatter<'a> {
         ExpressionExplain {
             formatter: self,
             expression,
-            output_source: Some(output_source),
+            output_source,
         }
     }
 
@@ -66,7 +57,7 @@ impl<'a> ExpressionFormatter<'a> {
         }
     }
 
-    pub(super) fn aggregate(&self, aggregate: &AggCall) -> String {
+    pub(super) fn aggregate(&self, aggregate: &AggCall, input: &QueryNode) -> String {
         let name = match aggregate.kind() {
             AggregateKind::Count => "COUNT",
             AggregateKind::Min => "MIN",
@@ -84,14 +75,16 @@ impl<'a> ExpressionFormatter<'a> {
         };
         let arguments = match aggregate.arguments() {
             AggregateArguments::None => "*".to_owned(),
-            AggregateArguments::Unary(value) => self.expression(value).to_string(),
+            AggregateArguments::Unary(value) => {
+                self.expression_from(value, input).to_string()
+            }
             AggregateArguments::StringAgg { value, delimiter } => {
                 // SAFETY: `delimiter` is a live C string. PostgreSQL returns a
                 // current-context SQL literal which is copied into this value.
                 let quoted =
                     unsafe { pg_sys::quote_literal_cstr(delimiter.as_ptr()) };
                 let quoted = unsafe { CStr::from_ptr(quoted) }.to_string_lossy();
-                format!("{}, {quoted}", self.expression(value))
+                format!("{}, {quoted}", self.expression_from(value, input))
             }
         };
         let distinct = if aggregate.is_distinct() {
@@ -117,7 +110,7 @@ impl<'a> ExpressionFormatter<'a> {
                     };
                     format!(
                         "{} {direction} {nulls}",
-                        self.expression(order.expression())
+                        self.expression_from(order.expression(), input)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -125,7 +118,7 @@ impl<'a> ExpressionFormatter<'a> {
             format!(" ORDER BY {expressions}")
         };
         let filter = aggregate.filter().map_or_else(String::new, |predicate| {
-            format!(" FILTER (WHERE {})", self.expression(predicate))
+            format!(" FILTER (WHERE {})", self.expression_from(predicate, input))
         });
         format!("{name}({distinct}{arguments}{order_by}){filter}")
     }
@@ -174,7 +167,7 @@ impl ColumnExplain<'_> {
 pub(super) struct ExpressionExplain<'formatter, 'plan, 'expression> {
     formatter: &'formatter ExpressionFormatter<'plan>,
     expression: &'expression ExecutionExpr,
-    output_source: Option<&'expression QueryNode>,
+    output_source: &'expression QueryNode,
 }
 
 impl fmt::Display for ExpressionExplain<'_, '_, '_> {
@@ -245,14 +238,9 @@ impl fmt::Display for ExpressionExplain<'_, '_, '_> {
                 write!(output, "runtime value::bpchar({})", semantics.width())
             }
             ExecutionExpr::Output(value)
-            | ExecutionExpr::DecimalOutput { output: value, .. } => {
-                self.formatter.write_output(
-                    output,
-                    self.output_source
-                        .expect("validated output expression has an input producer"),
-                    *value,
-                )
-            }
+            | ExecutionExpr::DecimalOutput { output: value, .. } => self
+                .formatter
+                .write_output(output, self.output_source, *value),
             ExecutionExpr::Comparison {
                 operator,
                 left,
@@ -471,14 +459,18 @@ impl ExpressionFormatter<'_> {
                     .iter()
                     .find(|group| group.output() == output)
                 {
-                    return write!(target, "{}", self.expression(group.expression()));
+                    return write!(
+                        target,
+                        "{}",
+                        self.expression_from(group.expression(), aggregate.input())
+                    );
                 }
-                let aggregate = aggregate
+                let call = aggregate
                     .aggregates()
                     .iter()
-                    .find(|aggregate| aggregate.output() == output)
+                    .find(|call| call.output() == output)
                     .expect("validated aggregate output has a producer");
-                target.write_str(&self.aggregate(aggregate))
+                target.write_str(&self.aggregate(call, aggregate.input()))
             }
             QueryNode::Distinct(distinct) => {
                 let key = distinct
@@ -486,7 +478,11 @@ impl ExpressionFormatter<'_> {
                     .iter()
                     .find(|key| key.output() == output)
                     .expect("validated distinct output has a producer");
-                write!(target, "{}", self.expression(key.expression()))
+                write!(
+                    target,
+                    "{}",
+                    self.expression_from(key.expression(), distinct.input())
+                )
             }
             QueryNode::Project(project) => {
                 let expression = project

@@ -36,8 +36,10 @@ impl ParallelSession {
         let mut config = limits.session_config(worker_cap);
         // Zero thresholds keep JoinSelection from promoting a Partitioned hash
         // join to CollectLeft. Dynamic filters stay off: parallel scans accept
-        // none, and a Partitioned filter waits for reports that
-        // `AdaptiveHashJoinExec` cannot give once a partition leaves the join.
+        // none, and a Partitioned filter waits for a report from every
+        // partition, which `AdaptiveHashJoinExec` cannot give. Each of its
+        // partitions runs its own copy of the join, so each copy waits alone,
+        // and a partition that overflows leaves the join without reporting.
         let optimizer = &mut config.options_mut().optimizer;
         optimizer.hash_join_single_partition_threshold = 0;
         optimizer.hash_join_single_partition_threshold_rows = 0;

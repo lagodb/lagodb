@@ -17,7 +17,7 @@ use crate::plan::QueryTupleLayout;
 use super::super::error::QueryExecutionError;
 
 /// Arrow output columns bound once to the plan's PostgreSQL slot layout.
-pub(super) struct QueryOutputDecoder {
+pub(in crate::datafusion) struct QueryOutputDecoder {
     decoder: ArrowColumnDecoder,
     nullable: Box<[bool]>,
     width: usize,
@@ -25,23 +25,40 @@ pub(super) struct QueryOutputDecoder {
 }
 
 impl QueryOutputDecoder {
-    pub(super) fn try_new(
+    /// The representation each output column reads with, checked without
+    /// building its readers. Admission binds the planned output schema here,
+    /// so an output no slot can read declines before execution, and
+    /// execution builds its decoder from the same bindings.
+    pub(in crate::datafusion) fn bind(
         layout: &QueryTupleLayout,
         schema: &SchemaRef,
-    ) -> Result<Self, QueryExecutionError> {
+    ) -> Result<Vec<ReadBinding>, QueryExecutionError> {
         if schema.fields().len() != layout.len() {
             return Err(QueryExecutionError::InvalidQueryOutput {
                 columns: schema.fields().len(),
                 rows: 0,
             });
         }
-        let mut columns = Vec::with_capacity(layout.len());
-        let mut nullable = Vec::with_capacity(layout.len());
-        for (position, (field, slot)) in
-            schema.fields().iter().zip(layout.slots()).enumerate()
-        {
-            let pg_type = PgType::new(slot.type_oid(), slot.typmod());
-            let binding = Self::bind_output_column(field, pg_type)?;
+        schema
+            .fields()
+            .iter()
+            .zip(layout.slots())
+            .map(|(field, slot)| {
+                let pg_type = PgType::new(slot.type_oid(), slot.typmod());
+                let binding = Self::bind_output_column(field, pg_type)?;
+                binding.validate_server_encoding()?;
+                Ok(binding)
+            })
+            .collect()
+    }
+
+    pub(in crate::datafusion) fn try_new(
+        layout: &QueryTupleLayout,
+        schema: &SchemaRef,
+    ) -> Result<Self, QueryExecutionError> {
+        let bindings = Self::bind(layout, schema)?;
+        let mut columns = Vec::with_capacity(bindings.len());
+        for (position, binding) in bindings.into_iter().enumerate() {
             // SAFETY: the target list establishes the slot layout. Forwarded
             // JSON and TextIo strings originate from provider-validated
             // representations; widened int2/OID/interval representations come
@@ -49,14 +66,13 @@ impl QueryOutputDecoder {
             let column =
                 unsafe { ReadColumnBinding::bind(binding, position, position) }?;
             columns.push(column);
-            nullable.push(slot.nullable());
         }
         let requires_datum_context = columns
             .iter()
             .any(ReadColumnBinding::requires_datum_context);
         Ok(Self {
             decoder: ArrowColumnDecoder::new(columns),
-            nullable: nullable.into_boxed_slice(),
+            nullable: layout.slots().iter().map(|slot| slot.nullable()).collect(),
             width: layout.len(),
             requires_datum_context,
         })
@@ -67,7 +83,9 @@ impl QueryOutputDecoder {
         pg_type: PgType,
     ) -> ArrowConversionResult<ReadBinding> {
         // Native numeric results that PostgreSQL types as NUMERIC: integer AVG
-        // and variance return Float64, `extract(year ...)` returns Int32.
+        // and variance return Float64, `extract(year ...)` returns Int32, and
+        // a NUMERIC result wider than 38 digits, such as AVG over a NUMERIC
+        // of 35 digits or more, is Decimal256.
         match (pg_type.oid, field.data_type()) {
             (pg_sys::NUMERICOID, DataType::Float64) => {
                 return ReadBinding::bind(
@@ -81,6 +99,13 @@ impl QueryOutputDecoder {
                     Arc::clone(field),
                     pg_type,
                     ReadRepresentation::NumericFromInt32,
+                );
+            }
+            (pg_sys::NUMERICOID, DataType::Decimal256(..)) => {
+                return ReadBinding::bind(
+                    Arc::clone(field),
+                    pg_type,
+                    ReadRepresentation::NumericFromDecimal256,
                 );
             }
             _ => {}

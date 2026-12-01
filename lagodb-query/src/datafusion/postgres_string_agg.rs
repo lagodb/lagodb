@@ -82,7 +82,7 @@ impl AggregateUDFImpl for PostgresStringAgg {
     ) -> Result<Option<Arc<dyn AggregateUDFImpl>>> {
         // The delegated StringAgg always constructs ArrayAgg's sorting
         // accumulator for an ordered call. It is correct for either input
-        // shape; DataFusion 55 does not expose StringAgg's inner ArrayAgg state
+        // shape; DataFusion does not expose StringAgg's inner ArrayAgg state
         // to select its pre-ordered fast path here.
         Ok(Some(self))
     }

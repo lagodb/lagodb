@@ -45,8 +45,9 @@ pub(in crate::datafusion) struct BucketRunFormat {
 
 impl BucketRunFormat {
     pub(in crate::datafusion) fn try_new(schema: SchemaRef) -> Result<Self> {
-        // Decimal128 and view arrays need 16-byte buffers; a segment decoded
-        // from an aligned read buffer then keeps every body buffer in place.
+        // Decimal128, Decimal256 and view arrays need 16-byte buffers; a
+        // segment decoded from an aligned read buffer then keeps every body
+        // buffer in place.
         let options = IpcWriteOptions::try_new(16, false, MetadataVersion::V5)?;
         let generator = IpcDataGenerator::default();
         let mut tracker = DictionaryTracker::new(false);

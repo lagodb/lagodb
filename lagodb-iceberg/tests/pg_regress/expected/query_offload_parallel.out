@@ -95,7 +95,7 @@ $$);
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion
    Execution Mode: Serial
-   Local Engine Peak Memory Bytes: 4164
+   Local Engine Peak Memory Bytes: 5052
    ->  Aggregate
          Group Key: key
          Aggregates: COUNT(*)
@@ -121,7 +121,7 @@ $$);
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion
    Execution Mode: Serial
-   Local Engine Peak Memory Bytes: 4176
+   Local Engine Peak Memory Bytes: 5064
    ->  Aggregate
          Group Key: key
          Aggregates: COUNT(*)
@@ -148,7 +148,7 @@ $$);
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion
    Execution Mode: Serial
-   Local Engine Peak Memory Bytes: 4176
+   Local Engine Peak Memory Bytes: 5064
    ->  Aggregate
          Group Key: key
          Aggregates: COUNT(*)
@@ -175,7 +175,7 @@ FROM query_offload_parallel_left
 WHERE id >= 1
 GROUP BY key
 ORDER BY key
-$$);
+$$, mask_local_memory => true);
                      explain_analyze_text                     
 --------------------------------------------------------------
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
@@ -185,7 +185,7 @@ $$);
    Parallel Runs: 1
    Maximum Worker Fragment Peak Memory Bytes: N
    Maximum Worker Participant Peak Memory Bytes: N
-   Local Engine Peak Memory Bytes: 3072
+   Local Engine Peak Memory Bytes: N
    ->  Sort
          Sort Key: key ASC NULLS LAST
          ->  Aggregate
@@ -249,7 +249,7 @@ $$);
    Parallel Runs: 1
    Maximum Worker Fragment Peak Memory Bytes: N
    Maximum Worker Participant Peak Memory Bytes: N
-   Local Engine Peak Memory Bytes: 4096
+   Local Engine Peak Memory Bytes: 2944
    ->  Sort
          Sort Key: key ASC NULLS LAST
          ->  Aggregate
@@ -407,7 +407,7 @@ JOIN query_offload_parallel_right AS r USING (key)
 GROUP BY l.key
 HAVING count(*) > 60
 ORDER BY l.key
-$$);
+$$, mask_local_memory => true);
                                              explain_analyze_text                                              
 ---------------------------------------------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
@@ -417,7 +417,7 @@ $$);
    Parallel Runs: 1
    Maximum Worker Fragment Peak Memory Bytes: N
    Maximum Worker Participant Peak Memory Bytes: N
-   Local Engine Peak Memory Bytes: 3072
+   Local Engine Peak Memory Bytes: N
    ->  Sort
          Sort Key: l.key ASC NULLS LAST
          ->  Filter
@@ -508,6 +508,42 @@ WHERE amount < 34 GROUP BY key ORDER BY key;
    1 |     9 | 98634.375000
    2 |     8 | 69201.000000
    3 |     8 | 78155.000000
+(4 rows)
+
+-- The average of products capped at 38 digits is Decimal256, and doubling
+-- it computes in 76 digits, so the outer sum and avg run as LagoDB's checked
+-- Decimal256 aggregates, which every worker decodes from the physical codec.
+SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT key, sum(average * 2) AS doubled, avg(average * 2) AS doubled_average
+FROM (
+    SELECT key, id % 3 AS part,
+           avg(amount * 10000000000000000000000) AS average
+    FROM query_offload_parallel_left
+    GROUP BY key, part
+) AS g
+GROUP BY key ORDER BY key
+$$) AS ln
+WHERE ln ~ 'Execution Mode|Launched Workers';
+              ln               
+-------------------------------
+   Execution Mode: Parallel
+   Maximum Launched Workers: 2
+(2 rows)
+
+SELECT key, sum(average * 2) AS doubled, avg(average * 2) AS doubled_average
+FROM (
+    SELECT key, id % 3 AS part,
+           avg(amount * 10000000000000000000000) AS average
+    FROM query_offload_parallel_left
+    GROUP BY key, part
+) AS g
+GROUP BY key ORDER BY key;
+ key |                doubled                 |              doubled_average              
+-----+----------------------------------------+-------------------------------------------
+   0 | 1110000000000000000000000.000000000000 | 370000000000000000000000.0000000000000000
+   1 | 1050000000000000000000000.000000000000 | 350000000000000000000000.0000000000000000
+   2 |  990000000000000000000000.000000000000 | 330000000000000000000000.0000000000000000
+   3 | 1050000000000000000000000.000000000000 | 350000000000000000000000.0000000000000000
 (4 rows)
 
 -- Integer arithmetic runs as LagoDB UDFs that every worker decodes from the

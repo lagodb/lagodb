@@ -1008,5 +1008,49 @@ WHERE price * (1 - discount)
 RESET lagodb.query_offload_mode;
 DROP TABLE customscan_numeric_initplan;
 
+-- A product with a decimal(40, 6) average computes in decimal(76, 12), whose
+-- values are every 256-bit coefficient at scale 12. For >= the bound 2/3
+-- rounds up to 0.666666666667, which the truncated average 0.333333 doubled
+-- does not reach; a bound beyond 256 bits lies above every value.
+CREATE TABLE customscan_wide_numeric_initplan (
+    group_id integer,
+    value numeric(36, 2)
+) USING iceberg;
+INSERT INTO customscan_wide_numeric_initplan VALUES
+    (1, 0.33), (1, 0.34), (2, 0.33), (2, 0.33), (2, 0.34),
+    (3, 9999999999999999999999999999999999.99);
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT group_id FROM customscan_wide_numeric_initplan
+GROUP BY group_id
+HAVING avg(value) * 2
+    >= (SELECT max(value) FROM (VALUES (2::numeric / 3)) AS input(value))
+ORDER BY group_id;
+SELECT group_id FROM customscan_wide_numeric_initplan
+GROUP BY group_id
+HAVING avg(value) * 2
+    >= (SELECT max(value) FROM (VALUES (2::numeric / 3)) AS input(value))
+ORDER BY group_id;
+SELECT group_id FROM customscan_wide_numeric_initplan
+GROUP BY group_id
+HAVING avg(value) * 2
+    < (SELECT max(value) FROM (VALUES (1e80)) AS input(value))
+ORDER BY group_id;
+RESET lagodb.query_offload_mode;
+DROP TABLE customscan_wide_numeric_initplan;
+
+-- A 38-digit execution type holds any i128 coefficient, so the bound 1e38
+-- binds exactly; a numeric(38, 0) column's scan predicate holds only 38
+-- digits, so the comparison stays a DataFusion filter instead of pruning.
+CREATE TABLE customscan_numeric38_initplan (id integer, amount numeric(38, 0))
+USING iceberg;
+INSERT INTO customscan_numeric38_initplan VALUES (1, 100), (2, 200), (3, NULL);
+SET lagodb.query_offload_mode = 'force';
+SELECT id FROM customscan_numeric38_initplan
+WHERE amount < (SELECT max(value) FROM (VALUES (1e38)) AS input(value))
+ORDER BY id;
+RESET lagodb.query_offload_mode;
+DROP TABLE customscan_numeric38_initplan;
+
 DROP TABLE customscan_null_param_lake;
 DROP TABLE customscan_null_param_outer;

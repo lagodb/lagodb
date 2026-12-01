@@ -1,16 +1,23 @@
-//! NUMERIC typmod encoding/decoding and a fast `Decimal128 -> AnyNumeric`
-//! codec used by columnar read paths.
+//! NUMERIC typmod encoding/decoding, a fast `Decimal128 -> AnyNumeric`
+//! codec used by columnar read paths, and the decoder of Decimal256 query
+//! results.
 
 mod coefficient;
 mod comparison;
+mod decimal256;
 mod read;
 mod scaled;
 
 use pgrx::pg_sys;
 use pgrx::{AnyNumeric, IntoDatum, varlena_to_byte_slice};
 
+use coefficient::Unsigned256;
+
 pub use comparison::Decimal128ComparisonValue;
-pub use scaled::{NumericRounding, NumericScaledDomain, NumericScaledValue};
+pub use decimal256::Decimal256NumericCodec;
+pub use scaled::{
+    NumericCoefficientWidth, NumericRounding, NumericScaledDomain, NumericScaledValue,
+};
 
 unsafe extern "C-unwind" {
     #[link_name = "numeric_send"]
@@ -49,25 +56,25 @@ pub fn numeric_precision_scale(typmod: i32) -> Option<NumericTypmod> {
 }
 
 // ============================================================================
-//  Decimal128 -> AnyNumeric codec
+//  Fixed-point -> AnyNumeric codecs
 // ============================================================================
 
-/// PostgreSQL NUMERIC base-10000 digit (`int16` in `numeric.c`).
-type NumericDigit = i16;
-
-/// `numeric.c` packs four decimal digits per `NumericDigit` (NBASE = 10000).
-const DEC_DIGITS: u32 = 4;
-const NBASE: i128 = 10_000;
+/// `numeric.c` packs four decimal digits per base-10000 digit.
+const DEC_DIGITS: u16 = 4;
+const NBASE: u16 = 10_000;
 
 /// Decimal128 columns can hold up to 38 decimal digits.
 const MAX_DEC_DIGITS: usize = 38;
-/// Decimal digits of the largest `i128` magnitude. Arrow never validates a
-/// Decimal128 precision, so an engine result may use all of them.
-const I128_DEC_DIGITS: usize = 39;
-/// NBASE digits of any `i128` coefficient. Groups align to the decimal point,
-/// so both the integer and the fractional part may end in a partial group:
-/// 38 digits at scale 1 need 10 integer groups and 1 fractional group.
-const MAX_NDIGITS: usize = I128_DEC_DIGITS / DEC_DIGITS as usize + 2;
+/// Decimal digits of the largest `i256` magnitude, 2^255. Arrow never
+/// validates a decimal precision, so an engine result may use all of them.
+const I256_DEC_DIGITS: usize = 77;
+/// NBASE digits of any `i128` or `i256` coefficient. Groups align to the
+/// decimal point, so both the integer and the fractional part may end in a
+/// partial group: 38 digits at scale 1 need 10 integer groups and 1
+/// fractional group.
+const MAX_NDIGITS: usize = I256_DEC_DIGITS / DEC_DIGITS as usize + 2;
+/// Bytes of the `numeric_send` form of any `i128` or `i256` coefficient.
+const MAX_WIRE_BYTES: usize = 8 + MAX_NDIGITS * 2;
 
 /// Wire-format constants from `numeric.h`.
 ///
@@ -117,6 +124,41 @@ pub enum DecimalCodecError {
     InvalidBinaryRepresentation { message: String },
 }
 
+/// The unsigned magnitude of a fixed-point coefficient, which
+/// [`NumericExternal`] splits into base-NBASE digits.
+trait NumericMagnitude {
+    fn is_zero(&self) -> bool;
+
+    /// Divide in place by `divisor`, at most `NBASE`, returning the remainder.
+    fn div_rem(&mut self, divisor: u16) -> u16;
+}
+
+impl NumericMagnitude for u128 {
+    fn is_zero(&self) -> bool {
+        *self == 0
+    }
+
+    fn div_rem(&mut self, divisor: u16) -> u16 {
+        let divisor = u128::from(divisor);
+        let quotient = *self / divisor;
+        let remainder = *self - quotient * divisor;
+        *self = quotient;
+        // The remainder is below the u16 divisor.
+        remainder as u16
+    }
+}
+
+impl NumericMagnitude for Unsigned256 {
+    fn is_zero(&self) -> bool {
+        Self::is_zero(*self)
+    }
+
+    fn div_rem(&mut self, divisor: u16) -> u16 {
+        // The remainder is below the u16 divisor.
+        Self::div_rem(self, u64::from(divisor)) as u16
+    }
+}
+
 /// PostgreSQL NUMERIC binary external representation, as produced by
 /// `numeric_send` and consumed by `numeric_recv`.
 ///
@@ -126,128 +168,89 @@ pub enum DecimalCodecError {
 struct NumericExternal {
     /// Number of base-10000 digits.
     ndigits: u16,
-    /// Signed digit weight: `ndigits[0]` represents `NBASE^weight`.
+    /// Signed digit weight: the first digit represents `NBASE^weight`.
     weight: i16,
-    /// `NUMERIC_POS`, `NUMERIC_NEG`, `NUMERIC_NAN`, etc. Decimal128 only
-    /// produces POS/NEG.
+    /// `NUMERIC_POS` or `NUMERIC_NEG`: fixed-point values are finite.
     sign: u16,
     /// Display scale (number of fractional decimal digits).
     dscale: u16,
-    /// `ndigits` base-10000 digits in big-endian order (most significant first).
-    digits: [NumericDigit; MAX_NDIGITS],
+    /// The last `ndigits` slots hold the base-10000 digits, most significant
+    /// first.
+    digits: [u16; MAX_NDIGITS],
 }
 
 impl NumericExternal {
     /// Builds the external form of `unscaled * 10^(-scale)`.
     ///
-    /// This is the algorithm used by `int128_to_numericvar_with_scale` in
-    /// CMU/Greenplum vector code and `numeric.c::int128_to_numericvar`: walk
-    /// `unscaled` in base-NBASE (10000) chunks, then place the decimal point
-    /// according to `scale` to derive `weight` and the leading-digit padding.
-    ///
     /// Callers must ensure `scale <= NUMERIC_DSCALE_MASK`; the public codec
     /// performs that check at construction time so this routine cannot fail.
     fn from_decimal128(unscaled: i128, scale: u32) -> Self {
-        debug_assert!(scale <= NUMERIC_DSCALE_MASK as u32);
+        debug_assert!(scale <= u32::from(NUMERIC_DSCALE_MASK));
+        let sign = if unscaled < 0 {
+            NUMERIC_NEG
+        } else {
+            NUMERIC_POS
+        };
+        // `unsigned_abs` also covers i128::MIN.
+        Self::from_magnitude(unscaled.unsigned_abs(), sign, scale as u16)
+    }
 
-        let dscale = scale as u16;
-
-        if unscaled == 0 {
+    /// Builds the external form of `±magnitude * 10^(-dscale)`.
+    ///
+    /// Like `numeric.c`'s `int64_to_numericvar`, one pass of divisions by
+    /// NBASE yields the digits, and their count gives the weight. The groups
+    /// align to the decimal point, so when `dscale` is not a multiple of
+    /// DEC_DIGITS the last group holds the leftover fractional digits,
+    /// padded with zeros on the right.
+    fn from_magnitude(
+        mut magnitude: impl NumericMagnitude,
+        sign: u16,
+        dscale: u16,
+    ) -> Self {
+        let mut digits = [0; MAX_NDIGITS];
+        if magnitude.is_zero() {
             return Self {
                 ndigits: 0,
                 weight: 0,
                 sign: NUMERIC_POS,
                 dscale,
-                digits: [0; MAX_NDIGITS],
+                digits,
             };
         }
 
-        let (sign, magnitude) = if unscaled < 0 {
-            // Negate via unsigned to avoid `i128::MIN.unsigned_abs()` panic.
-            (NUMERIC_NEG, unscaled.unsigned_abs())
-        } else {
-            (NUMERIC_POS, unscaled as u128)
-        };
-
-        Self::from_unsigned(magnitude, sign, scale, dscale)
-    }
-
-    /// Splits a non-zero unsigned magnitude into base-NBASE digits and
-    /// computes the NUMERIC weight/dscale fields.
-    ///
-    /// `nweight` is the count of significant decimal digits in `magnitude`.
-    /// `dweight = nweight - scale - 1` is the decimal weight of the
-    /// most-significant digit (`numeric.c::int64_to_numericvar`). From there
-    /// the base-NBASE weight and the partial leading-digit padding follow.
-    fn from_unsigned(magnitude: u128, sign: u16, scale: u32, dscale: u16) -> Self {
-        debug_assert!(magnitude != 0);
-
-        // Decimal-digit weight of the most-significant digit.
-        let nweight = decimal_digit_count(magnitude) as i32;
-        let dweight = nweight - scale as i32 - 1;
-
-        // base-NBASE weight: number of NBASE digits to the left of the point,
-        // minus one. Mirrors numeric.c's
-        //   (dweight + 1 + DEC_DIGITS - 1) / DEC_DIGITS - 1
-        // which is the standard ceiling-division idiom (avoids the unstable
-        // `i32::div_ceil`).
-        let weight = if dweight >= 0 {
-            (dweight + DEC_DIGITS as i32) / DEC_DIGITS as i32 - 1
-        } else {
-            -((-dweight - 1) / DEC_DIGITS as i32 + 1)
-        };
-
-        // Number of leading zero decimal digits implied by the chosen weight.
-        let offset = (weight + 1) * DEC_DIGITS as i32 - (dweight + 1);
-        let scale_padding = ((offset + nweight) % DEC_DIGITS as i32) as u32;
-
-        // Walk `magnitude` from least- to most-significant base-NBASE digit,
-        // filling `digits` from the back. The first iteration may consume a
-        // partial group when `scale_padding != 0`.
-        let mut digits = [0 as NumericDigit; MAX_NDIGITS];
-        let mut value = magnitude;
-        let mut ndigits = 0usize;
-        let mut padding_done = scale_padding == 0;
-
-        while value != 0 {
-            let digit = if !padding_done {
-                let pad_factor = 10u128.pow(scale_padding);
-                let remain_factor = 10u128.pow(DEC_DIGITS - scale_padding);
-                let high = value / pad_factor;
-                let low = value - high * pad_factor;
-                value = high;
-                padding_done = true;
-                (low * remain_factor) as NumericDigit
-            } else {
-                let high = value / NBASE as u128;
-                let low = value - high * NBASE as u128;
-                value = high;
-                low as NumericDigit
-            };
-
+        let mut ndigits = 0;
+        let padding = dscale % DEC_DIGITS;
+        if padding != 0 {
+            let low = magnitude.div_rem(10_u16.pow(u32::from(padding)));
+            ndigits = 1;
+            digits[MAX_NDIGITS - 1] =
+                low * 10_u16.pow(u32::from(DEC_DIGITS - padding));
+        }
+        while !magnitude.is_zero() {
             ndigits += 1;
-            digits[MAX_NDIGITS - ndigits] = digit;
+            digits[MAX_NDIGITS - usize::from(ndigits)] = magnitude.div_rem(NBASE);
         }
 
-        // Compact: shift the populated digits to the start of the buffer so
-        // `digits[..ndigits]` is the canonical big-endian sequence.
-        let mut compact = [0 as NumericDigit; MAX_NDIGITS];
-        compact[..ndigits]
-            .copy_from_slice(&digits[MAX_NDIGITS - ndigits..MAX_NDIGITS]);
-
+        let weight = i32::from(ndigits) - 1 - i32::from(dscale.div_ceil(DEC_DIGITS));
         Self {
-            ndigits: ndigits as u16,
-            weight: weight as i16,
+            ndigits,
+            weight: i16::try_from(weight)
+                .expect("a fixed-point coefficient and its dscale fit an i16 weight"),
             sign,
             dscale,
-            digits: compact,
+            digits,
         }
+    }
+
+    /// The base-10000 digits, most significant first.
+    fn digits(&self) -> &[u16] {
+        &self.digits[MAX_NDIGITS - usize::from(self.ndigits)..]
     }
 
     /// Length, in bytes, of the wire representation that `numeric_recv` reads.
     fn wire_byte_len(&self) -> usize {
         // ndigits + weight + sign + dscale + digits.
-        4 * std::mem::size_of::<u16>() + (self.ndigits as usize) * 2
+        4 * size_of::<u16>() + usize::from(self.ndigits) * 2
     }
 
     /// Writes the wire representation in network byte order, matching
@@ -255,25 +258,14 @@ impl NumericExternal {
     fn write_be_bytes(&self, out: &mut [u8]) {
         debug_assert_eq!(out.len(), self.wire_byte_len());
         out[0..2].copy_from_slice(&self.ndigits.to_be_bytes());
-        out[2..4].copy_from_slice(&(self.weight as u16).to_be_bytes());
+        out[2..4].copy_from_slice(&self.weight.to_be_bytes());
         out[4..6].copy_from_slice(&self.sign.to_be_bytes());
         out[6..8].copy_from_slice(&self.dscale.to_be_bytes());
-        for (i, digit) in self.digits[..self.ndigits as usize].iter().enumerate() {
+        for (i, digit) in self.digits().iter().enumerate() {
             let off = 8 + i * 2;
-            out[off..off + 2].copy_from_slice(&(*digit as u16).to_be_bytes());
+            out[off..off + 2].copy_from_slice(&digit.to_be_bytes());
         }
     }
-}
-
-/// Returns the number of decimal digits in a non-zero unsigned value.
-fn decimal_digit_count(mut value: u128) -> u32 {
-    debug_assert!(value != 0);
-    let mut count = 0u32;
-    while value != 0 {
-        value /= 10;
-        count += 1;
-    }
-    count
 }
 
 /// Schema-bound encoder/decoder between fixed-scale signed `i128` values and
@@ -445,7 +437,7 @@ impl Decimal128NumericCodec {
         }
 
         let exponent =
-            (weight + 1 - ndigits as i32) * DEC_DIGITS as i32 + self.scale as i32;
+            (weight + 1 - ndigits as i32) * i32::from(DEC_DIGITS) + self.scale as i32;
         let unscaled = if exponent >= 0 {
             let coefficient = self.accumulate_numeric_digits(&bytes[8..])?;
             let factor = 10_i128.checked_pow(exponent as u32).ok_or_else(|| {
@@ -491,7 +483,7 @@ impl Decimal128NumericCodec {
             .try_fold(0i128, |coefficient, &digit| {
                 let digit = i128::from(u16::from_be_bytes(digit));
                 coefficient
-                    .checked_mul(NBASE)
+                    .checked_mul(i128::from(NBASE))
                     .and_then(|value| value.checked_add(digit))
                     .ok_or_else(|| {
                         self.value_out_of_range("numeric value exceeds Decimal128")
@@ -509,8 +501,8 @@ impl Decimal128NumericCodec {
         decimal_places: u32,
     ) -> Result<i128, DecimalCodecError> {
         let (digits, _) = bytes.as_chunks::<2>();
-        let group_places = decimal_places / DEC_DIGITS;
-        let digit_places = decimal_places % DEC_DIGITS;
+        let group_places = decimal_places / u32::from(DEC_DIGITS);
+        let digit_places = decimal_places % u32::from(DEC_DIGITS);
         let retained = digits
             .len()
             .checked_sub(group_places as usize)
@@ -540,9 +532,9 @@ impl Decimal128NumericCodec {
                         "numeric value has more fractional digits than the decimal scale",
                     ));
                 }
-                (NBASE / divisor, digit / divisor)
+                (i128::from(NBASE) / divisor, digit / divisor)
             } else {
-                (NBASE, digit)
+                (i128::from(NBASE), digit)
             };
             coefficient = coefficient
                 .checked_mul(radix)
@@ -628,13 +620,13 @@ mod tests {
             return 0;
         }
         let mut value: i128 = 0;
-        for &digit in &ext.digits[..ext.ndigits as usize] {
-            value = value * NBASE + digit as i128;
+        for &digit in ext.digits() {
+            value = value * i128::from(NBASE) + i128::from(digit);
         }
         // value now represents the integer described by the digits with the
         // implicit decimal point at position (ndigits - weight - 1) groups.
         let trailing_groups = (ext.ndigits as i32 - 1) - ext.weight as i32;
-        let trailing_decimal_digits = trailing_groups * DEC_DIGITS as i32;
+        let trailing_decimal_digits = trailing_groups * i32::from(DEC_DIGITS);
         // Adjust so the value matches `unscaled = magnitude * 10^(scale - trailing)`.
         let exponent = ext.dscale as i32 - trailing_decimal_digits;
         if exponent >= 0 {

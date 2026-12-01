@@ -16,13 +16,14 @@ use super::metrics::{
 };
 use super::parallel::ParallelQueryOptions;
 use super::scan_callbacks::TableScanCallbacks;
+pub(super) use output::QueryOutputDecoder;
 pub use state::PendingQueryExecution;
 use state::QueryExecutionState;
 
 /// Whether LagoDB records counters and retains physical-plan metrics for
 /// PostgreSQL instrumentation.
 ///
-/// This switch does not control DataFusion 55's intrinsic operator metrics:
+/// This switch does not control DataFusion's intrinsic operator metrics:
 /// standard physical operators create their own timers and update them while
 /// executing. `Disabled` guarantees that ordinary PostgreSQL execution adds no
 /// LagoDB scan counters or physical-plan metric retention. EXPLAIN `TIMING OFF`

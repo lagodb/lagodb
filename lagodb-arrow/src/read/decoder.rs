@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::Field;
-use lagodb_core::datum::{ColumnDatumTarget, PgType};
+use lagodb_core::datum::PgType;
 use lagodb_core::tuple::SlotDatumWriter;
 use pgrx::pg_sys;
 
@@ -43,9 +43,7 @@ impl ReadColumnBinding {
         src_col: usize,
         dest: usize,
     ) -> ArrowConversionResult<Self> {
-        if binding.requires_utf8_server_encoding() {
-            ColumnDatumTarget::validate_utf8_server_encoding()?;
-        }
+        binding.validate_server_encoding()?;
         let target_oid = binding.pg_type_oid();
         let requires_datum_context = binding.requires_datum_context();
         let read = ColumnRead::from_binding(&binding)?;
@@ -191,9 +189,7 @@ impl PgDatumArrayReader {
                 array.data_type()
             )));
         }
-        if binding.requires_utf8_server_encoding() {
-            ColumnDatumTarget::validate_utf8_server_encoding()?;
-        }
+        binding.validate_server_encoding()?;
         let read = ColumnRead::from_binding(&binding)?;
         let reader = unsafe { read.bind_array_unchecked(array) };
         Ok(Self { reader })

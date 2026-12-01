@@ -12,9 +12,8 @@ use lagodb_core::query_contract::OutputId;
 use pgrx::pg_sys;
 
 use super::{
-    CaseWhen, Decimal128Semantics, ExecutionExpr, ExecutionScalarRepr,
-    FixedDecimalType, NumericRepr, QueryNode, QueryPlanError, RelationValueRef,
-    ScalarFunctionKind, ScalarSemantics,
+    CaseWhen, ExecutionExpr, ExecutionScalarRepr, FixedDecimalType, NumericRepr,
+    QueryNode, QueryPlanError, RelationValueRef, ScalarFunctionKind, ScalarSemantics,
 };
 
 struct NodeFacts {
@@ -109,7 +108,20 @@ impl<'a> PlanExpressionValidator<'a> {
                         &input,
                         ScalarSemantics::Exact,
                     )?;
-                    if ty != group.result_type() {
+                    // An input's output groups in the types its producer
+                    // declares, as a projection reads it, not in the type a
+                    // predicate compares (`OutputFact::predicate_type`).
+                    let (value_type, execution_type) = match group.expression() {
+                        ExecutionExpr::Output(output)
+                        | ExecutionExpr::DecimalOutput { output, .. } => {
+                            let fact = self.predicate_output(*output, &input)?;
+                            (fact.value_type, fact.execution_type)
+                        }
+                        _ => (ty, group.execution_type()),
+                    };
+                    if value_type != group.result_type()
+                        || execution_type != group.execution_type()
+                    {
                         return Err(QueryPlanError::TupleLayoutTypeMismatch);
                     }
                     outputs[group.output().index()] = Some(OutputFact {
@@ -667,8 +679,7 @@ impl<'a> PlanExpressionValidator<'a> {
                 if !ScalarSemantics::Exact.supports_type(value_type) {
                     return Err(QueryPlanError::UnsupportedPredicate);
                 }
-                let decimal = Decimal128Semantics::for_type(value_type)
-                    .map(FixedDecimalType::from);
+                let decimal = FixedDecimalType::for_type(value_type);
                 if decimal
                     .is_some_and(|decimal| value.decimal_type() != Some(decimal))
                 {

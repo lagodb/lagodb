@@ -100,7 +100,7 @@ impl<'a> DataFusionExpressionCompiler<'a> {
                         value_type,
                     )
                     .expect("validated runtime value has a physical representation");
-                    Ok(Self::typed_value(representation.data_type()))
+                    Ok(Self::typed_value(*value, representation.data_type()))
                 }
             },
             ExecutionExpr::DecimalValue {
@@ -131,9 +131,10 @@ impl<'a> DataFusionExpressionCompiler<'a> {
                     })
                     .and_then(|value| Self::bpchar_runtime_value(value, *semantics))
                     .map(|value| Expr::Literal(value, None)),
-                ExpressionBindings::Planning { .. } => {
-                    Ok(Self::typed_value(ExecutionScalarRepr::Utf8.data_type()))
-                }
+                ExpressionBindings::Planning { .. } => Ok(Self::typed_value(
+                    *value,
+                    ExecutionScalarRepr::Utf8.data_type(),
+                )),
             },
             ExecutionExpr::Output(output)
             | ExecutionExpr::DecimalOutput { output, .. } => {
@@ -424,9 +425,13 @@ impl<'a> DataFusionExpressionCompiler<'a> {
         )
     }
 
-    pub(super) fn typed_value(data_type: DataType) -> Expr {
+    /// Planning stand-in for runtime value `value`, typed as it executes.
+    /// Each value is its own parameter, as each PostgreSQL Param has its own
+    /// paramid: DataFusion's type coercion requires all occurrences of one
+    /// parameter id to share a type.
+    pub(super) fn typed_value(value: RuntimeValueId, data_type: DataType) -> Expr {
         Expr::Placeholder(Placeholder::new_with_field(
-            "$type".to_owned(),
+            format!("${}", value.index() + 1),
             Some(Arc::new(Field::new("", data_type, true))),
         ))
     }

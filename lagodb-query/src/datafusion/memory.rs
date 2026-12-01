@@ -218,7 +218,6 @@ impl QueryExecutionLimits {
         let mut config = config
             .with_target_partitions(target_partitions)
             .with_batch_size(self.maximum_batch_rows());
-        config.options_mut().optimizer.use_statistics_registry = true;
         if self.spill_enabled {
             config = config.with_sort_spill_reservation_bytes(
                 self.sort_merge_reservation_bytes(),
@@ -330,21 +329,6 @@ impl QueryExecutionLimits {
     /// tasks.
     fn memory_pool(self, bytes: usize) -> Arc<dyn MemoryPool> {
         if self.spill_enabled {
-            // TODO(datafusion-aggregate-spill): a grouped aggregate writes each
-            // spill run in batches of up to `batch_size` rows whatever their
-            // byte size, and the merge seats each run with twice its widest
-            // batch, so a run with fewer groups than one batch fails with
-            // ResourcesExhausted where PostgreSQL's soft `work_mem` would
-            // continue. See apache/datafusion#25851 and #26987; recheck on every
-            // DataFusion upgrade.
-            //
-            // TODO(datafusion-repartition-spill): a non-order-preserving
-            // RepartitionExec shares one SpillPool per output partition among
-            // its input tasks; concurrent writers can leave two open files while
-            // the reader polls only the first, so a parallel stage that
-            // reshuffles under memory pressure can hang. Reachable only on the
-            // parallel path. apache/datafusion#24883 is fixed for 56.0.0 and not
-            // backported to 55.x; recheck on every DataFusion upgrade.
             Arc::new(SortFloorPool {
                 inner: FairSpillPool::new(bytes),
                 sort_floor_bytes: self.sort_merge_reservation_bytes(),
@@ -357,13 +341,6 @@ impl QueryExecutionLimits {
     /// Disk policy shared by leader and worker runtime environments.
     fn disk_manager(self) -> DiskManagerBuilder {
         if self.spill_enabled {
-            // TODO(datafusion-nlj-fallback): a temp-file disk manager also
-            // enables NestedLoopJoin's memory-limited fallback, which
-            // re-executes its build child. Every LagoDB leaf refuses that (a
-            // scan, a broadcast or a work id opens once), so the query fails
-            // instead of spilling. apache/datafusion#24676/#24677 (with
-            // #24745/#24746 and #22641/#24675) fix the fallback in 56.0.0;
-            // recheck on every DataFusion upgrade.
             PgTempFileFactory::disk_manager(self.work_mem_bytes)
         } else {
             DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)

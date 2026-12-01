@@ -7,12 +7,12 @@ use std::rc::Rc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Decimal128Type, Float32Type, Float64Type, Int16Type, Int32Type,
-    Int64Type, Time64MicrosecondType, TimestampMicrosecondType,
+    Date32Type, Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int16Type,
+    Int32Type, Int64Type, Time64MicrosecondType, TimestampMicrosecondType,
     TimestampNanosecondType,
 };
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
+    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array,
     Int64Array, LargeBinaryArray, LargeStringArray, ListArray, StringArray,
     StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
@@ -22,7 +22,8 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use lagodb_core::datum::{
     ArrayDatumBuffer, ArrayDatumLayout, BoundColumnDatumCodec, ColumnDatumTarget,
-    CompositeDatumCodec, Decimal128NumericCodec, PgTextIo, PgType,
+    CompositeDatumCodec, Decimal128NumericCodec, Decimal256NumericCodec, PgTextIo,
+    PgType,
 };
 use pgrx::{AnyNumeric, IntoDatum, pg_sys};
 
@@ -68,6 +69,10 @@ pub(super) enum ColumnRead {
     },
     NumericFromFloat64,
     NumericFromInt32,
+    NumericFromDecimal256 {
+        codec: Decimal256NumericCodec,
+        typmod: i32,
+    },
     NativeList(NativeListRead),
     NestedJsonb(Box<JsonbReadBinding>),
     List {
@@ -128,6 +133,12 @@ impl ColumnRead {
                 },
                 ScalarReadKind::NumericFromFloat64 => Self::NumericFromFloat64,
                 ScalarReadKind::NumericFromInt32 => Self::NumericFromInt32,
+                ScalarReadKind::NumericFromDecimal256 { codec, typmod } => {
+                    Self::NumericFromDecimal256 {
+                        codec: *codec,
+                        typmod: *typmod,
+                    }
+                }
             },
             ReadNodeKind::NativeList {
                 element,
@@ -243,6 +254,13 @@ impl ColumnRead {
             Self::NumericFromInt32 => {
                 R::NumericFromInt32(array.as_primitive::<Int32Type>().clone())
             }
+            Self::NumericFromDecimal256 { codec, typmod } => {
+                R::NumericFromDecimal256 {
+                    arr: array.as_primitive::<Decimal256Type>().clone(),
+                    codec: *codec,
+                    typmod: *typmod,
+                }
+            }
             Self::NativeList(list) => {
                 R::NativeList(Box::new(unsafe { list.bind(array) }))
             }
@@ -328,6 +346,11 @@ pub(super) enum ArrayReader {
     },
     NumericFromFloat64(Float64Array),
     NumericFromInt32(Int32Array),
+    NumericFromDecimal256 {
+        arr: Decimal256Array,
+        codec: Decimal256NumericCodec,
+        typmod: i32,
+    },
     NativeList(Box<NativeListReader>),
     NestedJsonb(Box<JsonbArrayReader>),
     List {
@@ -446,6 +469,11 @@ impl ArrayReader {
             }
             Self::NumericFromInt32(a) => {
                 present!(a, |v| numeric_datum(AnyNumeric::from(v))?)
+            }
+            Self::NumericFromDecimal256 { arr, codec, typmod } => {
+                present!(arr, |v| unsafe {
+                    codec.decode_datum_with_typmod(v.to_be_bytes(), *typmod)
+                })
             }
             Self::List {
                 array,

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::ffi_stream::ArrowArrayStreamReader;
+use arrow_array::ffi_stream::RecordBatchStreamReader;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
 
@@ -12,13 +12,13 @@ use super::handles::PlannedTableScanHandle;
 pub(in crate::datafusion) struct ProviderStreamReader {
     // Field order is intentional: Arrow release runs before the error slot is
     // freed, so the release callback can contain and record a Drop panic.
-    reader: ArrowArrayStreamReader,
+    reader: RecordBatchStreamReader,
     planned: Arc<PlannedTableScanHandle>,
 }
 
 impl ProviderStreamReader {
     pub(super) fn new(
-        reader: ArrowArrayStreamReader,
+        reader: RecordBatchStreamReader,
         planned: Arc<PlannedTableScanHandle>,
     ) -> Self {
         Self { reader, planned }

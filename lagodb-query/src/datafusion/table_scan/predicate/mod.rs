@@ -11,6 +11,7 @@ mod physical;
 
 use std::borrow::Cow;
 
+use arrow_array::types::{Decimal128Type, DecimalType};
 use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
@@ -61,8 +62,16 @@ impl DataFusionPredicateScalar {
                     RuntimePredicateValue::TimestampMicrosecond(*value)
                 })
             }
+            // The predicate IR holds only values of the declared decimal, while
+            // an engine value at the 38-digit cap may use any i128 coefficient;
+            // such a literal stays a DataFusion filter.
             ScalarValue::Decimal128(Some(coefficient), precision, scale)
-                if *precision <= 38 && *scale >= 0 && *scale as u8 <= *precision =>
+                if *scale >= 0
+                    && *scale as u8 <= *precision
+                    && Decimal128Type::is_valid_decimal_precision(
+                        *coefficient,
+                        *precision,
+                    ) =>
             {
                 Some(RuntimePredicateValue::Decimal128 {
                     coefficient: *coefficient,

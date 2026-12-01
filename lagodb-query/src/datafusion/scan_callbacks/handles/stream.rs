@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use lagodb_core::diag::PgReportError;
 use lagodb_core::runtime_api::{
     CallbackErrorReport, TableScanRuntimePredicate, TableScanStreamRequest,
@@ -63,7 +63,7 @@ impl BoundTableScanHandle {
         {
             return Err(Self::combine_open_cleanup(primary, planned));
         }
-        match ArrowArrayStreamReader::try_new(stream) {
+        match RecordBatchStreamReader::try_new(stream) {
             Ok(reader) => {
                 let planned = Arc::new(planned);
                 *active_plan = Some(Arc::clone(&planned));

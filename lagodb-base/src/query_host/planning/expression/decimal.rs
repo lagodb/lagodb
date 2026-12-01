@@ -2,8 +2,10 @@
 //!
 //! A NUMERIC expression lowered here has a fixed Arrow decimal execution type
 //! proven from its operands ([`FixedDecimalType`]): a bounded column, a
-//! constant in its own digits and display scale, an integer cast, `+ - * /`
-//! over such values, and CASE/COALESCE over them in their common type. A
+//! constant in its own digits and display scale, an integer cast, an
+//! aggregate output, `+ - * /` over such values, and CASE/COALESCE over them
+//! in their common type. Leaves are Decimal128; only an aggregate DataFusion
+//! computes beyond 38 digits, and values derived from it, are Decimal256. A
 //! NUMERIC value the engine computes in another representation, such as
 //! `extract(year ...)` or an integer AVG, compares on the representation
 //! path (`numeric.rs`).
@@ -73,6 +75,29 @@ impl QueryExpressionPlanner {
         Ok(value)
     }
 
+    /// The type a NUMERIC comparison operand contributes to the comparison's
+    /// fixed types. A constant in its own type is a Decimal128 leaf
+    /// ([`Self::lower_decimal_value`]), so a direct Const whose typmod needs
+    /// Decimal256 counts as unbounded: it binds exactly in the other
+    /// operand's type ([`Self::lower_decimal_operand`]) or declines, and that
+    /// operand is never cast to a Decimal256 common type.
+    pub(super) unsafe fn decimal_comparison_type(
+        expression: *mut pg_sys::Expr,
+        value_type: ExprType,
+    ) -> ExprType {
+        if unsafe { Self::is_direct_const(expression) }
+            && FixedDecimalType::for_type(value_type)
+                .is_some_and(FixedDecimalType::is_decimal256)
+        {
+            ExprType {
+                typmod: -1,
+                ..value_type
+            }
+        } else {
+            value_type
+        }
+    }
+
     /// Lower a NUMERIC expression to an engine value and its proven fixed
     /// type, or decline.
     pub(super) unsafe fn lower_decimal_value(
@@ -104,6 +129,8 @@ impl QueryExpressionPlanner {
                             FixedDecimalType::new(domain.precision(), domain.scale())
                         })
                 }
+                // A constant in its own type is a Decimal128 leaf.
+                .filter(|decimal| !decimal.is_decimal256())
                 .ok_or(ExpressionDecline::UnsupportedSemantics)?;
                 self.push_decimal_constant(expression, scope, decimal)
             }

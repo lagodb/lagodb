@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
 use lagodb_core::diag::PgReportError;
@@ -240,7 +240,7 @@ impl WorkerTableScanSource {
             &error,
             "table scan worker stream open",
         )?;
-        let reader = ArrowArrayStreamReader::try_new(stream).map_err(|error| {
+        let reader = RecordBatchStreamReader::try_new(stream).map_err(|error| {
             error_slot.take_error("table scan worker stream schema").unwrap_or_else(|| {
                 PgReportError::from_message(
                     PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
@@ -290,7 +290,7 @@ impl Drop for WorkerTableScanSource {
 
 pub(in crate::datafusion) struct WorkerProviderStreamReader {
     // Arrow release runs while both the source and its error record are live.
-    reader: Option<ArrowArrayStreamReader>,
+    reader: Option<RecordBatchStreamReader>,
     schema: SchemaRef,
     _source: Arc<WorkerTableScanSource>,
     error: Arc<StreamErrorSlot>,

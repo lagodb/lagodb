@@ -1,7 +1,7 @@
 //! Fixed decimal expressions lowered with explicit Arrow types.
 //!
-//! Planning proved one Decimal128 type for every NUMERIC engine value, equal
-//! to the type DataFusion derives for it. Each arithmetic result is still
+//! Planning proved one fixed decimal type for every NUMERIC engine value,
+//! equal to the type DataFusion derives for it. Each arithmetic result is still
 //! fixed to its planned type: DataFusion's simplifier replaces a non-NULL
 //! `A * 0` with the bare zero literal and its narrower type. A cast to the
 //! type the expression already has is removed by physical planning.
@@ -28,7 +28,7 @@ impl DataFusionExpressionCompiler<'_> {
         decimal_type: FixedDecimalType,
     ) -> Result<Expr, DataFusionPlanError> {
         let Some(value) = self.bound_value(value)? else {
-            return Ok(Self::typed_value(decimal_type.data_type()));
+            return Ok(Self::typed_value(value, decimal_type.data_type()));
         };
         let invalid = Self::invalid_numeric(value);
         let metadata = value.metadata();
@@ -50,19 +50,13 @@ impl DataFusionExpressionCompiler<'_> {
                 Ok(NumericScaledValue::Finite {
                     coefficient,
                     exact: true,
-                }) => Some(
-                    // A declared Decimal128 domain keeps coefficients in i128.
-                    i256::from_be_bytes(coefficient)
-                        .to_i128()
-                        .ok_or_else(&invalid)?,
-                ),
+                }) => Some(i256::from_be_bytes(coefficient)),
                 _ => return Err(invalid()),
             }
         };
-        Ok(Expr::Literal(
-            Self::decimal_scalar(coefficient, decimal_type),
-            None,
-        ))
+        // A declared domain keeps its coefficients within its width.
+        let literal = Self::decimal_scalar(coefficient, decimal_type);
+        Ok(Expr::Literal(literal, None))
     }
 
     pub(super) fn decimal_arithmetic(
@@ -161,10 +155,11 @@ impl DataFusionExpressionCompiler<'_> {
     }
 
     /// Place an InitPlan's NUMERIC value in the domain of the operand's values
-    /// ([`FixedDecimalType::value_domain`]). A value between two domain values
-    /// is rounded in the direction that keeps the ordering (`<` and `>=` up,
-    /// `<=` and `>` down) and decides equality outright; a value outside the
-    /// domain or i128 decides the comparison for every non-NULL operand.
+    /// ([`FixedDecimalType::value_domain`]), whose coefficients all fit the
+    /// operand's width. A value between two domain values is rounded in the
+    /// direction that keeps the ordering (`<` and `>=` up, `<=` and `>` down)
+    /// and decides equality outright; a value outside the domain decides the
+    /// comparison for every non-NULL operand.
     pub(super) fn decimal_bound_comparison(
         &self,
         kind: ComparisonKind,
@@ -174,7 +169,7 @@ impl DataFusionExpressionCompiler<'_> {
     ) -> Result<Expr, DataFusionPlanError> {
         let operand = self.compile(operand)?;
         let Some(value) = self.bound_value(bound)? else {
-            let placeholder = Self::typed_value(operand_type.data_type());
+            let placeholder = Self::typed_value(bound, operand_type.data_type());
             return Ok(Self::comparison(kind, operand, placeholder));
         };
         let invalid = Self::invalid_numeric(value);
@@ -184,11 +179,9 @@ impl DataFusionExpressionCompiler<'_> {
         {
             return Err(invalid());
         }
-        let literal = |coefficient| {
-            Expr::Literal(Self::decimal_scalar(coefficient, operand_type), None)
-        };
         if value.is_null() {
-            return Ok(Self::comparison(kind, operand, literal(None)));
+            let null = Self::decimal_scalar(None, operand_type);
+            return Ok(Self::comparison(kind, operand, Expr::Literal(null, None)));
         }
         let rounding = match kind {
             ComparisonKind::Less | ComparisonKind::GreaterEqual => {
@@ -208,29 +201,23 @@ impl DataFusionExpressionCompiler<'_> {
         }
         .map_err(|_| invalid())?;
         let matches = match bound {
-            NumericScaledValue::Finite { coefficient, exact } => {
+            NumericScaledValue::Finite { coefficient, exact }
+                if exact
+                    || !matches!(
+                        kind,
+                        ComparisonKind::Equal | ComparisonKind::NotEqual
+                    ) =>
+            {
                 let coefficient = i256::from_be_bytes(coefficient);
-                match coefficient.to_i128() {
-                    Some(coefficient)
-                        if exact
-                            || !matches!(
-                                kind,
-                                ComparisonKind::Equal | ComparisonKind::NotEqual
-                            ) =>
-                    {
-                        return Ok(Self::comparison(
-                            kind,
-                            operand,
-                            literal(Some(coefficient)),
-                        ));
-                    }
-                    // No operand value equals a value between two domain values.
-                    Some(_) => kind == ComparisonKind::NotEqual,
-                    // A 39-digit coefficient beyond i128 lies outside every
-                    // operand value.
-                    None => Self::outside_matches(kind, !coefficient.is_negative()),
-                }
+                let literal = Self::decimal_scalar(Some(coefficient), operand_type);
+                return Ok(Self::comparison(
+                    kind,
+                    operand,
+                    Expr::Literal(literal, None),
+                ));
             }
+            // No operand value equals a value between two domain values.
+            NumericScaledValue::Finite { .. } => kind == ComparisonKind::NotEqual,
             NumericScaledValue::Above => Self::outside_matches(kind, true),
             NumericScaledValue::Below => Self::outside_matches(kind, false),
         };
@@ -274,15 +261,23 @@ impl DataFusionExpressionCompiler<'_> {
         self.compile(operand)
     }
 
+    /// A literal of `decimal_type` with a coefficient of its width, which
+    /// its declared and value domains both keep.
     fn decimal_scalar(
-        coefficient: Option<i128>,
+        coefficient: Option<i256>,
         decimal_type: FixedDecimalType,
     ) -> ScalarValue {
-        ScalarValue::Decimal128(
-            coefficient,
-            decimal_type.precision(),
-            decimal_type.arrow_scale(),
-        )
+        let precision = decimal_type.precision();
+        let scale = decimal_type.arrow_scale();
+        if decimal_type.is_decimal256() {
+            return ScalarValue::Decimal256(coefficient, precision, scale);
+        }
+        let coefficient = coefficient.map(|coefficient| {
+            coefficient
+                .to_i128()
+                .expect("a Decimal128 domain keeps its coefficients within i128")
+        });
+        ScalarValue::Decimal128(coefficient, precision, scale)
     }
 
     fn invalid_numeric(value: RuntimeValue) -> impl Fn() -> DataFusionPlanError {

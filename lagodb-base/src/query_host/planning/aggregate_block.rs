@@ -66,15 +66,14 @@ impl<'a> AggregateBlockBuilder<'a> {
         ) {
             return None;
         }
-        let scalar = unsafe {
-            self.expressions
-                .lower(expression.cast(), ExpressionScope::scalar(self.root))
-        }
-        .ok()?;
+        let scope = ExpressionScope::scalar(self.root);
+        let scalar =
+            unsafe { self.expressions.lower(expression.cast(), scope) }.ok()?;
+        let execution_type = self.expressions.execution_type(&scalar, scope)?;
         let output = self.next_output();
         self.groups.push((
             expression,
-            GroupExpr::try_new(scalar, result_type, output).ok()?,
+            GroupExpr::try_new(scalar, result_type, execution_type, output).ok()?,
         ));
         Some(output)
     }

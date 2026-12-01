@@ -102,7 +102,7 @@ FROM query_offload_parallel_left
 WHERE id >= 1
 GROUP BY key
 ORDER BY key
-$$);
+$$, mask_local_memory => true);
 
 -- With timing, a launched parallel run also reports its startup time.
 SELECT ln FROM pg_temp.explain_analyze_text($$
@@ -194,7 +194,7 @@ JOIN query_offload_parallel_right AS r USING (key)
 GROUP BY l.key
 HAVING count(*) > 60
 ORDER BY l.key
-$$);
+$$, mask_local_memory => true);
 
 SELECT l.key,
        count(*) AS joined_rows,
@@ -233,6 +233,30 @@ WHERE ln ~ 'Execution Mode|Launched Workers';
 SELECT key, count(*), sum(amount * amount * amount) AS cubed
 FROM query_offload_parallel_left
 WHERE amount < 34 GROUP BY key ORDER BY key;
+
+-- The average of products capped at 38 digits is Decimal256, and doubling
+-- it computes in 76 digits, so the outer sum and avg run as LagoDB's checked
+-- Decimal256 aggregates, which every worker decodes from the physical codec.
+SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT key, sum(average * 2) AS doubled, avg(average * 2) AS doubled_average
+FROM (
+    SELECT key, id % 3 AS part,
+           avg(amount * 10000000000000000000000) AS average
+    FROM query_offload_parallel_left
+    GROUP BY key, part
+) AS g
+GROUP BY key ORDER BY key
+$$) AS ln
+WHERE ln ~ 'Execution Mode|Launched Workers';
+
+SELECT key, sum(average * 2) AS doubled, avg(average * 2) AS doubled_average
+FROM (
+    SELECT key, id % 3 AS part,
+           avg(amount * 10000000000000000000000) AS average
+    FROM query_offload_parallel_left
+    GROUP BY key, part
+) AS g
+GROUP BY key ORDER BY key;
 
 -- Integer arithmetic runs as LagoDB UDFs that every worker decodes from the
 -- physical codec, in the filter and in the partial aggregates.
