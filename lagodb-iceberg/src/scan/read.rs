@@ -15,7 +15,8 @@ use pgrx::pg_sys;
 
 use crate::error::{IcebergError, IcebergResult};
 use crate::schema::{
-    IcebergTableKind, PgReadPlan, RelationLayout, SlotProjection, StorageProjection,
+    IcebergTableKind, ReadSchemaBinding, RelationLayout, SlotProjection,
+    StorageProjection,
 };
 
 use super::batch::{ArrowBatches, InterruptibleArrowBatches};
@@ -342,8 +343,9 @@ impl PreparedRowScan {
         predicates: ScanPredicates,
         layout: &RelationLayout,
     ) -> IcebergResult<Self> {
-        let plan = PgReadPlan::bind_full(kind, snapshot.schema().clone(), layout)?;
-        Ok(Self::from_plan(snapshot, plan, predicates))
+        let binding =
+            ReadSchemaBinding::bind_full(kind, snapshot.schema().clone(), layout)?;
+        Ok(Self::from_binding(snapshot, binding, predicates))
     }
 
     pub(crate) fn projected_relation(
@@ -353,13 +355,13 @@ impl PreparedRowScan {
         predicates: ScanPredicates,
         layout: &RelationLayout,
     ) -> IcebergResult<Self> {
-        let plan = PgReadPlan::bind_relation_projection(
+        let binding = ReadSchemaBinding::bind_relation_projection(
             kind,
             snapshot.schema().clone(),
             layout,
             attnos,
         )?;
-        Ok(Self::from_plan(snapshot, plan, predicates))
+        Ok(Self::from_binding(snapshot, binding, predicates))
     }
 
     pub(crate) fn projected(
@@ -370,22 +372,22 @@ impl PreparedRowScan {
         layout: &RelationLayout,
         scan_attr_types: &[(pg_sys::Oid, i32)],
     ) -> IcebergResult<Self> {
-        let plan = PgReadPlan::bind_projection(
+        let binding = ReadSchemaBinding::bind_projection(
             kind,
             snapshot.schema().clone(),
             layout,
             &projection,
             scan_attr_types,
         )?;
-        Ok(Self::from_plan(snapshot, plan, predicates))
+        Ok(Self::from_binding(snapshot, binding, predicates))
     }
 
-    fn from_plan(
+    fn from_binding(
         snapshot: IcebergReadSnapshot,
-        plan: PgReadPlan,
+        binding: ReadSchemaBinding,
         predicates: ScanPredicates,
     ) -> Self {
-        let (projection, decoder) = plan.into_parts();
+        let (projection, decoder) = binding.into_parts();
         Self {
             read: PreparedIcebergRead::from_projection(
                 snapshot, projection, predicates,
@@ -426,8 +428,9 @@ impl PreparedRowScan {
             self.read
                 .read_planned_tasks(RowLocationProjection::Exclude, tasks)?,
         );
-        // SAFETY: from_plan derives projection and decoder from one PgReadPlan;
-        // iceberg-lite transforms each file batch to that projected scan schema.
+        // SAFETY: from_binding derives projection and decoder from one
+        // ReadSchemaBinding; iceberg-lite transforms each file batch to that
+        // projected scan schema.
         Ok(unsafe { PgRowCursor::new(source, self.decoder.clone()) })
     }
 
@@ -439,8 +442,9 @@ impl PreparedRowScan {
             self.read
                 .read_planned_tasks(RowLocationProjection::Exclude, tasks)?,
         );
-        // SAFETY: from_plan derives projection and decoder from one PgReadPlan;
-        // iceberg-lite transforms each file batch to that projected scan schema.
+        // SAFETY: from_binding derives projection and decoder from one
+        // ReadSchemaBinding; iceberg-lite transforms each file batch to that
+        // projected scan schema.
         Ok(unsafe { PgRowCursor::new(source, self.decoder.clone()) })
     }
 
@@ -513,8 +517,8 @@ enum RowLocationProjection {
 
 /// Shared ANALYZE planning output.
 /// Constructed by PreparedRowScan: scan projection and decoder share one
-/// PgReadPlan. Consumers must preserve this pairing; iceberg-lite resolves file
-/// schema evolution before returning batches in that projection.
+/// ReadSchemaBinding. Consumers must preserve this pairing; iceberg-lite
+/// resolves file schema evolution before returning batches in that projection.
 pub(crate) struct AnalyzeScanInput {
     pub(crate) scan: TableScan,
     pub(crate) tasks: Vec<FileScanTask>,
@@ -524,8 +528,9 @@ pub(crate) struct AnalyzeScanInput {
 
 /// Low-level row-location reader input. Managed and foreign mutation adapters
 /// bind it to their own distinct identity and lifecycle objects.
-/// Constructed by PreparedRowScan from one PgReadPlan. Keep source and decoder
-/// paired: the reader transforms file batches to the decoder's scan projection.
+/// Constructed by PreparedRowScan from one ReadSchemaBinding. Keep source and
+/// decoder paired: the reader transforms file batches to the decoder's scan
+/// projection.
 pub(crate) struct RowLocationScanInput {
     pub(crate) source: ArrowBatches,
     pub(crate) decoder: ArrowColumnDecoder,

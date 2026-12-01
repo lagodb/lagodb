@@ -11,7 +11,7 @@ use lagodb_core::tuple::TupleSlotRow;
 
 use crate::error::ConnectorError;
 use crate::fdw::format_adapters::FormatWriteState;
-use crate::format::parquet::{ParquetOutputWriter, ParquetWritePlan};
+use crate::format::parquet::{ParquetOutputWriter, ParquetWriteBinding};
 use crate::format::{EmptyOutputPolicy, ParquetWriteCompression};
 use crate::storage::StorageOutput;
 
@@ -30,15 +30,15 @@ impl ParquetFdwWriteState {
         compression: ParquetWriteCompression,
     ) -> Result<Self, ConnectorError> {
         let live = relation.live_columns();
-        let plan = ParquetWritePlan::bind(live.iter().map(|column| {
+        let binding = ParquetWriteBinding::bind(live.iter().map(|column| {
             (
                 column.name(),
                 PgType::new(column.type_oid(), column.type_mod()),
                 (column.attno() - 1) as usize,
             )
         }))?;
-        let schema = Arc::clone(plan.schema());
-        let buffer = plan.into_slot_buffer(relation.natts())?;
+        let schema = Arc::clone(binding.schema());
+        let buffer = binding.into_slot_buffer(relation.natts())?;
         let writer = ParquetOutputWriter::new(output, schema, compression)?;
         Ok(Self { buffer, writer })
     }

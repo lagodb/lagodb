@@ -1,16 +1,16 @@
 //! Avro OCF write orchestration.
 
+mod binding;
 mod encoder;
 mod ocf;
-mod plan;
 
 use crate::error::ConnectorError;
 use crate::format::{AvroWriteCompression, EmptyOutputPolicy, ObjectSetWriter};
 use crate::storage::StorageOutput;
 
+pub(crate) use binding::AvroWriteBinding;
 pub(crate) use encoder::AvroDatumRow;
 use encoder::AvroEncoderFactory;
-pub(crate) use plan::AvroWritePlan;
 
 pub(crate) struct AvroObjectWriter {
     writer: Option<ObjectSetWriter<AvroEncoderFactory>>,
@@ -20,13 +20,13 @@ pub(crate) struct AvroObjectWriter {
 impl AvroObjectWriter {
     pub(crate) fn new(
         output: StorageOutput,
-        plan: AvroWritePlan,
+        binding: AvroWriteBinding,
         compression: AvroWriteCompression,
     ) -> Result<Self, ConnectorError> {
         Ok(Self {
             writer: Some(ObjectSetWriter::new(
                 output,
-                AvroEncoderFactory::new(plan, compression),
+                AvroEncoderFactory::new(binding, compression),
             )?),
             completed_bytes: 0,
         })

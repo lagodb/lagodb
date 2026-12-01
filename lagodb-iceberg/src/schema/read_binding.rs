@@ -1,6 +1,6 @@
-//! Relation-bound PostgreSQL read plans.
+//! Relation-bound Iceberg → PostgreSQL schema read bindings.
 //!
-//! `PgReadPlan` pairs an Iceberg storage projection with its compiled
+//! [`ReadSchemaBinding`] pairs an Iceberg storage projection with its compiled
 //! PostgreSQL column decoder. Managed and Foreign Iceberg representation rules
 //! are selected explicitly from [`IcebergTableKind`] during construction, never
 //! guessed from `(DataType, Oid)` and never evaluated in the row loop.
@@ -23,12 +23,12 @@ use super::relation::RelationLayout;
 use crate::error::{IcebergError, IcebergResult};
 
 /// A storage projection paired with its compiled PostgreSQL decoder.
-pub(crate) struct PgReadPlan {
+pub(crate) struct ReadSchemaBinding {
     read: StorageProjection,
     decoder: ArrowColumnDecoder,
 }
 
-impl PgReadPlan {
+impl ReadSchemaBinding {
     /// Bind all live relation columns to their relation-shaped slot positions.
     pub(crate) fn bind_full(
         kind: IcebergTableKind,
@@ -112,7 +112,7 @@ impl PgReadPlan {
             let &(target_oid, target_typmod) = slot_attr_types
                 .get(destination)
                 .ok_or(IcebergError::InvariantViolated(
-                    "ColumnMapping: projected destination is outside the slot width",
+                    "ReadSchemaBinding: projected destination is outside the slot width",
                 ))?;
             columns.push(Self::bind_column(
                 kind,

@@ -17,7 +17,7 @@ use crate::fdw::format_adapters::{
 };
 use crate::fdw::{LagodbConnectors, PlannedFormat};
 use crate::format::parquet::{
-    ParquetBatchSource, ParquetBoundPredicate, ParquetReadMode, ParquetReadPlan,
+    ParquetBatchSource, ParquetBoundPredicate, ParquetReadBinding, ParquetReadMode,
 };
 use crate::format::{FormatKind, ParquetFormat};
 use crate::storage::InputFiles;
@@ -107,7 +107,7 @@ impl ParquetScanState {
             files,
             Self::bound_filters(context.filters.iter()),
             |schema| {
-                ParquetReadPlan::bind(
+                ParquetReadBinding::bind(
                     schema,
                     context.output_layout.columns().iter().map(|output| {
                         let attribute = &attributes[(output.attno() - 1) as usize];

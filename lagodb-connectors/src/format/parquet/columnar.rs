@@ -34,7 +34,7 @@ pub(crate) struct DeclaredColumn<'a> {
 }
 
 /// Canonical Arrow projection bound from one file's schema.
-pub(crate) struct ParquetColumnarPlan {
+pub(crate) struct ParquetColumnarBinding {
     roots: Box<[usize]>,
     /// Per output column: its position among the projected roots and the
     /// conversion to its canonical type.
@@ -42,7 +42,7 @@ pub(crate) struct ParquetColumnarPlan {
     schema: SchemaRef,
 }
 
-impl ParquetColumnarPlan {
+impl ParquetColumnarBinding {
     /// The canonical Arrow schema of declared columns, or `None` when a
     /// declaration has no columnar representation.
     pub(crate) fn declared_schema<'a>(
@@ -85,7 +85,7 @@ impl ParquetColumnarPlan {
                 ParquetReadMode::Declared,
             )?;
             let conversion =
-                ColumnConversion::plan(source_field.data_type(), field.data_type())
+                ColumnConversion::bind(source_field.data_type(), field.data_type())
                     .ok_or_else(|| {
                     ConnectorError::invalid_object_schema(
                         FormatKind::Parquet,
@@ -122,7 +122,7 @@ impl ParquetColumnarPlan {
     }
 }
 
-impl ParquetBatchBinding for ParquetColumnarPlan {
+impl ParquetBatchBinding for ParquetColumnarBinding {
     type Batch = RecordBatch;
 
     fn roots(&self) -> &[usize] {
@@ -142,7 +142,7 @@ impl ParquetBatchBinding for ParquetColumnarPlan {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // SAFETY: every conversion yields exactly its output field's canonical
-        // type (`ColumnConversion::plan`) and preserves the row count.
+        // type (`ColumnConversion::bind`) and preserves the row count.
         Ok(unsafe {
             RecordBatch::new_unchecked(Arc::clone(&self.schema), columns, rows)
         })
@@ -171,7 +171,7 @@ enum ColumnConversion {
 }
 
 impl ColumnConversion {
-    fn plan(file: &DataType, canonical: &DataType) -> Option<Self> {
+    fn bind(file: &DataType, canonical: &DataType) -> Option<Self> {
         if file == canonical {
             return Some(Self::Identity);
         }
@@ -196,7 +196,7 @@ impl ColumnConversion {
                 DataType::LargeBinary,
             ) => Self::Cast(canonical.clone()),
             (DataType::List(file), DataType::List(field)) => Self::List {
-                element: Box::new(Self::plan(file.data_type(), field.data_type())?),
+                element: Box::new(Self::bind(file.data_type(), field.data_type())?),
                 field: Arc::clone(field),
             },
             (DataType::Struct(file), DataType::Struct(fields))
@@ -207,7 +207,7 @@ impl ColumnConversion {
                         .iter()
                         .zip(fields.iter())
                         .map(|(file, field)| {
-                            Self::plan(file.data_type(), field.data_type())
+                            Self::bind(file.data_type(), field.data_type())
                         })
                         .collect::<Option<_>>()?,
                     fields: fields.clone(),

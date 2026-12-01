@@ -41,12 +41,12 @@ impl JsonColumn {
     }
 }
 
-pub(crate) struct JsonColumnPlan {
+pub(crate) struct JsonSchemaBinding {
     columns: Box<[JsonColumn]>,
     indexes: HashMap<Box<str>, usize>,
 }
 
-impl JsonColumnPlan {
+impl JsonSchemaBinding {
     pub(crate) fn bind<'a>(
         fields: impl IntoIterator<Item = (&'a str, pg_sys::Oid, i32)>,
     ) -> Result<Self, ConnectorError> {
@@ -138,14 +138,14 @@ impl JsonRecordDecoder {
 
     pub(crate) fn decode(
         &mut self,
-        plan: &JsonColumnPlan,
+        binding: &JsonSchemaBinding,
         record: &[u8],
         logical_line: u64,
     ) -> Result<(), ConnectorError> {
         self.values.fill(None);
         let mut deserializer = serde_json::Deserializer::from_slice(record);
         RecordSeed {
-            indexes: &plan.indexes,
+            indexes: &binding.indexes,
             values: &mut self.values,
             record,
         }

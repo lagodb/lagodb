@@ -3,14 +3,14 @@
 //!
 //! apache-avro's `Reader` builds an owned `Value` tree for every record,
 //! cloning each field name and allocating each string, byte value, and union.
-//! This reader parses the writer schema once and compiles a plan from it. The
-//! plan skips unprojected fields and decodes bound fields from the
+//! This reader parses the writer schema once and compiles a binding from it.
+//! The binding skips unprojected fields and decodes bound fields from the
 //! decompressed block buffer, which every row of the block shares.
 
+mod binding;
 mod column;
 mod decoder;
 mod ocf;
-mod plan;
 
 use std::io::BufRead;
 
@@ -20,10 +20,10 @@ use apache_avro::schema::RecordSchema;
 use crate::error::ConnectorError;
 use crate::format::FormatKind;
 
+use binding::AvroReadBinding;
 pub(crate) use column::AvroReadColumn;
 use decoder::{AvroCursor, AvroDatum};
 use ocf::AvroContainer;
-use plan::AvroReadPlan;
 
 /// One object container whose header has been read.
 pub(crate) struct AvroObjectHeader<R> {
@@ -51,7 +51,7 @@ impl<R: BufRead> AvroObjectHeader<R> {
 
 /// Rows of one or more object containers that share a writer schema.
 pub(crate) struct AvroObjectReader<R> {
-    plan: AvroReadPlan,
+    binding: AvroReadBinding,
     container: Option<AvroContainer<R>>,
     /// Block offset of each bound field in the current row.
     starts: Box<[usize]>,
@@ -64,10 +64,10 @@ impl<R: BufRead> AvroObjectReader<R> {
         header: AvroObjectHeader<R>,
         bound: impl IntoIterator<Item = usize>,
     ) -> Result<Self, ConnectorError> {
-        let plan = AvroReadPlan::compile(header.schema, bound)?;
-        let starts = vec![0; plan.field_count()].into_boxed_slice();
+        let binding = AvroReadBinding::compile(header.schema, bound)?;
+        let starts = vec![0; binding.field_count()].into_boxed_slice();
         Ok(Self {
-            plan,
+            binding,
             container: Some(header.container),
             starts,
         })
@@ -79,7 +79,7 @@ impl<R: BufRead> AvroObjectReader<R> {
         header: AvroObjectHeader<R>,
     ) -> Result<(), ConnectorError> {
         self.container = None;
-        if header.schema != *self.plan.schema() {
+        if header.schema != *self.binding.schema() {
             return Err(ConnectorError::invalid_object_schema(
                 FormatKind::Avro,
                 "objects under one prefix do not share the same Avro writer schema",
@@ -105,12 +105,12 @@ impl<R: BufRead> AvroObjectReader<R> {
             return Ok(None);
         }
         let mut cursor = AvroCursor::new(container.block(), container.position());
-        self.plan.scan_row(&mut cursor, &mut self.starts)?;
+        self.binding.scan_row(&mut cursor, &mut self.starts)?;
         let end = cursor.position();
         container.finish_row(end)?;
         Ok(Some(AvroRow {
             block: container.block(),
-            plan: &self.plan,
+            binding: &self.binding,
             starts: &self.starts,
         }))
     }
@@ -119,13 +119,13 @@ impl<R: BufRead> AvroObjectReader<R> {
 /// One record whose structure has been checked; bound fields decode on access.
 pub(crate) struct AvroRow<'r> {
     block: &'r [u8],
-    plan: &'r AvroReadPlan,
+    binding: &'r AvroReadBinding,
     starts: &'r [usize],
 }
 
 impl<'r> AvroRow<'r> {
     fn datum(&self, field: usize) -> Result<AvroDatum<'r>, ConnectorError> {
-        self.plan
+        self.binding
             .decode_field(field, self.block, self.starts[field])
     }
 }

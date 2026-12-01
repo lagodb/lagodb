@@ -21,8 +21,8 @@ use crate::format::{
 use crate::storage::{ObjectFileSuffix, OutputWriter};
 
 use super::super::AvroValueKind;
+use super::binding::AvroWriteBinding;
 use super::ocf::{AvroBinaryBuffer, AvroOcfWriter};
-use super::plan::AvroWritePlan;
 
 const AVRO_SUFFIX: ObjectFileSuffix = ObjectFileSuffix::new("avro");
 
@@ -66,10 +66,10 @@ pub(super) struct AvroEncoderFactory {
 
 impl AvroEncoderFactory {
     pub(super) fn new(
-        plan: AvroWritePlan,
+        binding: AvroWriteBinding,
         compression: AvroWriteCompression,
     ) -> Self {
-        let (schema, fields) = plan.into_parts();
+        let (schema, fields) = binding.into_parts();
         Self {
             schema,
             fields: Rc::from(fields),
@@ -130,8 +130,9 @@ impl ObjectFileEncoder for AvroFileEncoder {
             for (datum, kind) in row.iter().zip(fields.iter().copied()) {
                 output.write_union_index(datum.is_some());
                 if let Some(datum) = datum {
-                    // SAFETY: the plan bound this kind to the row position and
-                    // the callback keeps the present Datum live for this call.
+                    // SAFETY: the write binding bound this kind to the row
+                    // position and the callback keeps the present Datum live
+                    // for this call.
                     unsafe { kind.encode_bound_datum_into(*datum, output) }?;
                 }
             }
@@ -179,8 +180,8 @@ impl AvroValueKind {
             Self::String => {
                 // SAFETY: required by this method's bound text contract.
                 let value = unsafe { PackedDetoastedVarlena::from_datum(datum) };
-                // SAFETY: plan construction validated PG_UTF8 once before any
-                // text-family Datum can reach this encoder.
+                // SAFETY: write-binding construction validated PG_UTF8 once
+                // before any text-family Datum can reach this encoder.
                 let value = unsafe { str::from_utf8_unchecked(value.bytes()) };
                 output.write_bytes(value.as_bytes());
             }

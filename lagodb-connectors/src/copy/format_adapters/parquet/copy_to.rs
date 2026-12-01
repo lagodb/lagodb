@@ -10,7 +10,7 @@ use lagodb_core::copy::{
 use lagodb_core::datum::PgType;
 
 use crate::error::ConnectorError;
-use crate::format::parquet::{ParquetOutputWriter, ParquetWritePlan};
+use crate::format::parquet::{ParquetOutputWriter, ParquetWriteBinding};
 use crate::format::{EmptyOutputPolicy, FormatKind, ParquetWriteCompression};
 use crate::storage::StorageOutput;
 
@@ -25,7 +25,7 @@ struct ReadyParquetCopyDestination {
 
 impl ReadyParquetCopyDestination {
     fn append_row(&mut self, row: CopyOutputRow<'_>) -> Result<(), ConnectorError> {
-        // SAFETY: the buffer plans and row layout were bound from the same
+        // SAFETY: the buffer bindings and row layout were bound from the same
         // final COPY output descriptor during destination initialization.
         unsafe {
             self.buffer
@@ -84,17 +84,18 @@ impl CopyTupleDestination for ParquetCopyDestination {
             )
             .into());
         }
-        let plan = ParquetWritePlan::bind(layout.columns().iter().enumerate().map(
-            |(index, column)| {
-                (
-                    column.name(),
-                    PgType::new(column.type_oid(), column.type_mod()),
-                    index,
-                )
-            },
-        ))?;
-        let schema = Arc::clone(plan.schema());
-        let buffer = plan.into_datum_buffer()?;
+        let binding =
+            ParquetWriteBinding::bind(layout.columns().iter().enumerate().map(
+                |(index, column)| {
+                    (
+                        column.name(),
+                        PgType::new(column.type_oid(), column.type_mod()),
+                        index,
+                    )
+                },
+            ))?;
+        let schema = Arc::clone(binding.schema());
+        let buffer = binding.into_datum_buffer()?;
         let output = self
             .output
             .take()

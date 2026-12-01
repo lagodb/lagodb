@@ -1,9 +1,10 @@
-//! Relation-bound PostgreSQL write plans and nested JSONB write defaults.
+//! Relation-bound PostgreSQL → Iceberg schema write bindings and nested JSONB
+//! write defaults.
 //!
-//! `PgWritePlan` covers every Iceberg output field in canonical schema order
-//! and is consumed by the write layer's buffer. Managed and Foreign Iceberg
-//! storage representations are selected explicitly from [`IcebergTableKind`]
-//! during construction, never in the row loop.
+//! [`WriteSchemaBinding`] covers every Iceberg output field in canonical schema
+//! order and is consumed by the write layer's buffer. Managed and Foreign
+//! Iceberg storage representations are selected explicitly from
+//! [`IcebergTableKind`] during construction, never in the row loop.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,12 +27,12 @@ use super::relation::{LiveColumn, RelationLayout};
 use crate::error::{IcebergError, IcebergResult};
 
 /// Output schema and source-bound column bindings, without runtime builder state.
-pub(crate) struct PgWritePlan {
+pub(crate) struct WriteSchemaBinding {
     schema: Arc<ArrowSchema>,
     columns: Box<[SlotWriteColumnBinding]>,
 }
 
-impl PgWritePlan {
+impl WriteSchemaBinding {
     /// Bind every Iceberg field in schema order before constructing the buffer.
     pub(crate) fn bind(
         kind: IcebergTableKind,

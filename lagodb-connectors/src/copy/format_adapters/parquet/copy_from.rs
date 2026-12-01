@@ -10,7 +10,7 @@ use lagodb_core::datum::PgType;
 use crate::error::ConnectorError;
 use crate::format::FormatKind;
 use crate::format::parquet::{
-    ParquetBatchSource, ParquetReadMode, ParquetReadPlan, ParquetTypeMapping,
+    ParquetBatchSource, ParquetReadBinding, ParquetReadMode, ParquetTypeMapping,
 };
 use crate::storage::ResolvedStorageLocation;
 
@@ -31,7 +31,7 @@ impl ParquetCopySource {
         let files = FormatKind::Parquet.input(location)?.open();
         let mut coercions = Vec::with_capacity(layout.len());
         let source = ParquetBatchSource::open(files, Box::new([]), |schema| {
-            let plan = ParquetReadPlan::bind(
+            let binding = ParquetReadBinding::bind(
                 schema,
                 layout.columns().iter().enumerate().map(|(index, column)| {
                     (
@@ -46,10 +46,10 @@ impl ParquetCopySource {
                 let name = column
                     .name()
                     .to_str()
-                    .expect("read planning validated the column name");
+                    .expect("read binding validated the column name");
                 let source = schema
                     .index_of(name)
-                    .expect("read planning bound every COPY column");
+                    .expect("read binding bound every COPY column");
                 let source_typmod =
                     ParquetTypeMapping::decoded_typmod(schema.field(source));
                 coercions.push(CopyDatumCoercion::bind(
@@ -58,7 +58,7 @@ impl ParquetCopySource {
                     column.type_mod(),
                 ));
             }
-            Ok(plan)
+            Ok(binding)
         })?;
         Ok(Self {
             source,

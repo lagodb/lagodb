@@ -83,7 +83,7 @@ impl MutationBatchCursor {
         };
         let file_id = self.context.register_file(locations.file_path())?;
         let positions = locations.into_positions();
-        // SAFETY: RowLocationScanInput preserves the PgReadPlan pairing;
+        // SAFETY: RowLocationScanInput preserves the ReadSchemaBinding pairing;
         // iceberg-lite transforms file batches to that projected scan schema.
         let decoded = unsafe { self.decoder.bind_batch_unchecked(batch) };
         Ok(Some(MutationBoundBatch {
@@ -101,9 +101,9 @@ impl MutationBatchCursor {
                 && self.row_index < bound.decoded.num_rows()
             {
                 let row_index = self.row_index;
-                // SAFETY: PgReadPlan compiled the decoder from the relation
-                // layout used by this cursor and validated every destination
-                // against the same slot width.
+                // SAFETY: ReadSchemaBinding compiled the decoder from the
+                // relation layout used by this cursor and validated every
+                // destination against the same slot width.
                 unsafe {
                     self.decoder
                         .write_row_unchecked(&bound.decoded, row_index, out)

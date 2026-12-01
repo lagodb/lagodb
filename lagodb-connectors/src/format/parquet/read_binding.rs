@@ -12,12 +12,12 @@ use crate::format::FormatKind;
 
 use super::type_mapping::{ParquetReadMode, ParquetTypeMapping};
 
-pub(crate) struct ParquetReadPlan {
+pub(crate) struct ParquetReadBinding {
     roots: Box<[usize]>,
     decoder: ArrowColumnDecoder,
 }
 
-impl ParquetReadPlan {
+impl ParquetReadBinding {
     /// Destinations come from the consumer's bound scan, sample or COPY layout.
     /// Copy mode requires the consumer to apply `CopyDatumCoercion` to each
     /// decoded column; composite member typmods must be satisfied by the schema.
@@ -79,7 +79,7 @@ impl ParquetReadPlan {
     }
 
     /// # Safety
-    /// The batch comes from this plan's projection of the bound file schema.
+    /// The batch comes from this binding's projection of the bound file schema.
     pub(super) unsafe fn bind_batch(&self, batch: RecordBatch) -> BoundBatch {
         unsafe { self.decoder.bind_batch_unchecked(batch) }
     }

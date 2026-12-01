@@ -1,11 +1,12 @@
-//! Writer-schema read plans.
+//! Writer-schema read bindings.
 //!
-//! A plan is compiled once per scan from the container's writer schema. Every
-//! field gets a skip program that checks the record structure. Only fields
-//! bound to an output column also get a decoder, so an unprojected string, enum,
-//! or nested record is stepped over without allocation or value validation.
-//! Structural checks still apply to skipped data: varints, lengths, union
-//! branches, array and map blocks, and fixed sizes must fit the block.
+//! A binding is compiled once per scan from the container's writer schema.
+//! Every field gets a skip program that checks the record structure. Only
+//! fields bound to an output column also get a decoder, so an unprojected
+//! string, enum, or nested record is stepped over without allocation or value
+//! validation. Structural checks still apply to skipped data: varints,
+//! lengths, union branches, array and map blocks, and fixed sizes must fit the
+//! block.
 
 use std::collections::HashMap;
 
@@ -83,18 +84,18 @@ impl FieldDecode {
     }
 }
 
-struct FieldPlan {
+struct FieldBinding {
     skip: NodeId,
     decode: Option<FieldDecode>,
 }
 
-pub(super) struct AvroReadPlan {
+pub(super) struct AvroReadBinding {
     schema: Schema,
-    fields: Box<[FieldPlan]>,
+    fields: Box<[FieldBinding]>,
     nodes: Box<[SkipNode]>,
 }
 
-impl AvroReadPlan {
+impl AvroReadBinding {
     /// Compiles `schema`, decoding the writer fields at `bound` positions.
     pub(super) fn compile(
         schema: Schema,
@@ -114,7 +115,7 @@ impl AvroReadPlan {
                     .expect("bound Avro fields come from this writer schema") = true;
             }
             let resolved = ResolvedSchema::try_from(&schema)?;
-            let mut compiler = PlanCompiler {
+            let mut compiler = SchemaCompiler {
                 names: resolved.get_names(),
                 nodes: Vec::new(),
                 named: HashMap::new(),
@@ -136,7 +137,7 @@ impl AvroReadPlan {
                             })
                         })
                         .transpose()?;
-                    Ok(FieldPlan { skip, decode })
+                    Ok(FieldBinding { skip, decode })
                 })
                 .collect::<Result<Box<[_]>, ConnectorError>>()?;
             (fields, compiler.finish())
@@ -181,7 +182,7 @@ impl AvroReadPlan {
         let decode = self.fields[field]
             .decode
             .as_ref()
-            .expect("an Avro column reads only fields bound into its read plan");
+            .expect("an Avro column reads only fields bound into its read binding");
         let mut cursor = AvroCursor::new(block, start);
         if let Some(union) = decode.union
             && cursor.read_union_index(union.variants)? != union.value
@@ -261,14 +262,14 @@ impl AvroReadPlan {
     }
 }
 
-struct PlanCompiler<'a> {
+struct SchemaCompiler<'a> {
     names: &'a NamesRef<'a>,
     /// `None` marks a named record whose fields are still being compiled.
     nodes: Vec<Option<SkipNode>>,
     named: HashMap<Name, NodeId>,
 }
 
-impl<'a> PlanCompiler<'a> {
+impl<'a> SchemaCompiler<'a> {
     fn compile(
         &mut self,
         schema: &'a Schema,

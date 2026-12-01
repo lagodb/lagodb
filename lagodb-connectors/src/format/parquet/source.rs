@@ -17,7 +17,7 @@ use crate::error::ConnectorError;
 use crate::format::FormatKind;
 use crate::storage::{InputFile, InputFiles, ReadProgress};
 
-use super::read_plan::ParquetReadPlan;
+use super::read_binding::ParquetReadBinding;
 use super::reader::ParquetObjectReader;
 use super::{ParquetBoundPredicate, ParquetFilePredicate};
 
@@ -75,27 +75,27 @@ pub(crate) trait ParquetBatchBinding {
     ) -> Result<Self::Batch, ConnectorError>;
 }
 
-impl ParquetBatchBinding for ParquetReadPlan {
+impl ParquetBatchBinding for ParquetReadBinding {
     type Batch = BoundBatch;
 
     fn roots(&self) -> &[usize] {
-        ParquetReadPlan::roots(self)
+        ParquetReadBinding::roots(self)
     }
 
     unsafe fn bind_batch(
         &self,
         batch: RecordBatch,
     ) -> Result<BoundBatch, ConnectorError> {
-        Ok(unsafe { ParquetReadPlan::bind_batch(self, batch) })
+        Ok(unsafe { ParquetReadBinding::bind_batch(self, batch) })
     }
 }
 
 struct SourceBinding<B> {
     schema: Arc<Schema>,
-    plan: B,
+    binding: B,
 }
 
-pub(crate) struct ParquetBatchSource<S = InputFiles, B = ParquetReadPlan> {
+pub(crate) struct ParquetBatchSource<S = InputFiles, B = ParquetReadBinding> {
     splits: S,
     binding: Option<SourceBinding<B>>,
     reader: Option<ParquetRecordBatchReader>,
@@ -114,8 +114,8 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
         Self::open_with_batch_size(splits, filters, PARQUET_BATCH_SIZE, bind)
     }
 
-    /// Bind the plan from the first split's schema. Every later split must
-    /// have the same root fields; batches are not checked again.
+    /// Bind from the first split's schema. Every later split must have the
+    /// same root fields; batches are not checked again.
     pub(crate) fn open_with_batch_size(
         splits: S,
         filters: Box<[ParquetBoundPredicate]>,
@@ -136,9 +136,9 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
         };
         let (builder, range) = source.begin_split(first?)?;
         let schema = Arc::clone(builder.schema());
-        let plan = bind(&schema)?;
-        source.reader = source.build_reader(builder, plan.roots(), range)?;
-        source.binding = Some(SourceBinding { schema, plan });
+        let binding = bind(&schema)?;
+        source.reader = source.build_reader(builder, binding.roots(), range)?;
+        source.binding = Some(SourceBinding { schema, binding });
         Ok(source)
     }
 
@@ -239,7 +239,8 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
             )
             .into());
         }
-        self.reader = self.build_reader(builder, binding.plan.roots(), range)?;
+        self.reader =
+            self.build_reader(builder, binding.binding.roots(), range)?;
         Ok(true)
     }
 
@@ -254,8 +255,8 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
                 }
                 let binding = self.binding.as_ref().expect("a reader has a binding");
                 // SAFETY: every split's root fields are checked at open; the
-                // reader applies exactly this plan's root projection.
-                return Ok(Some(unsafe { binding.plan.bind_batch(batch) }?));
+                // reader applies exactly this binding's root projection.
+                return Ok(Some(unsafe { binding.binding.bind_batch(batch) }?));
             }
             self.close_reader();
             if !self.open_next_reader()? {

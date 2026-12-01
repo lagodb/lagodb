@@ -3,12 +3,12 @@
 mod columnar;
 mod filter;
 mod output_writer;
-mod read_plan;
+mod read_binding;
 mod reader;
 mod schema;
 mod source;
 mod type_mapping;
-mod write_plan;
+mod write_binding;
 
 use crate::error::ConnectorError;
 use crate::storage::InputFile;
@@ -18,17 +18,17 @@ use super::{
     ParquetWriteCompression,
 };
 
-pub(crate) use columnar::{DeclaredColumn, ParquetColumnarPlan};
+pub(crate) use columnar::{DeclaredColumn, ParquetColumnarBinding};
 pub(crate) use filter::{
     ParquetBoundPredicate, ParquetFilePredicate, ParquetFilterPlanner,
     ParquetPlannedPredicate, ParquetRuntimePlanner,
 };
 pub(crate) use output_writer::ParquetOutputWriter;
-pub(crate) use read_plan::ParquetReadPlan;
+pub(crate) use read_binding::ParquetReadBinding;
 pub(crate) use schema::ParquetFooter;
 pub(crate) use source::{ParquetBatchSource, ParquetSplit, ParquetSplits};
 pub(crate) use type_mapping::{ParquetReadMode, ParquetTypeMapping};
-pub(crate) use write_plan::ParquetWritePlan;
+pub(crate) use write_binding::ParquetWriteBinding;
 
 /// Parquet-format processor.
 pub(crate) struct ParquetFormat {

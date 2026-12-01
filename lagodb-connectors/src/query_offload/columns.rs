@@ -10,7 +10,7 @@ use pgrx::pg_sys;
 
 use crate::error::ConnectorError;
 use crate::format::FormatKind;
-use crate::format::parquet::{DeclaredColumn, ParquetColumnarPlan};
+use crate::format::parquet::{DeclaredColumn, ParquetColumnarBinding};
 
 use super::error::Error;
 
@@ -58,7 +58,7 @@ impl ScanColumns {
             });
         }
         let types = declared.iter().map(|column| column.pg_type).collect();
-        let Some(schema) = ParquetColumnarPlan::declared_schema(declared)? else {
+        let Some(schema) = ParquetColumnarBinding::declared_schema(declared)? else {
             return Ok(None);
         };
         Ok(Some(Self {
@@ -100,7 +100,7 @@ impl ScanColumns {
     pub(super) fn bind(
         &self,
         file: &Schema,
-    ) -> Result<ParquetColumnarPlan, ConnectorError> {
-        ParquetColumnarPlan::bind(file, &self.schema, &self.types)
+    ) -> Result<ParquetColumnarBinding, ConnectorError> {
+        ParquetColumnarBinding::bind(file, &self.schema, &self.types)
     }
 }

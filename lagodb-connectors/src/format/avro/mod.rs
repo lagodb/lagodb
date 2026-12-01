@@ -16,7 +16,7 @@ use super::{
 
 pub(crate) use read::{AvroObjectHeader, AvroObjectReader, AvroReadColumn};
 use value_kind::AvroValueKind;
-pub(crate) use write::{AvroDatumRow, AvroObjectWriter, AvroWritePlan};
+pub(crate) use write::{AvroDatumRow, AvroObjectWriter, AvroWriteBinding};
 
 /// Avro-format processor.
 pub(crate) struct AvroFormat {

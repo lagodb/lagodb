@@ -10,7 +10,7 @@ use lagodb_core::copy::{
 use crate::error::ConnectorError;
 use crate::format::avro::{
     AvroDatumRow, AvroObjectHeader, AvroObjectReader, AvroObjectWriter,
-    AvroReadColumn, AvroWritePlan,
+    AvroReadColumn, AvroWriteBinding,
 };
 use crate::format::{AvroWriteCompression, EmptyOutputPolicy, FormatKind};
 use crate::storage::{
@@ -106,7 +106,8 @@ impl CopyDatumSource for AvroCopySource {
             row.columns().zip(self.columns.iter_mut()).enumerate()
         {
             // SAFETY: COPY selected its per-tuple context for the produced
-            // datum, and the reader's plan bound every column's source field.
+            // datum, and the reader's binding bound every column's source
+            // field.
             let value = match unsafe { column.reader.datum(&record) } {
                 Ok(value) => value,
                 Err(error) => {
@@ -167,7 +168,7 @@ impl CopyTupleDestination for AvroCopyDestination {
                 )
             })
             });
-        let plan = AvroWritePlan::from_copy_columns(fields, layout.len())
+        let binding = AvroWriteBinding::from_copy_columns(fields, layout.len())
             .map_err(CopyError::from)?;
         let output = self
             .output
@@ -175,7 +176,7 @@ impl CopyTupleDestination for AvroCopyDestination {
             .expect("COPY TO initializes its destination exactly once");
         self.ready = Some(ReadyAvroCopyDestination {
             row: AvroDatumRow::new(layout.len()),
-            writer: AvroObjectWriter::new(output, plan, self.compression)?,
+            writer: AvroObjectWriter::new(output, binding, self.compression)?,
         });
         Ok(())
     }

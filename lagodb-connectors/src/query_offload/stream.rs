@@ -11,7 +11,7 @@ use lagodb_arrow::scan::{
 };
 
 use crate::format::parquet::{
-    ParquetBatchSource, ParquetBoundPredicate, ParquetColumnarPlan,
+    ParquetBatchSource, ParquetBoundPredicate, ParquetColumnarBinding,
     ParquetRuntimePlanner, ParquetSplit, ParquetSplits,
 };
 use crate::storage::StorageInput;
@@ -111,7 +111,7 @@ impl ParquetSplits for TaskSplits {
 
 pub(super) struct Stream {
     schema: SchemaRef,
-    source: BackendLocal<ParquetBatchSource<TaskSplits, ParquetColumnarPlan>>,
+    source: BackendLocal<ParquetBatchSource<TaskSplits, ParquetColumnarBinding>>,
 }
 
 impl Stream {

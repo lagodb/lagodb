@@ -1,4 +1,4 @@
-//! Schema-bound write plans shared by FDW INSERT and COPY TO.
+//! Schema-bound write bindings shared by FDW INSERT and COPY TO.
 
 use std::ffi::CStr;
 use std::sync::Arc;
@@ -14,12 +14,12 @@ use crate::format::FormatKind;
 
 use super::type_mapping::ParquetTypeMapping;
 
-pub(crate) struct ParquetWritePlan {
+pub(crate) struct ParquetWriteBinding {
     schema: Arc<Schema>,
     columns: Vec<(usize, WriteBinding)>,
 }
 
-impl ParquetWritePlan {
+impl ParquetWriteBinding {
     pub(crate) fn bind<'a>(
         columns: impl IntoIterator<Item = (&'a CStr, PgType, usize)>,
     ) -> Result<Self, ConnectorError> {

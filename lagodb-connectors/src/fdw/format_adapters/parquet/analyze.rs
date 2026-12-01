@@ -12,7 +12,9 @@ use pgrx::{check_for_interrupts, pg_sys};
 
 use crate::error::ConnectorError;
 use crate::fdw::format_adapters::FormatAnalyzer;
-use crate::format::parquet::{ParquetBatchSource, ParquetReadMode, ParquetReadPlan};
+use crate::format::parquet::{
+    ParquetBatchSource, ParquetReadBinding, ParquetReadMode,
+};
 use crate::storage::InputFiles;
 
 const MAX_VALID_BLOCK_NUMBER: u64 = pg_sys::BlockNumber::MAX as u64 - 1;
@@ -52,7 +54,7 @@ impl ParquetAnalyzer {
         let natts = context.relation().natts();
         let live = context.relation().live_columns();
         let source = ParquetBatchSource::open(files, Box::new([]), |schema| {
-            ParquetReadPlan::bind(
+            ParquetReadBinding::bind(
                 schema,
                 live.iter().map(|column| {
                     (

@@ -1,7 +1,7 @@
 //! Query-offload provider for Parquet foreign tables.
 //!
 //! A bound scan exposes the relation's declared columns as one canonical
-//! Arrow schema (`ParquetColumnarPlan`), lists its object location once, and
+//! Arrow schema (`ParquetColumnarBinding`), lists its object location once, and
 //! reads it through the Parquet batch source and predicate backend shared
 //! with foreign scans. Parallel workers rebind the leader's inventory without
 //! listing storage again.

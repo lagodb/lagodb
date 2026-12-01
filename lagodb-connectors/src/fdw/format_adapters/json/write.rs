@@ -6,7 +6,7 @@ use lagodb_core::tuple::{SlotDatumIndex, TupleSlotRow};
 
 use crate::error::ConnectorError;
 use crate::fdw::format_adapters::FormatWriteState;
-use crate::format::json::JsonColumnPlan;
+use crate::format::json::JsonSchemaBinding;
 use crate::format::{
     EmptyOutputPolicy, FormatKind, ObjectSetWriter, StreamCompression,
     StreamEncoderFactory, StreamFormat,
@@ -38,9 +38,10 @@ impl JsonWriteState {
                 Ok((name, column.type_oid(), column.type_mod()))
             })
             .collect::<Result<Vec<_>, ConnectorError>>()?;
-        let plan = JsonColumnPlan::bind(fields)?;
+        let binding = JsonSchemaBinding::bind(fields)?;
         let encoder = BoundJsonObjectEncoder::bind(
-            plan.columns()
+            binding
+                .columns()
                 .iter()
                 .map(|column| (column.name(), column.output_encoder())),
         )?;

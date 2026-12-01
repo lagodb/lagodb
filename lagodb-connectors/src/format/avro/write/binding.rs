@@ -10,12 +10,12 @@ use crate::format::FormatKind;
 
 use super::super::AvroValueKind;
 
-pub(crate) struct AvroWritePlan {
+pub(crate) struct AvroWriteBinding {
     schema: Schema,
     fields: Box<[AvroValueKind]>,
 }
 
-impl AvroWritePlan {
+impl AvroWriteBinding {
     pub(crate) fn from_relation_columns(
         columns: &[RelationColumn],
     ) -> Result<Self, ConnectorError> {

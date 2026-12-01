@@ -204,7 +204,7 @@ impl AvroReadColumn {
     /// # Safety
     ///
     /// The caller must have selected the PostgreSQL memory context that owns
-    /// the produced datum, and `row` must come from the reader whose plan
+    /// the produced datum, and `row` must come from the reader whose binding
     /// bound this column's source field.
     pub(crate) unsafe fn datum(
         self,

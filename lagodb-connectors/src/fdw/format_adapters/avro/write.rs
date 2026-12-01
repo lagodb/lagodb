@@ -5,7 +5,7 @@ use lagodb_core::tuple::{SlotDatumIndex, TupleSlotRow};
 
 use crate::error::ConnectorError;
 use crate::fdw::format_adapters::FormatWriteState;
-use crate::format::avro::{AvroDatumRow, AvroObjectWriter, AvroWritePlan};
+use crate::format::avro::{AvroDatumRow, AvroObjectWriter, AvroWriteBinding};
 use crate::format::{AvroWriteCompression, EmptyOutputPolicy};
 use crate::storage::StorageOutput;
 
@@ -22,7 +22,7 @@ impl AvroWriteState {
         compression: AvroWriteCompression,
     ) -> Result<Self, ConnectorError> {
         let columns = relation.live_columns();
-        let plan = AvroWritePlan::from_relation_columns(&columns)?;
+        let binding = AvroWriteBinding::from_relation_columns(&columns)?;
         let sources = columns
             .iter()
             .map(|column| {
@@ -34,7 +34,7 @@ impl AvroWriteState {
         Ok(Self {
             row: AvroDatumRow::new(sources.len()),
             sources,
-            writer: AvroObjectWriter::new(output, plan, compression)?,
+            writer: AvroObjectWriter::new(output, binding, compression)?,
         })
     }
 }

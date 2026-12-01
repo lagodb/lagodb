@@ -16,7 +16,7 @@ use super::{
     StreamCompressionOptions, StreamDecoder,
 };
 
-pub(crate) use record::{JsonColumnPlan, JsonRecordDecoder};
+pub(crate) use record::{JsonRecordDecoder, JsonSchemaBinding};
 pub(crate) use stream::JsonRecordStream;
 
 /// JSON-format processor. Every non-empty line is one JSON object.

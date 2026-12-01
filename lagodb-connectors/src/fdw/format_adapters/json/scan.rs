@@ -11,14 +11,14 @@ use pgrx::pg_sys;
 use crate::error::ConnectorError;
 use crate::fdw::LagodbConnectors;
 use crate::fdw::format_adapters::FormatScanState;
-use crate::format::json::{JsonColumnPlan, JsonRecordDecoder, JsonRecordStream};
+use crate::format::json::{JsonRecordDecoder, JsonRecordStream, JsonSchemaBinding};
 use crate::format::{FormatKind, StreamCompressionOptions};
 use crate::gucs::ReadConfig;
 use crate::storage::InputFiles;
 
 pub(super) struct JsonScanState {
     stream: JsonRecordStream,
-    plan: JsonColumnPlan,
+    binding: JsonSchemaBinding,
     decoder: JsonRecordDecoder,
     outputs: Box<[ScanOutputColumn]>,
 }
@@ -48,12 +48,12 @@ impl JsonScanState {
                 Ok((name, attribute.atttypid, attribute.atttypmod))
             })
             .collect::<Result<Vec<_>, ConnectorError>>()?;
-        let plan = JsonColumnPlan::bind(fields)?;
+        let binding = JsonSchemaBinding::bind(fields)?;
         let max_record_bytes = ReadConfig::from_guc().json_max_record_bytes();
         Ok(Self {
             stream: JsonRecordStream::new(files, compression, max_record_bytes),
-            decoder: JsonRecordDecoder::new(plan.len()),
-            plan,
+            decoder: JsonRecordDecoder::new(binding.len()),
+            binding,
             outputs,
         })
     }
@@ -67,18 +67,18 @@ impl FormatScanState for JsonScanState {
         let Some((logical_line, record)) = self.stream.next_record()? else {
             return Ok(false);
         };
-        self.decoder.decode(&self.plan, record, logical_line)?;
+        self.decoder.decode(&self.binding, record, logical_line)?;
         // SAFETY: outputs were copied from this scan's Begin-time layout and
         // every destination is written exactly once.
         let mut writer = unsafe { output.datum_writer() };
         for (index, (column, destination)) in self
-            .plan
+            .binding
             .columns()
             .iter()
             .zip(self.outputs.iter().copied())
             .enumerate()
         {
-            // SAFETY: record was decoded above with this plan, and
+            // SAFETY: record was decoded above with this binding, and
             // ForeignNext selected the per-tuple context for this callback.
             // PG input errors unwind to the core scan callback boundary.
             let datum = unsafe {

@@ -89,7 +89,8 @@ impl AnalyzePreparation {
         )?;
         let weight = live_weight(sample.candidate_count);
         // SAFETY: AnalyzeScanInput supplies the scan and decoder from one
-        // PgReadPlan. Sampling changes selected rows, not the scan projection.
+        // ReadSchemaBinding. Sampling changes selected rows, not the scan
+        // projection.
         let (returned, expected) =
             unsafe { sample.read_plan.open(&self.scan, self.decoder) }?;
         Ok(AnalyzeBatchCursor::new(

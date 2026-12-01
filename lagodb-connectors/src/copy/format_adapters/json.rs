@@ -7,7 +7,7 @@ use lagodb_core::copy::{
 use lagodb_core::datum::BoundJsonObjectEncoder;
 
 use crate::error::ConnectorError;
-use crate::format::json::{JsonColumnPlan, JsonRecordDecoder, JsonRecordStream};
+use crate::format::json::{JsonRecordDecoder, JsonRecordStream, JsonSchemaBinding};
 use crate::format::{
     EmptyOutputPolicy, FormatKind, ObjectSetWriter, StreamCompression,
     StreamCompressionOptions, StreamEncoderFactory, StreamFormat,
@@ -20,7 +20,7 @@ use super::{FormatCopyDestination, FormatCopyOutput};
 /// NDJSON-to-Datum source for PostgreSQL COPY FROM.
 pub(in crate::copy) struct JsonCopySource {
     stream: JsonRecordStream,
-    plan: JsonColumnPlan,
+    binding: JsonSchemaBinding,
     decoder: JsonRecordDecoder,
 }
 
@@ -32,7 +32,7 @@ impl JsonCopySource {
         compression: StreamCompression,
     ) -> Result<Self, CopyError> {
         let files = FormatKind::Json.input(location)?.open();
-        let plan = JsonColumnPlan::bind(
+        let binding = JsonSchemaBinding::bind(
             layout
                 .columns()
                 .iter()
@@ -54,8 +54,8 @@ impl JsonCopySource {
                 StreamCompressionOptions::new(Some(compression), None),
                 max_record_bytes,
             ),
-            decoder: JsonRecordDecoder::new(plan.len()),
-            plan,
+            decoder: JsonRecordDecoder::new(binding.len()),
+            binding,
         })
     }
 }
@@ -78,7 +78,9 @@ impl CopyDatumSource for JsonCopySource {
             }
             Err(error) => return Err(error.into()),
         };
-        if let Err(error) = self.decoder.decode(&self.plan, record, logical_line) {
+        if let Err(error) =
+            self.decoder.decode(&self.binding, record, logical_line)
+        {
             return error
                 .into_copy_row_rejection(
                     None,
@@ -90,9 +92,9 @@ impl CopyDatumSource for JsonCopySource {
         // errors; other PostgreSQL errors unwind to the COPY boundary.
         let soft_errors = row.soft_errors();
         for (index, (target, column)) in
-            row.columns().zip(self.plan.columns().iter()).enumerate()
+            row.columns().zip(self.binding.columns().iter()).enumerate()
         {
-            // SAFETY: record was decoded above with this plan, and COPY
+            // SAFETY: record was decoded above with this binding, and COPY
             // selected its per-tuple context for this callback.
             let datum = unsafe {
                 self.decoder
@@ -157,13 +159,14 @@ impl CopyTupleDestination for JsonCopyDestination {
                 Ok((name, column.type_oid(), column.type_mod()))
             })
             .collect::<Result<Vec<_>, ConnectorError>>()?;
-        let plan = JsonColumnPlan::bind(
+        let binding = JsonSchemaBinding::bind(
             fields
                 .iter()
                 .map(|(name, oid, typmod)| (*name, *oid, *typmod)),
         )?;
         let encoder = BoundJsonObjectEncoder::bind(
-            plan.columns()
+            binding
+                .columns()
                 .iter()
                 .map(|column| (column.name(), column.output_encoder())),
         )
@@ -188,7 +191,7 @@ impl CopyTupleDestination for JsonCopyDestination {
             .as_mut()
             .expect("COPY TO initializes its destination before producing rows");
         let values = row.datums().map(|datum| datum.value());
-        // SAFETY: the bound plan and slot values come from the same COPY
+        // SAFETY: the bound encoder and slot values come from the same COPY
         // layout, and slot Datums remain live for this callback.
         let encoded = unsafe { ready.encoder.encode_row(values) };
         ready.writer.write(encoded).map_err(CopyError::from)

@@ -1,16 +1,16 @@
-//! Shared PostgreSQL/Iceberg schema binding and conversion plans.
+//! Shared PostgreSQL/Iceberg schema layout, projection, and read/write bindings.
 
 mod iceberg;
 mod projection;
-mod read_plan;
+mod read_binding;
 mod relation;
-mod write_plan;
+mod write_binding;
 
 pub(crate) use iceberg::IcebergTypeExt;
 pub(crate) use projection::{ProjectedAttribute, SlotProjection, StorageProjection};
-pub(crate) use read_plan::PgReadPlan;
+pub(crate) use read_binding::ReadSchemaBinding;
 pub(crate) use relation::{LiveColumn, RelationLayout};
-pub(crate) use write_plan::PgWritePlan;
+pub(crate) use write_binding::WriteSchemaBinding;
 
 /// Distinguishes Managed Iceberg tables (which own widened `int2`/`OID`,
 /// `interval` struct, `PgTextIo`, and JSON text representations) from Foreign

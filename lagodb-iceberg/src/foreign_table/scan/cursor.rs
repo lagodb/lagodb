@@ -115,7 +115,7 @@ impl ForeignMutationCursor {
         };
         let file_id = self.register_file(locations.file_path())?;
         let positions = locations.into_positions();
-        // SAFETY: RowLocationScanInput preserves the PgReadPlan pairing;
+        // SAFETY: RowLocationScanInput preserves the ReadSchemaBinding pairing;
         // iceberg-lite transforms file batches to that projected scan schema.
         let decoded = unsafe { self.decoder.bind_batch_unchecked(batch) };
         Ok(Some(MutationBoundBatch {

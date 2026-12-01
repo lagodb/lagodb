@@ -36,9 +36,9 @@ where
     ///
     /// # Safety
     /// `out` must write the slot layout this cursor's decoder was bound to:
-    /// the slot width and attribute types its `PgReadPlan` validated every
-    /// destination against. The PostgreSQL memory context that owns the row's
-    /// pass-by-reference datums must be current.
+    /// the slot width and attribute types its `ReadSchemaBinding` validated
+    /// every destination against. The PostgreSQL memory context that owns the
+    /// row's pass-by-reference datums must be current.
     pub(crate) unsafe fn next_into_slot(
         &mut self,
         out: &mut SlotDatumWriter<'_>,

@@ -49,7 +49,7 @@ use lagodb_core::prelude::TupleSlotRow;
 use parquet::file::properties::WriterProperties;
 
 use crate::error::{IcebergError, IcebergResult};
-use crate::schema::{IcebergTableKind, PgWritePlan, RelationLayout};
+use crate::schema::{IcebergTableKind, RelationLayout, WriteSchemaBinding};
 use crate::write::table_data_writer::TableDataWriter;
 
 /// Buffers PostgreSQL tuple slots into Arrow columns and turns them into
@@ -71,7 +71,7 @@ pub(crate) struct DataFileSink {
 }
 
 impl DataFileSink {
-    /// Resolve the write-side column plan / buffer and build the table writer.
+    /// Resolve the write-side schema binding / buffer and build the table writer.
     /// Fails fast on unsupported columns, partition transforms, table write
     /// properties, or a column/field desync before any row is accepted.
     pub(crate) fn new(
@@ -84,7 +84,8 @@ impl DataFileSink {
         flush_threshold_bytes: usize,
     ) -> IcebergResult<Self> {
         let (arrow_schema, column_bindings) =
-            PgWritePlan::bind(kind, iceberg_schema, relation_layout)?.into_parts();
+            WriteSchemaBinding::bind(kind, iceberg_schema, relation_layout)?
+                .into_parts();
         let columns = SlotWriteBuffer::new(arrow_schema, column_bindings)?;
         let writer = TableDataWriter::new(
             file_io,
@@ -112,7 +113,7 @@ impl DataFileSink {
         row: TupleSlotRow<'_>,
     ) -> IcebergResult<()> {
         // SAFETY: the caller's relation-local callback supplies the layout
-        // captured by `PgWritePlan::bind` during sink construction.
+        // captured by `WriteSchemaBinding::bind` during sink construction.
         unsafe { self.columns.append_slot_row(row)? };
         self.flush_if_needed()
     }
