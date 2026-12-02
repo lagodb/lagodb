@@ -8,7 +8,7 @@ use iceberg_lite::table::Table;
 use super::super::catalog::RemoteTableKey;
 use super::super::options::ForeignTableIdentity;
 use crate::error::IcebergResult;
-use crate::scan::{PreparedRowScan, RowLocationScanInput};
+use crate::scan::{PositionedBatches, PreparedScan};
 use crate::schema::RelationLayout;
 use crate::write::PlannedMutationTasks;
 
@@ -72,10 +72,10 @@ impl ForeignMutationScan {
         Rc::clone(&self.inner.tasks)
     }
 
-    pub(crate) fn open_row_location_scan(
+    pub(crate) fn open_positioned_batches(
         &self,
-        prepared: &PreparedRowScan,
-    ) -> IcebergResult<RowLocationScanInput> {
-        prepared.open_row_location_scan(self.inner.tasks.shared_tasks())
+        prepared: &PreparedScan,
+    ) -> IcebergResult<PositionedBatches> {
+        prepared.open_positioned_batches(self.inner.tasks.shared_tasks())
     }
 }

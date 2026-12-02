@@ -20,7 +20,7 @@ use super::provider::LagodbIceberg;
 use super::relation::ResolvedForeignTableBinding;
 use super::schema::ForeignSchemaBinding;
 use super::transaction::ForeignTransaction;
-use crate::scan::{IcebergReadSnapshot, PreparedRowScan, ScanPredicates};
+use crate::scan::{IcebergReadSnapshot, PreparedScan, ScanPredicates};
 use crate::schema::IcebergTableKind;
 
 const MAX_ANALYZE_PAGES: u64 = u32::MAX as u64 - 1;
@@ -54,13 +54,13 @@ impl FdwAnalyze for LagodbIceberg {
             binding.layout().live_columns().map(|column| column.attno()),
         )?;
         let layout = binding.into_relation_layout();
-        let mut prepared = PreparedRowScan::full(
+        let mut prepared = PreparedScan::full(
             IcebergTableKind::Foreign,
             IcebergReadSnapshot::new(source.table, source.delta),
             ScanPredicates::unfiltered(),
             &layout,
         )?;
-        let mut cursor = prepared.open_analyze_row_cursor()?;
+        let mut cursor = prepared.open_analyze_cursor()?;
         let tuple_desc = context.relation().tuple_desc();
         let slot = AnalyzeSlot::new(tuple_desc);
         let row_context = AnalyzeRowContext::new();

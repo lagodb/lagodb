@@ -1,7 +1,7 @@
 //! Parquet predicate pushdown shared by foreign scans and query offload.
 //!
 //! - FDW planning negotiates PostgreSQL fragments with the core
-//!   `PredicatePlanner` walker (`planner`), persists a [`PlannedNode`] tree
+//!   `PredicateTranslator` walker (`planner`), persists a [`PlannedNode`] tree
 //!   (`plan`) and binds it per execution (`bind`).
 //! - Query offload negotiates runtime predicates against the bound schema
 //!   (`runtime_predicate`).
@@ -36,7 +36,7 @@ use self::plan::PlannedNode;
 pub(crate) use self::bound::ParquetBoundPredicate;
 pub(crate) use self::planner::ParquetFilterPlanner;
 pub(crate) use self::pruning::ParquetFilePredicate;
-pub(crate) use self::runtime_predicate::ParquetRuntimePlanner;
+pub(crate) use self::runtime_predicate::ParquetRuntimePredicateTranslator;
 
 /// One planned FDW predicate.
 pub(crate) struct ParquetPlannedPredicate {

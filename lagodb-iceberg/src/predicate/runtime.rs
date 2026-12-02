@@ -6,7 +6,7 @@ use arrow_schema::{
 };
 use iceberg_lite::expr::Predicate;
 use iceberg_lite::spec::Datum;
-use lagodb_core::expr::pushdown::{PredicatePlan, PredicatePlanner};
+use lagodb_core::expr::pushdown::{PredicateTranslation, PredicateTranslator};
 use lagodb_core::expr::{BooleanTestKind, PgComparisonKind};
 use lagodb_core::runtime_api::{
     RuntimeComparisonOperator, RuntimeIntegerWidening, RuntimePredicateScalar,
@@ -21,12 +21,12 @@ use super::semantics::{
     PredicateValueKind,
 };
 
-pub(crate) struct IcebergRuntimePlanner<'a> {
+pub(crate) struct IcebergRuntimePredicateTranslator<'a> {
     arrow_schema: &'a Schema,
     field_ids: &'a [i32],
 }
 
-impl<'a> IcebergRuntimePlanner<'a> {
+impl<'a> IcebergRuntimePredicateTranslator<'a> {
     pub(crate) const fn new(arrow_schema: &'a Schema, field_ids: &'a [i32]) -> Self {
         Self {
             arrow_schema,
@@ -34,15 +34,15 @@ impl<'a> IcebergRuntimePlanner<'a> {
         }
     }
 
-    pub(crate) fn plan(
+    pub(crate) fn translate(
         &self,
         predicate: &RuntimePruningPredicate<'_>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         let adapter = RuntimePredicateAdapter {
             arrow_schema: self.arrow_schema,
             field_ids: self.field_ids,
         };
-        predicate.plan_with(&adapter)
+        predicate.translate_with(&adapter)
     }
 }
 
@@ -57,7 +57,7 @@ impl<'a> RuntimePredicateAdapter<'a> {
         operator: RuntimeComparisonOperator,
         left: &RuntimePredicateScalar<'_>,
         right: &RuntimePredicateScalar<'_>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         let operator = Self::operator_kind(operator);
         let (column, widening, operator, value) = match (left, right) {
             (
@@ -76,27 +76,27 @@ impl<'a> RuntimePredicateAdapter<'a> {
                 RuntimePredicateScalar::Value(value),
                 RuntimePredicateScalar::WidenedIntegerColumn { column, target },
             ) => (*column, Some(*target), operator.commuted(), value),
-            _ => return Ok(PredicatePlan::Unsupported),
+            _ => return Ok(PredicateTranslation::Unsupported),
         };
         if let Some(widening) = widening {
             return self
                 .widened_integer_comparison(column, widening, operator, value);
         }
         let Some(column_kind) = self.column_kind(column) else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if column_kind != Self::value_kind(value)
             || !self.decimal_shape_matches(column, value)
         {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let Some(capability) =
             PredicateCapabilities::comparison_capability(column_kind, operator)
         else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(datum) = self.comparison_datum(column, value)? else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let predicate = self.column_ref(column)?.pg_comparison(operator, datum);
         Ok(Self::accepted(capability, predicate))
@@ -108,15 +108,15 @@ impl<'a> RuntimePredicateAdapter<'a> {
         widening: RuntimeIntegerWidening,
         operator: PgComparisonKind,
         value: &RuntimePredicateValue<'_>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         if !self.supports_integer_widening(column, widening) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let Some(capability) = PredicateCapabilities::comparison_capability(
             PredicateValueKind::Integer,
             operator,
         ) else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let (predicate, complementable) = match (widening, value) {
             (
@@ -141,7 +141,7 @@ impl<'a> RuntimePredicateAdapter<'a> {
                 }
                 Err(_) => (Predicate::AlwaysFalse, false),
             },
-            _ => return Ok(PredicatePlan::Unsupported),
+            _ => return Ok(PredicateTranslation::Unsupported),
         };
         Ok(if complementable {
             Self::accepted(capability, predicate)
@@ -171,18 +171,18 @@ impl<'a> RuntimePredicateAdapter<'a> {
         &self,
         value: &RuntimePredicateScalar<'_>,
         is_not_null: bool,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         let RuntimePredicateScalar::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let column = *column;
         let Some(column_kind) = self.column_kind(column) else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PredicateCapabilities::supports_null_test(column_kind) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
-        Ok(PredicatePlan::Exact(
+        Ok(PredicateTranslation::Exact(
             self.column_ref(column)?.null_test(is_not_null),
         ))
     }
@@ -191,46 +191,46 @@ impl<'a> RuntimePredicateAdapter<'a> {
         &self,
         value: &RuntimePredicateScalar<'_>,
         is_not_nan: bool,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         let RuntimePredicateScalar::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let column = *column;
         let Some(column_kind) = self.column_kind(column) else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PredicateCapabilities::supports_nan_test(column_kind) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let predicate = self.column_ref(column)?.nan_test(is_not_nan);
         // Both native complements are unsafe under SQL three-valued logic:
         // NotNan admits NULL, while complementing the guarded NotNan truth
         // set also admits NULL. The positive predicate remains exact.
-        Ok(PredicatePlan::ExactNoComplement(predicate))
+        Ok(PredicateTranslation::ExactNoComplement(predicate))
     }
 
     fn plan_starts_with(
         &self,
         value: &RuntimePredicateScalar<'_>,
         prefix: &RuntimePredicateScalar<'_>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         let (
             RuntimePredicateScalar::Column(column),
             RuntimePredicateScalar::Value(prefix),
         ) = (value, prefix)
         else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let column = *column;
         let Some(column_kind) = self.column_kind(column) else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PredicateCapabilities::supports_starts_with(column_kind)
             || Self::value_kind(prefix) != PredicateValueKind::String
         {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
-        Ok(PredicatePlan::ExactNoComplement(
+        Ok(PredicateTranslation::ExactNoComplement(
             self.column_ref(column)?.starts_with(Self::datum(prefix)?),
         ))
     }
@@ -302,11 +302,11 @@ impl<'a> RuntimePredicateAdapter<'a> {
     fn accepted(
         capability: PredicateCapability,
         predicate: Predicate,
-    ) -> PredicatePlan<Predicate> {
+    ) -> PredicateTranslation<Predicate> {
         match capability {
-            PredicateCapability::Exact => PredicatePlan::Exact(predicate),
+            PredicateCapability::Exact => PredicateTranslation::Exact(predicate),
             PredicateCapability::Conservative => {
-                PredicatePlan::Conservative(predicate)
+                PredicateTranslation::Conservative(predicate)
             }
         }
     }
@@ -314,11 +314,13 @@ impl<'a> RuntimePredicateAdapter<'a> {
     fn accepted_without_complement(
         capability: PredicateCapability,
         predicate: Predicate,
-    ) -> PredicatePlan<Predicate> {
+    ) -> PredicateTranslation<Predicate> {
         match capability {
-            PredicateCapability::Exact => PredicatePlan::ExactNoComplement(predicate),
+            PredicateCapability::Exact => {
+                PredicateTranslation::ExactNoComplement(predicate)
+            }
             PredicateCapability::Conservative => {
-                PredicatePlan::Conservative(predicate)
+                PredicateTranslation::Conservative(predicate)
             }
         }
     }
@@ -418,34 +420,34 @@ impl<'a> RuntimePredicateAdapter<'a> {
 }
 
 impl<'predicate>
-    PredicatePlanner<RuntimePredicateScalar<'predicate>, RuntimeComparisonOperator>
+    PredicateTranslator<RuntimePredicateScalar<'predicate>, RuntimeComparisonOperator>
     for RuntimePredicateAdapter<'_>
 {
     type Predicate = Predicate;
     type Error = IcebergError;
 
-    fn always_true(&self) -> IcebergResult<PredicatePlan<Predicate>> {
-        Ok(PredicatePlan::Exact(Predicate::AlwaysTrue))
+    fn always_true(&self) -> IcebergResult<PredicateTranslation<Predicate>> {
+        Ok(PredicateTranslation::Exact(Predicate::AlwaysTrue))
     }
 
-    fn always_false(&self) -> IcebergResult<PredicatePlan<Predicate>> {
-        Ok(PredicatePlan::Exact(Predicate::AlwaysFalse))
+    fn always_false(&self) -> IcebergResult<PredicateTranslation<Predicate>> {
+        Ok(PredicateTranslation::Exact(Predicate::AlwaysFalse))
     }
 
     fn strict_true(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         let RuntimePredicateScalar::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(column_kind) = self.column_kind(*column) else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PredicateCapabilities::supports_null_test(column_kind) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
-        Ok(PredicatePlan::ExactNoComplement(
+        Ok(PredicateTranslation::ExactNoComplement(
             self.column_ref(*column)?.null_test(true),
         ))
     }
@@ -453,12 +455,14 @@ impl<'predicate>
     fn strict_false(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         let RuntimePredicateScalar::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         self.column_ref(*column)?;
-        Ok(PredicatePlan::ExactNoComplement(Predicate::AlwaysFalse))
+        Ok(PredicateTranslation::ExactNoComplement(
+            Predicate::AlwaysFalse,
+        ))
     }
 
     fn comparison(
@@ -466,7 +470,7 @@ impl<'predicate>
         operator: &RuntimeComparisonOperator,
         left: &RuntimePredicateScalar<'predicate>,
         right: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         self.plan_comparison(*operator, left, right)
     }
 
@@ -474,19 +478,19 @@ impl<'predicate>
         &self,
         kind: BooleanTestKind,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         let RuntimePredicateScalar::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(column_kind) = self.column_kind(*column) else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PredicateCapabilities::supports_boolean_test(column_kind) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         // The shared walker negates BooleanTest by flipping its semantic kind.
         // A native complement of the compiled truth set is not used.
-        Ok(PredicatePlan::ExactNoComplement(
+        Ok(PredicateTranslation::ExactNoComplement(
             self.column_ref(*column)?.boolean_test(kind),
         ))
     }
@@ -494,28 +498,28 @@ impl<'predicate>
     fn is_null(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         self.plan_null_test(value, false)
     }
 
     fn is_not_null(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         self.plan_null_test(value, true)
     }
 
     fn is_nan(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         self.plan_nan_test(value, false)
     }
 
     fn is_not_nan(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         self.plan_nan_test(value, true)
     }
 
@@ -523,7 +527,7 @@ impl<'predicate>
         &self,
         value: &RuntimePredicateScalar<'predicate>,
         prefix: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
         self.plan_starts_with(value, prefix)
     }
 
@@ -533,8 +537,8 @@ impl<'predicate>
         _operator: &RuntimeComparisonOperator,
         _value: &RuntimePredicateScalar<'predicate>,
         _set: &RuntimePredicateScalar<'predicate>,
-    ) -> IcebergResult<PredicatePlan<Predicate>> {
-        Ok(PredicatePlan::Unsupported)
+    ) -> IcebergResult<PredicateTranslation<Predicate>> {
+        Ok(PredicateTranslation::Unsupported)
     }
 
     fn conjunction(&self, predicates: Vec<Predicate>) -> Predicate {

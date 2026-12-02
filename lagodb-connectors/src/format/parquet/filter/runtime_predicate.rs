@@ -8,7 +8,7 @@
 use arrow_schema::{DataType, Schema, TimeUnit};
 use lagodb_core::datum::Decimal128Semantics;
 use lagodb_core::expr::BooleanTestKind;
-use lagodb_core::expr::pushdown::{PredicatePlan, PredicatePlanner};
+use lagodb_core::expr::pushdown::{PredicateTranslation, PredicateTranslator};
 use lagodb_core::runtime_api::{
     RuntimeComparisonOperator, RuntimeIntegerWidening, RuntimePredicateScalar,
     RuntimePredicateValue, RuntimePruningPredicate,
@@ -23,46 +23,48 @@ use super::integer::IntegerWidth;
 use super::operator::ComparisonOperator;
 use super::value::BoundValue;
 
-pub(crate) struct ParquetRuntimePlanner<'a> {
+pub(crate) struct ParquetRuntimePredicateTranslator<'a> {
     schema: &'a Schema,
 }
 
-impl<'a> ParquetRuntimePlanner<'a> {
+impl<'a> ParquetRuntimePredicateTranslator<'a> {
     pub(crate) const fn new(schema: &'a Schema) -> Self {
         Self { schema }
     }
 
-    pub(crate) fn plan(
+    pub(crate) fn translate(
         &self,
         predicate: &RuntimePruningPredicate<'_>,
-    ) -> Result<PredicatePlan<ParquetBoundPredicate>, ConnectorError> {
-        let planner = RuntimeNodePlanner {
+    ) -> Result<PredicateTranslation<ParquetBoundPredicate>, ConnectorError> {
+        let translator = RuntimeNodeTranslator {
             schema: self.schema,
         };
-        Ok(match predicate.plan_with(&planner)? {
-            PredicatePlan::Unsupported => PredicatePlan::Unsupported,
-            PredicatePlan::Partial(node) => {
-                PredicatePlan::Partial(ParquetBoundPredicate::new(node))
+        Ok(match predicate.translate_with(&translator)? {
+            PredicateTranslation::Unsupported => PredicateTranslation::Unsupported,
+            PredicateTranslation::Partial(node) => {
+                PredicateTranslation::Partial(ParquetBoundPredicate::new(node))
             }
-            PredicatePlan::Conservative(node) => {
-                PredicatePlan::Conservative(ParquetBoundPredicate::new(node))
+            PredicateTranslation::Conservative(node) => {
+                PredicateTranslation::Conservative(ParquetBoundPredicate::new(node))
             }
-            PredicatePlan::Exact(node) => {
-                PredicatePlan::Exact(ParquetBoundPredicate::new(node))
+            PredicateTranslation::Exact(node) => {
+                PredicateTranslation::Exact(ParquetBoundPredicate::new(node))
             }
-            PredicatePlan::ExactNoComplement(node) => {
-                PredicatePlan::ExactNoComplement(ParquetBoundPredicate::new(node))
+            PredicateTranslation::ExactNoComplement(node) => {
+                PredicateTranslation::ExactNoComplement(ParquetBoundPredicate::new(
+                    node,
+                ))
             }
         })
     }
 }
 
-/// The core walker's leaf planner, producing module-private bound trees.
-struct RuntimeNodePlanner<'a> {
+/// The core walker's leaf translator, producing module-private bound trees.
+struct RuntimeNodeTranslator<'a> {
     schema: &'a Schema,
 }
 
-impl<'a> RuntimeNodePlanner<'a> {
+impl<'a> RuntimeNodeTranslator<'a> {
     fn column(
         &self,
         column: usize,
@@ -81,7 +83,7 @@ impl<'a> RuntimeNodePlanner<'a> {
         operator: RuntimeComparisonOperator,
         left: &RuntimePredicateScalar<'_>,
         right: &RuntimePredicateScalar<'_>,
-    ) -> Result<PredicatePlan<BoundNode>, ConnectorError> {
+    ) -> Result<PredicateTranslation<BoundNode>, ConnectorError> {
         let (column, widening, operator, value) = match (left, right) {
             (
                 RuntimePredicateScalar::Column(column),
@@ -114,7 +116,7 @@ impl<'a> RuntimeNodePlanner<'a> {
                 ComparisonOperator::from(operator).mirrored(),
                 value,
             ),
-            _ => return Ok(PredicatePlan::Unsupported),
+            _ => return Ok(PredicateTranslation::Unsupported),
         };
         let (name, data_type) = self.column(column)?;
         let value = match (data_type, widening, value) {
@@ -182,7 +184,7 @@ impl<'a> RuntimeNodePlanner<'a> {
             ) if column_precision == precision && column_scale == scale => {
                 let Some(semantics) = Decimal128Semantics::new(*precision, *scale)
                 else {
-                    return Ok(PredicatePlan::Unsupported);
+                    return Ok(PredicateTranslation::Unsupported);
                 };
                 BoundValue::Decimal128 {
                     coefficient: *coefficient,
@@ -197,9 +199,9 @@ impl<'a> RuntimeNodePlanner<'a> {
                 None,
                 RuntimePredicateValue::Binary(value),
             ) => BoundValue::Binary(value.as_ref().into()),
-            _ => return Ok(PredicatePlan::Unsupported),
+            _ => return Ok(PredicateTranslation::Unsupported),
         };
-        Ok(PredicatePlan::Exact(BoundNode::Comparison {
+        Ok(PredicateTranslation::Exact(BoundNode::Comparison {
             operator,
             column: name.into(),
             value,
@@ -214,17 +216,19 @@ impl<'a> RuntimeNodePlanner<'a> {
         operator: ComparisonOperator,
         width: IntegerWidth,
         value: i64,
-    ) -> PredicatePlan<BoundNode> {
+    ) -> PredicateTranslation<BoundNode> {
         match width.narrow(value) {
-            Ok(value) => PredicatePlan::Exact(BoundNode::Comparison {
+            Ok(value) => PredicateTranslation::Exact(BoundNode::Comparison {
                 operator,
                 column: column.into(),
                 value,
             }),
             Err(outside) if outside.comparison_matches_non_null(operator) => {
-                PredicatePlan::ExactNoComplement(BoundNode::IsNotNull(column.into()))
+                PredicateTranslation::ExactNoComplement(BoundNode::IsNotNull(
+                    column.into(),
+                ))
             }
-            Err(_) => PredicatePlan::ExactNoComplement(BoundNode::NeverTrue),
+            Err(_) => PredicateTranslation::ExactNoComplement(BoundNode::NeverTrue),
         }
     }
 
@@ -234,14 +238,14 @@ impl<'a> RuntimeNodePlanner<'a> {
         value: &RuntimePredicateScalar<'_>,
         admits: fn(&DataType) -> bool,
         build: impl FnOnce(Box<str>) -> BoundNode,
-        accepted: fn(BoundNode) -> PredicatePlan<BoundNode>,
-    ) -> Result<PredicatePlan<BoundNode>, ConnectorError> {
+        accepted: fn(BoundNode) -> PredicateTranslation<BoundNode>,
+    ) -> Result<PredicateTranslation<BoundNode>, ConnectorError> {
         let RuntimePredicateScalar::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let (name, data_type) = self.column(*column)?;
         if !admits(data_type) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         Ok(accepted(build(name.into())))
     }
@@ -261,41 +265,41 @@ impl<'a> RuntimeNodePlanner<'a> {
 }
 
 impl<'predicate>
-    PredicatePlanner<RuntimePredicateScalar<'predicate>, RuntimeComparisonOperator>
-    for RuntimeNodePlanner<'_>
+    PredicateTranslator<RuntimePredicateScalar<'predicate>, RuntimeComparisonOperator>
+    for RuntimeNodeTranslator<'_>
 {
     type Predicate = BoundNode;
     type Error = ConnectorError;
 
-    fn always_true(&self) -> Result<PredicatePlan<BoundNode>, Self::Error> {
-        Ok(PredicatePlan::Exact(BoundNode::AlwaysTrue))
+    fn always_true(&self) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
+        Ok(PredicateTranslation::Exact(BoundNode::AlwaysTrue))
     }
 
-    fn always_false(&self) -> Result<PredicatePlan<BoundNode>, Self::Error> {
-        Ok(PredicatePlan::Exact(BoundNode::NeverTrue))
+    fn always_false(&self) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
+        Ok(PredicateTranslation::Exact(BoundNode::NeverTrue))
     }
 
     fn strict_true(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         self.column_test(
             value,
             Self::admits_null_test,
             BoundNode::IsNotNull,
-            PredicatePlan::ExactNoComplement,
+            PredicateTranslation::ExactNoComplement,
         )
     }
 
     fn strict_false(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         self.column_test(
             value,
             |_| true,
             |_| BoundNode::NeverTrue,
-            PredicatePlan::ExactNoComplement,
+            PredicateTranslation::ExactNoComplement,
         )
     }
 
@@ -304,7 +308,7 @@ impl<'predicate>
         operator: &RuntimeComparisonOperator,
         left: &RuntimePredicateScalar<'predicate>,
         right: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         self.comparison_plan(*operator, left, right)
     }
 
@@ -312,64 +316,64 @@ impl<'predicate>
         &self,
         kind: BooleanTestKind,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         // A boolean test never yields NULL, so `BoundNode::negated` flips
         // its kind as an exact complement.
         self.column_test(
             value,
             Self::admits_boolean_test,
             |column| BoundNode::BooleanTest { kind, column },
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         )
     }
 
     fn is_null(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         self.column_test(
             value,
             Self::admits_null_test,
             BoundNode::IsNull,
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         )
     }
 
     fn is_not_null(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         self.column_test(
             value,
             Self::admits_null_test,
             BoundNode::IsNotNull,
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         )
     }
 
     fn is_nan(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         // Both NaN tests exclude NULL rows, so `BoundNode::negated` swaps
         // them as exact SQL complements.
         self.column_test(
             value,
             Self::admits_nan_test,
             BoundNode::IsNan,
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         )
     }
 
     fn is_not_nan(
         &self,
         value: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         self.column_test(
             value,
             Self::admits_nan_test,
             BoundNode::IsNotNan,
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         )
     }
 
@@ -377,11 +381,11 @@ impl<'predicate>
         &self,
         value: &RuntimePredicateScalar<'predicate>,
         prefix: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
         let RuntimePredicateScalar::Value(RuntimePredicateValue::String(prefix)) =
             prefix
         else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         self.column_test(
             value,
@@ -390,7 +394,7 @@ impl<'predicate>
                 column,
                 prefix: BoundValue::String(prefix.as_ref().into()),
             },
-            PredicatePlan::ExactNoComplement,
+            PredicateTranslation::ExactNoComplement,
         )
     }
 
@@ -400,8 +404,8 @@ impl<'predicate>
         _operator: &RuntimeComparisonOperator,
         _value: &RuntimePredicateScalar<'predicate>,
         _set: &RuntimePredicateScalar<'predicate>,
-    ) -> Result<PredicatePlan<BoundNode>, Self::Error> {
-        Ok(PredicatePlan::Unsupported)
+    ) -> Result<PredicateTranslation<BoundNode>, Self::Error> {
+        Ok(PredicateTranslation::Unsupported)
     }
 
     fn conjunction(&self, children: Vec<BoundNode>) -> BoundNode {

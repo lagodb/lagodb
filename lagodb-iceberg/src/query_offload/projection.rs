@@ -8,14 +8,10 @@ use lagodb_core::handles::RelationGuard;
 use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
 use pgrx::pg_sys;
 
-use crate::scan::{
-    CountRowsRead, IcebergReadSnapshot, PreparedIcebergRead, ScanPredicates,
-    ScanSourceBinding,
-};
+use crate::error::IcebergResult;
 use crate::schema::{RelationLayout, StorageProjection};
 
-use super::error::Error;
-use super::plan::PlanError;
+use super::error::{Error, PlanError};
 
 const PROJECTION_COUNT_ROWS: i32 = 1;
 const PROJECTION_COLUMNS: i32 = 2;
@@ -81,39 +77,30 @@ impl PlanProjection {
         }
     }
 
-    pub(super) fn bind_count(
-        snapshot: IcebergReadSnapshot,
-    ) -> Result<ScanSourceBinding, Error> {
-        let read: CountRowsRead = PreparedIcebergRead::count_rows(snapshot);
-        Ok(read.bind_scan_source()?)
+    pub(super) fn count_projection(schema: Arc<IcebergSchema>) -> StorageProjection {
+        StorageProjection::empty(schema)
     }
 
-    pub(super) fn bind_columns(
+    pub(super) fn column_projection(
         attnos: &[pg_sys::AttrNumber],
-        snapshot: IcebergReadSnapshot,
+        schema: Arc<IcebergSchema>,
         layout: &RelationLayout,
-    ) -> Result<ScanSourceBinding, Error> {
-        let projection = StorageProjection::bind_relation_fields(
-            snapshot.schema().clone(),
+    ) -> IcebergResult<StorageProjection> {
+        StorageProjection::bind_relation_fields(
+            schema,
             layout,
             attnos.iter().copied(),
-        )?;
-        Ok(PreparedIcebergRead::from_projection(
-            snapshot,
-            projection,
-            ScanPredicates::unfiltered(),
         )
-        .bind_scan_source()?)
     }
 
-    pub(super) fn bind_with_layout(
+    pub(super) fn projection_with_layout(
         &self,
-        snapshot: IcebergReadSnapshot,
+        schema: Arc<IcebergSchema>,
         layout: &RelationLayout,
-    ) -> Result<ScanSourceBinding, Error> {
+    ) -> IcebergResult<StorageProjection> {
         match self {
-            Self::CountRows => Self::bind_count(snapshot),
-            Self::Columns(attnos) => Self::bind_columns(attnos, snapshot, layout),
+            Self::CountRows => Ok(Self::count_projection(schema)),
+            Self::Columns(attnos) => Self::column_projection(attnos, schema, layout),
         }
     }
 }

@@ -84,16 +84,15 @@ impl CopyTupleDestination for ParquetCopyDestination {
             )
             .into());
         }
-        let binding =
-            ParquetWriteBinding::bind(layout.columns().iter().enumerate().map(
-                |(index, column)| {
-                    (
-                        column.name(),
-                        PgType::new(column.type_oid(), column.type_mod()),
-                        index,
-                    )
-                },
-            ))?;
+        let binding = ParquetWriteBinding::bind(
+            layout.columns().iter().enumerate().map(|(index, column)| {
+                (
+                    column.name(),
+                    PgType::new(column.type_oid(), column.type_mod()),
+                    index,
+                )
+            }),
+        )?;
         let schema = Arc::clone(binding.schema());
         let buffer = binding.into_datum_buffer()?;
         let output = self

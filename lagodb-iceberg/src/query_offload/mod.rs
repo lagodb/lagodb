@@ -1,14 +1,15 @@
 //! Query-offload provider for Iceberg-backed PostgreSQL relations.
 //!
-//! This layer owns query-subtree offload, PostgreSQL AM/FDW routing, and source
-//! binding. Shared statement and worker scan mechanics live in [`crate::scan`]
-//! and do not depend on either PostgreSQL relation adapter.
+//! This layer owns query-subtree offload, PostgreSQL AM/FDW routing, source
+//! binding, and columnar Arrow stream execution. Shared snapshot definitions
+//! and task-inventory primitives live in [`crate::scan`].
 
 mod error;
 mod filter;
 mod plan;
 mod projection;
 mod provider;
+mod scan;
 mod stream;
 mod worker;
 

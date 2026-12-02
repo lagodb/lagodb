@@ -1,9 +1,15 @@
-//! Query-offload worker FileIO reopen plan around the shared task inventory.
+//! Query-offload worker source and `FileIO` reopen spec over shared task inventory.
 
+use std::mem::size_of;
+use std::sync::Arc;
+
+use arrow_schema::SchemaRef;
 use bincode::Options;
+use iceberg_lite::arrow::ArrowReaderBuilder;
 use iceberg_lite::catalog::TableIdent;
 use iceberg_lite::io::FileIO;
 use lagodb_core::handles::RelationGuard;
+use lagodb_core::runtime_api::SourceWorkId;
 use pgrx::pg_sys;
 use serde::{Deserialize, Serialize};
 
@@ -13,14 +19,27 @@ use crate::foreign_table::{
 };
 use crate::managed_table::StorageContext;
 use crate::scan::ScanError;
+use crate::scan::parallel::{GroupedTaskRanges, TaskInventory};
 
 use super::error::Error;
+use super::scan::PlannedTasks;
+use super::stream::WorkerStream;
 
-/// Little-endian length of the reopen plan that precedes the task inventory.
+/// Little-endian length of the worker header that precedes the task inventory.
 const HEADER_BYTES: usize = size_of::<u64>();
 
+struct WorkerHeaderCodec;
+
+impl WorkerHeaderCodec {
+    fn options() -> impl Options {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+    }
+}
+
 #[derive(Debug, Clone)]
-pub(super) enum ReopenPlan {
+pub(super) enum WorkerReopenSpec {
     Managed {
         relation_oid: pg_sys::Oid,
     },
@@ -33,7 +52,19 @@ pub(super) enum ReopenPlan {
 }
 
 #[derive(Serialize)]
-enum EncodedWorkerPlan<'a> {
+struct EncodedWorkerHeader<'a> {
+    reopen: EncodedWorkerReopen<'a>,
+    schema: &'a SchemaRef,
+}
+
+#[derive(Deserialize)]
+struct DecodedWorkerHeader {
+    reopen: DecodedWorkerReopen,
+    schema: SchemaRef,
+}
+
+#[derive(Serialize)]
+enum EncodedWorkerReopen<'a> {
     Managed {
         relation_oid: u32,
     },
@@ -48,7 +79,7 @@ enum EncodedWorkerPlan<'a> {
 }
 
 #[derive(Deserialize)]
-enum DecodedWorkerPlan {
+enum DecodedWorkerReopen {
     Managed {
         relation_oid: u32,
     },
@@ -62,10 +93,10 @@ enum DecodedWorkerPlan {
     },
 }
 
-impl ReopenPlan {
-    pub(super) fn encode_prefix(&self) -> Result<Vec<u8>, Error> {
-        let encoded = match self {
-            Self::Managed { relation_oid } => EncodedWorkerPlan::Managed {
+impl WorkerReopenSpec {
+    fn encode_prefix(&self, schema: &SchemaRef) -> Result<Vec<u8>, Error> {
+        let reopen = match self {
+            Self::Managed { relation_oid } => EncodedWorkerReopen::Managed {
                 relation_oid: u32::from(*relation_oid),
             },
             Self::Foreign {
@@ -75,7 +106,7 @@ impl ReopenPlan {
                 generation,
             } => {
                 let (table_uuid, schema_id) = generation.parts();
-                EncodedWorkerPlan::Foreign {
+                EncodedWorkerReopen::Foreign {
                     relation_oid: u32::from(*relation_oid),
                     effective_user_oid: u32::from(*effective_user_oid),
                     table: identity.table(),
@@ -85,10 +116,11 @@ impl ReopenPlan {
                 }
             }
         };
-        let payload = codec().serialize(&encoded)?;
+        let payload = WorkerHeaderCodec::options()
+            .serialize(&EncodedWorkerHeader { reopen, schema })?;
         let payload_len = u64::try_from(payload.len()).map_err(|_| {
-            Error::Scan(ScanError::WorkerPayload(
-                "query worker reopen plan exceeds u64".to_owned(),
+            Error::Scan(ScanError::worker_payload(
+                "query worker reopen spec exceeds u64",
             ))
         })?;
         let mut prefix = Vec::with_capacity(HEADER_BYTES + payload.len());
@@ -97,7 +129,7 @@ impl ReopenPlan {
         Ok(prefix)
     }
 
-    pub(super) fn decode(data: &[u8]) -> Result<(Self, &[u8]), Error> {
+    fn decode_prefix(data: &[u8]) -> Result<(Self, SchemaRef, &[u8]), Error> {
         let Some((header, _)) = data.split_first_chunk::<HEADER_BYTES>() else {
             return Err(Self::payload_error(
                 "query worker payload header is truncated",
@@ -105,25 +137,27 @@ impl ReopenPlan {
         };
         let encoded_len = u64::from_le_bytes(*header);
         let encoded_len = usize::try_from(encoded_len).map_err(|_| {
-            Self::payload_error("query worker reopen plan exceeds this platform")
+            Self::payload_error("query worker reopen spec exceeds this platform")
         })?;
         let inventory_offset =
             HEADER_BYTES.checked_add(encoded_len).ok_or_else(|| {
                 Self::payload_error(
-                    "query worker reopen plan length overflowed usize",
+                    "query worker reopen spec length overflowed usize",
                 )
             })?;
         let encoded = data.get(HEADER_BYTES..inventory_offset).ok_or_else(|| {
-            Self::payload_error("query worker reopen plan is truncated")
+            Self::payload_error("query worker reopen spec is truncated")
         })?;
         let inventory = data.get(inventory_offset..).ok_or_else(|| {
             Self::payload_error("query worker task inventory is missing")
         })?;
-        let plan = match codec().deserialize(encoded)? {
-            DecodedWorkerPlan::Managed { relation_oid } => Self::Managed {
+        let decoded: DecodedWorkerHeader =
+            WorkerHeaderCodec::options().deserialize(encoded)?;
+        let reopen = match decoded.reopen {
+            DecodedWorkerReopen::Managed { relation_oid } => Self::Managed {
                 relation_oid: pg_sys::Oid::from(relation_oid),
             },
-            DecodedWorkerPlan::Foreign {
+            DecodedWorkerReopen::Foreign {
                 relation_oid,
                 effective_user_oid,
                 table,
@@ -137,17 +171,18 @@ impl ReopenPlan {
                 generation: PlanSourceIdentity::from_parts(table_uuid, schema_id),
             },
         };
-        Ok((plan, inventory))
+        Ok((reopen, decoded.schema, inventory))
     }
 
-    pub(super) fn file_io(&self) -> Result<FileIO, Error> {
+    fn file_io(&self) -> Result<FileIO, Error> {
         match self {
             Self::Managed { relation_oid } => {
-                // The CustomScan executor already holds this backend's local
-                // scan-relation lock. This reopen only constructs the storage
-                // context; the returned FileIO retains no relation pointer, so
-                // dropping the guard releases its additional lock count.
-                let relation = RelationGuard::open_table(
+                // Parallel workers join the leader's lock group in
+                // `ParallelWorkerMain`, but query-offload workers do not run
+                // `ExecGetRangeTableRelation`. Acquire this worker's local
+                // `AccessShareLock` so `LockRelationOid` processes pending
+                // invalidations and retains the lock until transaction end.
+                let relation = RelationGuard::open_table_retain_lock(
                     *relation_oid,
                     pg_sys::AccessShareLock as pg_sys::LOCKMODE,
                 )?;
@@ -159,6 +194,12 @@ impl ReopenPlan {
                 identity,
                 generation,
             } => {
+                // Acquire and retain this worker's local `AccessShareLock`
+                // before reading foreign-table syscache entries.
+                let _relation = RelationGuard::open_table_retain_lock(
+                    *relation_oid,
+                    pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+                )?;
                 let resolved = ResolvedForeignTableBinding::resolve(
                     *relation_oid,
                     *effective_user_oid,
@@ -175,12 +216,60 @@ impl ReopenPlan {
     }
 
     fn payload_error(message: &'static str) -> Error {
-        Error::Scan(ScanError::WorkerPayload(message.to_owned()))
+        Error::Scan(ScanError::worker_payload(message))
     }
 }
 
-fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .reject_trailing_bytes()
+pub(super) struct WorkerSource {
+    file_io: FileIO,
+    schema: SchemaRef,
+    inventory: TaskInventory,
+}
+
+impl WorkerSource {
+    pub(super) fn encode(
+        reopen: &WorkerReopenSpec,
+        planned: &PlannedTasks,
+        grouped: GroupedTaskRanges,
+    ) -> Result<Box<[u8]>, Error> {
+        let prefix = reopen.encode_prefix(planned.schema())?;
+        Ok(TaskInventory::encode_prefixed(
+            &prefix,
+            planned.read_schema(),
+            planned.projected_field_ids(),
+            planned.tasks(),
+            grouped,
+        )?)
+    }
+
+    /// # Safety
+    ///
+    /// `data` must remain mapped and immutable until this source is released.
+    pub(super) unsafe fn decode_shared(data: &[u8]) -> Result<Self, Error> {
+        let (reopen, schema, inventory) = WorkerReopenSpec::decode_prefix(data)?;
+        let file_io = reopen.file_io()?;
+        let inventory = unsafe { TaskInventory::decode_shared(inventory) }?;
+        Ok(Self {
+            file_io,
+            schema,
+            inventory,
+        })
+    }
+
+    pub(super) fn open(
+        &self,
+        work_ids: &[SourceWorkId],
+        batch_size: usize,
+    ) -> Result<WorkerStream, Error> {
+        let mut tasks = Vec::with_capacity(work_ids.len());
+        for work_id in work_ids {
+            tasks.extend(self.inventory.group_tasks(*work_id)?);
+        }
+        let batches = ArrowReaderBuilder::new(self.file_io.clone())
+            .with_batch_size(batch_size)
+            .build()
+            .read(tasks)
+            .map_err(ScanError::from)?;
+        Ok(WorkerStream::new(Arc::clone(&self.schema), batches))
+    }
 }

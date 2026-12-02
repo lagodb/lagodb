@@ -1,18 +1,18 @@
 //! Row-location-bearing cursor for writable foreign-table target scans.
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::RecordBatch;
 use lagodb_arrow::{ArrowColumnDecoder, BoundBatch};
 use lagodb_core::fdw::{ForeignScanError, ScanSlotWriter};
 use lagodb_core::handles::ValidItemPointer;
 
 use crate::error::IcebergError;
-use crate::scan::RowLocationScanInput;
-use crate::scan::batch::{ArrowBatches, RowLocationLayout, position_unchecked};
+use crate::scan::PositionedBatches;
+use crate::scan::batch::{ArrowBatches, RowLocationLayout, RowPositions};
 use crate::write::{IcebergFileId, IcebergRowIdentity, RelationRowRegistry};
 
 struct MutationBoundBatch {
     decoded: BoundBatch,
-    positions: Int64Array,
+    positions: RowPositions,
     file_id: IcebergFileId,
 }
 
@@ -28,12 +28,12 @@ pub(super) struct ForeignMutationCursor {
 
 impl ForeignMutationCursor {
     pub(super) fn new(
-        input: RowLocationScanInput,
+        batches: PositionedBatches,
         registry: RelationRowRegistry,
     ) -> Self {
         Self {
-            source: input.source,
-            decoder: input.decoder,
+            source: batches.source,
+            decoder: batches.decoder,
             registry,
             current: None,
             row_location_layout: None,
@@ -60,8 +60,7 @@ impl ForeignMutationCursor {
                     )
                 }
                 .map_err(IcebergError::from)?;
-                let position =
-                    unsafe { position_unchecked(&bound.positions, row_index) };
+                let position = unsafe { bound.positions.get_unchecked(row_index) };
                 let identity = IcebergRowIdentity::encode(bound.file_id, position)?;
                 let valid = unsafe {
                     ValidItemPointer::new_unchecked(
@@ -89,10 +88,10 @@ impl ForeignMutationCursor {
     /// Restart over a reopened row-location scan of the same planned tasks.
     /// Registry path-to-ID mappings survive rollback for the registry's
     /// lifetime, so the last-file cache stays valid.
-    pub(super) fn reopen(&mut self, input: RowLocationScanInput) {
+    pub(super) fn reopen(&mut self, batches: PositionedBatches) {
         self.current = None;
-        self.source = input.source;
-        self.decoder = input.decoder;
+        self.source = batches.source;
+        self.decoder = batches.decoder;
         self.row_location_layout = None;
         self.row_index = 0;
     }
@@ -115,7 +114,7 @@ impl ForeignMutationCursor {
         };
         let file_id = self.register_file(locations.file_path())?;
         let positions = locations.into_positions();
-        // SAFETY: RowLocationScanInput preserves the ReadSchemaBinding pairing;
+        // SAFETY: PositionedBatches preserves the ReadSchemaBinding pairing;
         // iceberg-lite transforms file batches to that projected scan schema.
         let decoded = unsafe { self.decoder.bind_batch_unchecked(batch) };
         Ok(Some(MutationBoundBatch {

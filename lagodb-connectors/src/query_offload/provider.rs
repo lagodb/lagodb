@@ -9,7 +9,9 @@ use lagodb_arrow::scan::{
     TableScanProvider, TableScanWorkerAdapter, TableScanWorkerProvider,
     WorkerSourcePayload, WorkerStreamOptions,
 };
-use lagodb_core::expr::pushdown::PredicatePlan;
+use lagodb_core::expr::pushdown::{
+    FilterPlanningContext, FilterPushdown, PredicateTranslation,
+};
 use lagodb_core::handles::{ExecutorHandle, RelationGuard};
 use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
 use lagodb_core::query_contract::ScanCost;
@@ -19,8 +21,10 @@ use lagodb_core::runtime_api::{
 use pgrx::pg_sys;
 
 use crate::CONNECTOR_FDW_NAME;
-use crate::fdw::{LagodbConnectors, ResolvedForeignRelation};
-use crate::format::parquet::{ParquetBoundPredicate, ParquetRuntimePlanner};
+use crate::fdw::{ConnectorFilterPlanner, LagodbConnectors, ResolvedForeignRelation};
+use crate::format::parquet::{
+    ParquetBoundPredicate, ParquetRuntimePredicateTranslator,
+};
 use crate::format::{FormatKind, ParquetFormat};
 
 use super::columns::ScanColumns;
@@ -37,7 +41,7 @@ static PROVIDER: Provider = Provider;
 impl TableScanProvider for Provider {
     const ROUTES: TableScanRoutes =
         TableScanRoutes::foreign_data_wrapper(CONNECTOR_FDW_NAME);
-    type Filter = LagodbConnectors;
+    type FilterPlanner = ConnectorFilterPlanner;
     type Predicate = ParquetBoundPredicate;
     type ScanPlan = Plan;
     type BoundScan = BoundScan;
@@ -47,6 +51,14 @@ impl TableScanProvider for Provider {
 
     fn owns_foreign_server(&self, server_oid: pg_sys::Oid) -> bool {
         LagodbConnectors::owns_server(server_oid)
+    }
+
+    fn begin_filter_planning(
+        &self,
+        _scan: &ScanPlanningContext<'_>,
+        context: &FilterPlanningContext,
+    ) -> Result<Self::FilterPlanner, Self::Error> {
+        Ok(LagodbConnectors::begin_filter_planning(context)?)
     }
 
     fn plan_scan(
@@ -115,12 +127,13 @@ impl TableScanProvider for Provider {
         SchemaRef::clone(bound.schema())
     }
 
-    fn plan_predicate(
+    fn negotiate_predicate(
         &self,
         bound: &Self::BoundScan,
         predicate: &RuntimePruningPredicate<'_>,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error> {
-        Ok(ParquetRuntimePlanner::new(bound.schema()).plan(predicate)?)
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error> {
+        Ok(ParquetRuntimePredicateTranslator::new(bound.schema())
+            .translate(predicate)?)
     }
 
     fn plan_scan_tasks(

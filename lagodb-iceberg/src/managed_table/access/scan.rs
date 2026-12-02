@@ -2,13 +2,13 @@
 //!
 //! Regular scans keep two lifecycle layers:
 //!
-//! - [`PreparedRowScan`] owns the statement snapshot, projection, predicates,
+//! - [`PreparedScan`] owns the statement snapshot, projection, predicates,
 //!   decoder, and scan task cache. `scan_begin` captures metadata while the
 //!   PG snapshot is borrowed and opens the first cursor. The prepared read is
 //!   preserved across `scan_rescan`, so the visible snapshot is frozen for the
 //!   scan's duration. This matches the Read Committed contract: every
 //!   `scan_rescan` comes from the same statement that issued `scan_begin`.
-//! - [`PgRowCursor`] owns one traversal over the planned tasks;
+//! - [`SlotCursor`] owns one traversal over the planned tasks;
 //!   `scan_rescan` rebuilds only this traversal from the prepared read.
 //!
 //! ANALYZE has its own state after the shared statement metadata and decoder
@@ -24,7 +24,7 @@ use pgrx::{PgSqlErrorCode, pg_sys};
 use crate::error::IcebergError;
 use crate::managed_table::access::analyze::{AnalyzePreparation, AnalyzeScanState};
 use crate::managed_table::{IcebergTableAm, ManagedTableReadView};
-use crate::scan::{PgRowCursor, PreparedRowScan, ScanPredicates};
+use crate::scan::{PreparedScan, ScanPredicates, SlotCursor};
 use crate::schema::{IcebergTableKind, RelationLayout};
 
 use super::mutation::ManagedMutationScan;
@@ -52,8 +52,8 @@ impl ScanRelation {
 }
 
 struct RegularScanState {
-    prepared: PreparedRowScan,
-    cursor: PgRowCursor,
+    prepared: PreparedScan,
+    cursor: SlotCursor,
 }
 
 impl RegularScanState {
@@ -66,13 +66,13 @@ impl RegularScanState {
         // only owned Iceberg state; no SnapshotHandle escapes this callback.
         let snapshot = ManagedTableReadView::for_snapshot(relation.oid, snapshot)?
             .into_read_snapshot()?;
-        let mut prepared = PreparedRowScan::full(
+        let mut prepared = PreparedScan::full(
             IcebergTableKind::Managed,
             snapshot,
             ScanPredicates::unfiltered(),
             &relation.layout,
         )?;
-        let cursor = prepared.open_row_cursor()?;
+        let cursor = prepared.open_cursor()?;
         Ok(Self { prepared, cursor })
     }
 
@@ -80,7 +80,7 @@ impl RegularScanState {
         // Iceberg advertises no scan-key path. PostgreSQL remains responsible
         // for SeqScan qualification, so rescan only reopens the traversal over
         // the unchanged prepared read.
-        self.cursor = self.prepared.open_row_cursor()?;
+        self.cursor = self.prepared.open_cursor()?;
         Ok(())
     }
 
@@ -112,10 +112,8 @@ impl RegularScanState {
     }
 }
 
-// Row-producing states stay inline intentionally: boxing them would add an
-// allocation per scan and an indirection on every scan_getnextslot call merely
-// to shrink this once-per-scan state object.
-#[allow(clippy::large_enum_variant)]
+// Row-producing cursors stay inline. ManagedMutationScan keeps only its cold
+// rescan resources indirect, so scan_getnextslot adds no pointer traversal.
 enum IcebergScanState {
     Regular(RegularScanState),
     Mutation(ManagedMutationScan),
@@ -150,7 +148,7 @@ impl IcebergScanState {
         let view = ManagedTableReadView::for_active_snapshot(relation.oid)?;
         let storage_bytes = view.storage_bytes()?;
         let snapshot = view.into_read_snapshot()?;
-        let prepared = PreparedRowScan::full(
+        let prepared = PreparedScan::full(
             IcebergTableKind::Managed,
             snapshot,
             ScanPredicates::unfiltered(),

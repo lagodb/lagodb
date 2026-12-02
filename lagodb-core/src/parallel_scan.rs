@@ -124,9 +124,9 @@ impl ParallelScanCoordinator {
     /// # Safety
     ///
     /// `coordinate` must be the `shm_toc_lookup` result PostgreSQL passes to
-    /// `InitializeWorker*Scan` or `ReInitializeDSM*Scan` for a coordinate the
-    /// leader populated with [`Self::initialize`], and must remain live DSM
-    /// storage until this coordinator is detached or dropped.
+    /// `InitializeWorker*Scan` for a coordinate the leader populated with
+    /// [`Self::initialize`], and must remain live DSM storage until this
+    /// coordinator is detached or dropped.
     pub unsafe fn attach(&mut self, coordinate: *mut c_void) {
         // SAFETY: `shm_toc_lookup(..., false)` raises ERROR instead of
         // returning NULL.

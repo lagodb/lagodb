@@ -93,7 +93,7 @@ unsafe fn candidate_from_boolean<E>(
 }
 
 /// One provider-approved conservative pruning plan for a query scan.
-pub struct QueryPruningPlan<P> {
+pub struct NegotiatedPruning<P> {
     normalized: NormalizedPredicate,
     planned: P,
     costed_conjuncts: Vec<CostedConjunct>,
@@ -105,7 +105,7 @@ pub struct QueryPruningPlan<P> {
 /// statistics pruning of one conjunction apart.
 pub type CostedConjunct = (*mut pg_sys::Expr, PushdownCosting);
 
-impl<P> QueryPruningPlan<P> {
+impl<P> NegotiatedPruning<P> {
     pub fn into_parts(self) -> (NormalizedPredicate, P, Vec<CostedConjunct>) {
         (self.normalized, self.planned, self.costed_conjuncts)
     }
@@ -116,11 +116,11 @@ impl<P> QueryPruningPlan<P> {
 /// the bound-scan task cache. Query execution always retains the exact
 /// predicate, so every accepted result is conservative pruning regardless of
 /// the provider's row-filter contract.
-pub struct QueryPruningPlanner<'a> {
+pub struct QueryPruningNegotiator<'a> {
     normalizer: &'a QueryExpressionNormalizer,
 }
 
-impl<'a> QueryPruningPlanner<'a> {
+impl<'a> QueryPruningNegotiator<'a> {
     pub fn new(normalizer: &'a QueryExpressionNormalizer) -> Self {
         Self { normalizer }
     }
@@ -140,7 +140,7 @@ impl<'a> QueryPruningPlanner<'a> {
         &self,
         expression: *mut pg_sys::Node,
         planner: &mut P,
-    ) -> Result<Option<QueryPruningPlan<P::PlannedPredicate>>, P::Error> {
+    ) -> Result<Option<NegotiatedPruning<P::PlannedPredicate>>, P::Error> {
         let is_implicit_and =
             unsafe { (*expression).type_ } == pg_sys::NodeTag::T_List;
         if !is_implicit_and && unsafe { subtree_is_unsafe_to_push(expression.cast()) }
@@ -171,7 +171,7 @@ impl<'a> QueryPruningPlanner<'a> {
                             }
                         }
                     }
-                    return Ok(Some(QueryPruningPlan {
+                    return Ok(Some(NegotiatedPruning {
                         normalized,
                         planned: planned.predicate,
                         costed_conjuncts,
@@ -235,7 +235,7 @@ impl<'a> QueryPruningPlanner<'a> {
             }
             FilterPlan::Partial(_) | FilterPlan::Unsupported => return Ok(None),
         };
-        Ok(Some(QueryPruningPlan {
+        Ok(Some(NegotiatedPruning {
             normalized: candidate.filter,
             planned,
             costed_conjuncts,

@@ -10,7 +10,7 @@ use lagodb_arrow::scan::{
     TableScanProvider, TableScanWorkerAdapter, TableScanWorkerProvider,
     WorkerSourcePayload, WorkerStreamOptions,
 };
-use lagodb_core::expr::pushdown::{FilterPlanningContext, PredicatePlan};
+use lagodb_core::expr::pushdown::{FilterPlanningContext, PredicateTranslation};
 use lagodb_core::fdw::{FdwScan, ForeignDataWrapper};
 use lagodb_core::handles::{ExecutorHandle, RelationGuard};
 use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
@@ -25,17 +25,16 @@ use crate::foreign_table::{
     ForeignPlanningSource, ForeignSchemaBinding, LagodbIceberg, PlanSourceIdentity,
 };
 use crate::managed_table::{ICEBERG_AM_NAME, ManagedTableReadView};
-use crate::scan::columnar::PlannedScan as PlannedQueryScan;
-use crate::scan::parallel::WorkerSource;
 use crate::scan::{ScanError, ScanVolume};
 use crate::schema::StorageProjection;
 
 use super::error::Error;
-use super::filter::{Filter, FilterPlanner};
-use super::plan::{BoundScan, Plan};
+use super::filter::QueryFilterPlanner;
+use super::plan::{BoundScan, ScanPlan};
 use super::projection::PlanProjection;
-use super::stream::{Stream as QueryStream, WorkerStream};
-use super::worker::ReopenPlan;
+use super::scan::PlannedTasks;
+use super::stream::{ScanStream, WorkerStream};
+use super::worker::WorkerSource;
 
 pub(super) struct Provider;
 
@@ -88,12 +87,12 @@ impl TableScanProvider for Provider {
             ICEBERG_AM_NAME,
             LagodbIceberg::NAME,
         );
-    type Filter = Filter;
+    type FilterPlanner = QueryFilterPlanner;
     type Predicate = Predicate;
-    type ScanPlan = Plan;
+    type ScanPlan = ScanPlan;
     type BoundScan = BoundScan;
-    type PlannedTasks = PlannedQueryScan;
-    type Stream = QueryStream;
+    type PlannedTasks = PlannedTasks;
+    type Stream = ScanStream;
     type Error = Error;
 
     fn owns_foreign_server(&self, server_oid: pg_sys::Oid) -> bool {
@@ -104,12 +103,13 @@ impl TableScanProvider for Provider {
         &self,
         scan: &ScanPlanningContext<'_>,
         context: &FilterPlanningContext,
-    ) -> Result<FilterPlanner, Self::Error> {
+    ) -> Result<QueryFilterPlanner, Self::Error> {
         match scan.relation_kind() {
-            pg_sys::RELKIND_RELATION => FilterPlanner::managed(context),
-            pg_sys::RELKIND_FOREIGN_TABLE => {
-                FilterPlanner::foreign(context, self.foreign_planning_source(scan))
-            }
+            pg_sys::RELKIND_RELATION => QueryFilterPlanner::managed(context),
+            pg_sys::RELKIND_FOREIGN_TABLE => QueryFilterPlanner::foreign(
+                context,
+                self.foreign_planning_source(scan),
+            ),
             _ => Err(IcebergError::InvariantViolated(
                 "query filter planning received a non-table relation",
             )
@@ -133,7 +133,10 @@ impl TableScanProvider for Provider {
                             ManagedTableReadView::load(context.relation_oid())?;
                         Ok(Arc::clone(view.schema()))
                     })?;
-                (Plan::managed(context.relation_oid(), projection), schema)
+                (
+                    ScanPlan::managed(context.relation_oid(), projection),
+                    schema,
+                )
             }
             pg_sys::RELKIND_FOREIGN_TABLE => {
                 let source = self.foreign_planning_source(context);
@@ -173,7 +176,7 @@ impl TableScanProvider for Provider {
                     }
                 };
                 (
-                    Plan::foreign(
+                    ScanPlan::foreign(
                         context.relation_oid(),
                         context.check_as_user_id(),
                         source.identity().clone(),
@@ -205,7 +208,7 @@ impl TableScanProvider for Provider {
         &self,
         reader: &mut PlanDataReader<'_>,
     ) -> Result<Self::ScanPlan, Self::Error> {
-        Plan::decode(reader)
+        ScanPlan::decode(reader)
     }
 
     fn bind_scan(
@@ -220,12 +223,12 @@ impl TableScanProvider for Provider {
         bound.scan.schema()
     }
 
-    fn plan_predicate(
+    fn negotiate_predicate(
         &self,
         bound: &Self::BoundScan,
         predicate: &RuntimePruningPredicate<'_>,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error> {
-        Ok(bound.scan.plan_predicate(predicate)?)
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error> {
+        Ok(bound.scan.negotiate_predicate(predicate)?)
     }
 
     fn plan_scan_tasks(
@@ -265,9 +268,7 @@ impl TableScanProvider for Provider {
                     value: options.maximum_batch_rows(),
                 }
             })?;
-        Ok(QueryStream::new(
-            bound.scan.open_stream(planned, batch_size, options)?,
-        ))
+        ScanStream::open(&bound.scan, planned, batch_size, options)
     }
 }
 
@@ -285,19 +286,13 @@ impl TableScanWorkerProvider for Provider {
         };
         let grouped = bound.scan.task_grouping()?.group(planned.tasks())?;
         let work_count = u32::try_from(grouped.group_count()).map_err(|_| {
-            ScanError::WorkerPayload("worker group count exceeds u32".to_owned())
+            ScanError::worker_payload("worker group count exceeds u32")
         })?;
         let mut task_metrics = planned.metrics();
         task_metrics.planned_tasks = grouped.range_count() as u64;
-        let prefix = worker.encode_prefix()?;
-        let bytes = WorkerSource::encode_prefixed(
-            &prefix,
-            planned.schema(),
-            planned.tasks(),
-            grouped,
-        )?;
+        let bytes = WorkerSource::encode(worker, planned, grouped)?;
         let payload = WorkerSourcePayload::new(bytes, work_count, task_metrics)
-            .map_err(|message| ScanError::WorkerPayload(message.to_owned()))?;
+            .map_err(ScanError::worker_payload)?;
         Ok(ScanSupport::Planned(payload))
     }
 
@@ -305,9 +300,7 @@ impl TableScanWorkerProvider for Provider {
         &self,
         payload: &[u8],
     ) -> Result<Self::WorkerSource, Self::Error> {
-        let (plan, inventory) = ReopenPlan::decode(payload)?;
-        let file_io = plan.file_io()?;
-        Ok(unsafe { WorkerSource::decode_shared(inventory, file_io) }?)
+        unsafe { WorkerSource::decode_shared(payload) }
     }
 
     fn open_worker_stream(
@@ -322,7 +315,7 @@ impl TableScanWorkerProvider for Provider {
                     value: options.maximum_batch_rows(),
                 }
             })?;
-        Ok(WorkerStream::new(source.open(work_ids, batch_size)?))
+        source.open(work_ids, batch_size)
     }
 }
 

@@ -172,9 +172,7 @@ impl TaskGrouping {
         let mut ranges = Vec::new();
         self.for_each_range(tasks, |task, range| {
             let range_id = u32::try_from(ranges.len()).map_err(|_| {
-                ScanError::WorkerPayload(
-                    "Iceberg range inventory exceeds u32".to_owned(),
-                )
+                ScanError::worker_payload("Iceberg range inventory exceeds u32")
             })?;
             let weight = self.range_weight(task, range.length);
             ranges.push(range);
@@ -198,9 +196,7 @@ impl TaskGrouping {
     ) -> Result<(), ScanError> {
         for (file_id, task) in tasks.iter().enumerate() {
             let file_id = u32::try_from(file_id).map_err(|_| {
-                ScanError::WorkerPayload(
-                    "Iceberg file inventory exceeds u32".to_owned(),
-                )
+                ScanError::worker_payload("Iceberg file inventory exceeds u32")
             })?;
             let effective_length = if task.length == 0 {
                 task.file_size_in_bytes
@@ -234,9 +230,7 @@ impl TaskGrouping {
             // recorded offsets emit row-group-aligned ranges before bin packing,
             // keeping fixed-size slicing as the fallback when offsets are absent.
             let end = task.start.checked_add(effective_length).ok_or_else(|| {
-                ScanError::WorkerPayload(
-                    "file task byte range overflows u64".to_owned(),
-                )
+                ScanError::worker_payload("file task byte range overflows u64")
             })?;
             let mut start = task.start;
             while start < end {

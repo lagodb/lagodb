@@ -11,7 +11,7 @@ use super::{
     IcebergModifyQueryState, IcebergModifyScanContext, ManagedMutationCursor,
 };
 use crate::managed_table::ManagedResult;
-use crate::scan::{PreparedRowScan, ReaderPredicate};
+use crate::scan::{PreparedScan, ReaderPredicate};
 use crate::write::PlannedMutationTasks;
 
 /// Prepared read and task inventory for one managed-table mutation scan.
@@ -20,19 +20,18 @@ use crate::write::PlannedMutationTasks;
 /// mutation lifecycle because final row-delete processing needs the same task
 /// metadata after the scan cursor has been opened.
 pub(crate) struct PreparedManagedMutationScan {
-    prepared: PreparedRowScan,
+    prepared: PreparedScan,
     tasks: Rc<PlannedMutationTasks>,
     conflict_filter: Predicate,
 }
 
 impl PreparedManagedMutationScan {
     pub(crate) fn prepare(
-        prepared: PreparedRowScan,
+        prepared: PreparedScan,
         conflict_filter: Predicate,
     ) -> ManagedResult<Self> {
-        let tasks = Rc::new(PlannedMutationTasks::new(
-            prepared.plan_row_location_tasks()?,
-        ));
+        let tasks =
+            Rc::new(PlannedMutationTasks::new(prepared.plan_positioned_tasks()?));
         Ok(Self {
             prepared,
             tasks,
@@ -57,10 +56,10 @@ impl PreparedManagedMutationScan {
         binding: ModifyScanBinding<IcebergModifyQueryState>,
         table_oid: pg_sys::Oid,
     ) -> ManagedResult<ManagedMutationCursor> {
-        let input = self
+        let batches = self
             .prepared
-            .open_row_location_scan(self.tasks.shared_tasks())?;
-        Ok(ManagedMutationCursor::new(input, binding, table_oid))
+            .open_positioned_batches(self.tasks.shared_tasks())?;
+        Ok(ManagedMutationCursor::new(batches, binding, table_oid))
     }
 }
 
@@ -68,6 +67,11 @@ impl PreparedManagedMutationScan {
 /// The cursor closes before the prepared read and its immutable task inventory.
 pub(crate) struct ManagedMutationScan {
     cursor: ManagedMutationCursor,
+    resources: Box<ManagedMutationResources>,
+}
+
+/// Cold resources retained to reopen a managed mutation cursor on rescan.
+struct ManagedMutationResources {
     prepared: PreparedManagedMutationScan,
     binding: ModifyScanBinding<IcebergModifyQueryState>,
     relation_oid: pg_sys::Oid,
@@ -84,9 +88,11 @@ impl ManagedMutationScan {
         let cursor = prepared.open_cursor(binding.clone(), relation_oid)?;
         Ok(Self {
             cursor,
-            prepared,
-            binding,
-            relation_oid,
+            resources: Box::new(ManagedMutationResources {
+                prepared,
+                binding,
+                relation_oid,
+            }),
         })
     }
 
@@ -95,11 +101,12 @@ impl ManagedMutationScan {
         replacement: Option<ReaderPredicate>,
     ) -> ManagedResult<()> {
         if let Some(predicate) = replacement {
-            self.prepared.rebind_reader_filter(predicate);
+            self.resources.prepared.rebind_reader_filter(predicate);
         }
-        self.cursor = self
-            .prepared
-            .open_cursor(self.binding.clone(), self.relation_oid)?;
+        self.cursor = self.resources.prepared.open_cursor(
+            self.resources.binding.clone(),
+            self.resources.relation_oid,
+        )?;
         Ok(())
     }
 

@@ -4,20 +4,20 @@ use lagodb_core::fdw::{ForeignScanError, ScanSlotWriter};
 
 use super::super::ForeignMutationScan;
 use super::super::cursor::ForeignMutationCursor;
-use crate::scan::{PreparedRowScan, ReaderPredicate};
+use crate::scan::{PreparedScan, ReaderPredicate};
 use crate::write::RelationRowRegistry;
 
 /// Begun target scan whose tasks are planned. BeginForeignModify reads its
 /// context before Start opens the cursor with the first dynamic predicates.
 pub(super) struct PreparedMutationScan {
-    prepared: PreparedRowScan,
+    prepared: PreparedScan,
     registry: RelationRowRegistry,
     context: ForeignMutationScan,
 }
 
 impl PreparedMutationScan {
     pub(super) fn new(
-        prepared: PreparedRowScan,
+        prepared: PreparedScan,
         registry: RelationRowRegistry,
         context: ForeignMutationScan,
     ) -> Self {
@@ -43,7 +43,7 @@ impl PreparedMutationScan {
         } = self;
         prepared.rebind_reader_filter(predicate);
         let cursor = ForeignMutationCursor::new(
-            context.open_row_location_scan(&prepared)?,
+            context.open_positioned_batches(&prepared)?,
             registry,
         );
         Ok(MutationTargetScan {
@@ -57,7 +57,7 @@ impl PreparedMutationScan {
 /// Started target scan producing rows with their Iceberg row identity.
 pub(super) struct MutationTargetScan {
     cursor: ForeignMutationCursor,
-    prepared: PreparedRowScan,
+    prepared: PreparedScan,
     context: ForeignMutationScan,
 }
 
@@ -78,7 +78,7 @@ impl MutationTargetScan {
             self.prepared.rebind_reader_filter(predicate);
         }
         self.cursor
-            .reopen(self.context.open_row_location_scan(&self.prepared)?);
+            .reopen(self.context.open_positioned_batches(&self.prepared)?);
         Ok(())
     }
 }

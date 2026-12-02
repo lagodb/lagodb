@@ -15,7 +15,7 @@ use crate::foreign_table::{
 };
 use crate::predicate::IcebergBoundPredicate;
 use crate::scan::{
-    IcebergReadSnapshot, PreparedRowScan, ReaderPredicate, ScanPredicates,
+    IcebergReadSnapshot, PreparedScan, ReaderPredicate, ScanPredicates,
     StablePruningPredicate,
 };
 use crate::schema::{
@@ -70,7 +70,7 @@ impl IcebergFdwScanState {
         let layout = binding.into_relation_layout();
         let workers_allowed = read.worker_reconstructible();
         let (snapshot, _generation) = read.into_parts();
-        let prepared = Self::prepare_rows(context, snapshot, &layout)?;
+        let prepared = Self::prepare_scan(context, snapshot, &layout)?;
         Ok(if context.parallel_aware {
             ScanExecutionState::PostgresParallelScan(PostgresParallelScan::new(
                 prepared,
@@ -94,12 +94,12 @@ impl IcebergFdwScanState {
         binding.validate_write(view.metadata().current_schema())?;
         let layout = binding.into_relation_layout();
         let (key, table, delta) = view.into_parts();
-        let prepared = Self::prepare_rows(
+        let prepared = Self::prepare_scan(
             context,
             IcebergReadSnapshot::new(table.clone(), delta),
             &layout,
         )?;
-        let tasks = prepared.plan_row_location_tasks()?;
+        let tasks = prepared.plan_positioned_tasks()?;
         let registry = ForeignTransaction::row_registry(&key)?;
         let mutation = ForeignMutationScan::new(
             context.private_data.identity().clone(),
@@ -116,11 +116,11 @@ impl IcebergFdwScanState {
 
     /// Bind this scan's output projection and statement-stable predicates to
     /// the read snapshot. Start installs the complete reader predicate.
-    fn prepare_rows(
+    fn prepare_scan(
         context: &BeginForeignScanContext<'_, LagodbIceberg>,
         snapshot: IcebergReadSnapshot,
         layout: &RelationLayout,
-    ) -> Result<PreparedRowScan, ForeignScanError> {
+    ) -> Result<PreparedScan, ForeignScanError> {
         let projection = SlotProjection::from_outputs(
             context
                 .output_layout
@@ -139,7 +139,7 @@ impl IcebergFdwScanState {
                 context.filters.rescan_stable(),
             )),
         );
-        Ok(PreparedRowScan::projected(
+        Ok(PreparedScan::projected(
             IcebergTableKind::Foreign,
             snapshot,
             projection,

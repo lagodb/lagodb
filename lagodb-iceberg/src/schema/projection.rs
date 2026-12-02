@@ -1,5 +1,6 @@
 //! PostgreSQL slot projections and Iceberg storage-field projections.
 
+use std::ptr;
 use std::sync::Arc;
 
 use arrow_schema::Schema as ArrowSchema;
@@ -117,8 +118,31 @@ impl StorageProjection {
         Ok(ArrowSchema::new(fields))
     }
 
-    pub(crate) fn shared_schema(&self) -> Arc<IcebergSchema> {
-        Arc::clone(&self.schema)
+    /// Whether `(schema, field_ids)` produces the exact same projected Arrow
+    /// field contract (order, names, types, nested structures, and nullability)
+    /// as `self`, ignoring unprojected columns, schema IDs, and identifier IDs.
+    pub(crate) fn matches_projected_fields(
+        &self,
+        schema: &IcebergSchema,
+        field_ids: &[i32],
+    ) -> IcebergResult<bool> {
+        if self.field_ids.len() != field_ids.len() {
+            return Ok(false);
+        }
+        for (&left_id, &right_id) in self.field_ids.iter().zip(field_ids) {
+            let left = self.schema.require_field_by_id(left_id)?;
+            let right = schema.require_field_by_id(right_id)?;
+            if !ptr::eq(left, right)
+                && left.to_projection_field()? != right.to_projection_field()?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn schema(&self) -> &Arc<IcebergSchema> {
+        &self.schema
     }
 
     pub(crate) fn field_ids(&self) -> &[i32] {

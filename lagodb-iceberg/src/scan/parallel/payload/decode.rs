@@ -1,33 +1,29 @@
+use core::slice;
 use std::mem::size_of;
 use std::ptr::NonNull;
 
-use arrow_schema::SchemaRef;
 use bincode::Options;
 use iceberg_lite::scan::FileScanTask;
+use iceberg_lite::spec::SchemaRef as IcebergSchemaRef;
 use serde::de::DeserializeOwned;
 
 use super::{
-    TaskRange, WorkerFileRecord, WorkerTaskMetadata, WorkerTaskMetadataCodec, codec,
+    PayloadCodec, TaskFileRecord, TaskInventoryMetadata, TaskInventoryMetadataCodec,
+    TaskRange,
 };
 use crate::scan::ScanError;
 
-mod encode;
-
-pub(super) use encode::FlatPayloadEncoder;
-
 // Fixed header field offsets, relative to the start of the inventory.
-const SCHEMA_DESCRIPTOR: usize = 0;
-const METADATA_COUNT: usize = 16;
-const GROUP_COUNT: usize = 20;
-const METADATA_DIRECTORY: usize = 24;
-const FILES_DIRECTORY: usize = 32;
-const RANGES_DIRECTORY: usize = 40;
-const GROUPS_DIRECTORY: usize = 48;
-const HEADER_BYTES: usize = 56;
-const DESCRIPTOR_BYTES: usize = 16;
-const RANGE_BYTES: usize = 32;
+pub(super) const METADATA_DESCRIPTOR: usize = 0;
+pub(super) const GROUP_COUNT: usize = 16;
+pub(super) const FILES_DIRECTORY: usize = 24;
+pub(super) const RANGES_DIRECTORY: usize = 32;
+pub(super) const GROUPS_DIRECTORY: usize = 40;
+pub(super) const HEADER_BYTES: usize = 48;
+pub(super) const DESCRIPTOR_BYTES: usize = 16;
+pub(super) const RANGE_BYTES: usize = 32;
 const RECORD_COUNT_PRESENT: u32 = 1;
-const SPLIT: u32 = 2;
+pub(super) const SPLIT: u32 = 2;
 
 struct InventoryStorage {
     data: NonNull<u8>,
@@ -35,7 +31,7 @@ struct InventoryStorage {
 }
 
 // SAFETY: this view is created only for a DSM range whose owner remains
-// attached until the worker source is released, as required by the decode
+// attached until the task inventory is released, as required by the decode
 // contract. The bytes are immutable after worker activation.
 unsafe impl Send for InventoryStorage {}
 // SAFETY: no method mutates the backing bytes, and all decoded values are owned.
@@ -44,24 +40,22 @@ unsafe impl Sync for InventoryStorage {}
 impl InventoryStorage {
     fn as_slice(&self) -> &[u8] {
         // SAFETY: construction copies the pointer and length of a live slice,
-        // and the worker-source lifecycle keeps that DSM range mapped and
-        // immutable for `self`.
-        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.len) }
+        // and the owner lifecycle keeps that DSM range mapped and immutable
+        // for `self`.
+        unsafe { slice::from_raw_parts(self.data.as_ptr(), self.len) }
     }
 }
 
 #[derive(Clone, Copy)]
-struct PayloadLayout {
-    metadata_count: usize,
+pub(super) struct PayloadLayout {
     group_count: usize,
-    metadata_directory: usize,
     files_directory: usize,
     ranges: usize,
     groups_directory: usize,
 }
 
 impl PayloadLayout {
-    fn section_end(
+    pub(super) fn section_end(
         start: usize,
         count: usize,
         width: usize,
@@ -70,19 +64,17 @@ impl PayloadLayout {
             .checked_mul(width)
             .and_then(|bytes| start.checked_add(bytes))
             .ok_or_else(|| {
-                ScanError::WorkerPayload(
-                    "Iceberg worker inventory layout overflowed usize".to_owned(),
+                ScanError::worker_payload(
+                    "Iceberg worker inventory layout overflowed usize",
                 )
             })
     }
 }
 
-pub(in super::super) struct DecodedTaskInventory {
-    pub(in super::super) schema: SchemaRef,
-    metadata: Box<[WorkerTaskMetadata]>,
+pub(in crate::scan::parallel) struct DecodedTaskInventory {
+    metadata: TaskInventoryMetadata,
     storage: InventoryStorage,
     layout: PayloadLayout,
-    consumed_groups: Box<[bool]>,
 }
 
 impl DecodedTaskInventory {
@@ -99,45 +91,43 @@ impl DecodedTaskInventory {
     fn decode_storage(storage: InventoryStorage) -> Result<Self, ScanError> {
         let view = PayloadView::new(storage.as_slice());
         let layout = view.layout()?;
-        let schema: SchemaRef = view.decode_binary(view.schema_descriptor()?)?;
-        let metadata = (0..layout.metadata_count)
-            .map(|index| {
-                view.decode_metadata(
-                    view.descriptor(layout.metadata_directory, index)?,
-                )
-            })
-            .collect::<Result<Vec<WorkerTaskMetadata>, _>>()?
-            .into_boxed_slice();
+        let metadata = view.decode_metadata(view.metadata_descriptor()?)?;
         Ok(Self {
-            schema,
             metadata,
             storage,
             layout,
-            consumed_groups: vec![false; layout.group_count].into_boxed_slice(),
         })
     }
 
-    pub(in super::super) fn take_tasks(
-        &mut self,
+    pub(in crate::scan::parallel) fn schema(&self) -> &IcebergSchemaRef {
+        &self.metadata.schema
+    }
+
+    pub(in crate::scan::parallel) fn project_field_ids(&self) -> &[i32] {
+        &self.metadata.project_field_ids
+    }
+
+    pub(in crate::scan::parallel) fn group_tasks(
+        &self,
         work_id: u32,
     ) -> Result<Vec<FileScanTask>, ScanError> {
-        if std::mem::replace(&mut self.consumed_groups[work_id as usize], true) {
-            return Err(ScanError::WorkerPayload(format!(
-                "work id {work_id} was already consumed"
+        let group_index = work_id as usize;
+        if group_index >= self.layout.group_count {
+            return Err(ScanError::worker_payload(format!(
+                "work id {work_id} is outside {} groups",
+                self.layout.group_count,
             )));
         }
         let view = PayloadView::new(self.storage.as_slice());
-        let group =
-            view.descriptor(self.layout.groups_directory, work_id as usize)?;
+        let group = view.descriptor(self.layout.groups_directory, group_index)?;
         let range_ids = view.range_ids(group)?;
         let mut tasks = Vec::with_capacity(range_ids.len());
         for range_id in range_ids {
             let range = view.range(self.layout, range_id as usize)?;
-            let file: WorkerFileRecord = view.decode_binary(
+            let file: TaskFileRecord = view.decode_binary(
                 view.descriptor(self.layout.files_directory, range.file_id as usize)?,
             )?;
-            let metadata = &self.metadata[file.metadata_id as usize];
-            tasks.push(file.into_task(range, metadata));
+            tasks.push(file.into_task(range, &self.metadata));
         }
         Ok(tasks)
     }
@@ -154,17 +144,15 @@ impl<'a> PayloadView<'a> {
 
     fn layout(&self) -> Result<PayloadLayout, ScanError> {
         Ok(PayloadLayout {
-            metadata_count: self.count(METADATA_COUNT)?,
             group_count: self.count(GROUP_COUNT)?,
-            metadata_directory: self.offset(METADATA_DIRECTORY)?,
             files_directory: self.offset(FILES_DIRECTORY)?,
             ranges: self.offset(RANGES_DIRECTORY)?,
             groups_directory: self.offset(GROUPS_DIRECTORY)?,
         })
     }
 
-    fn schema_descriptor(&self) -> Result<(usize, usize), ScanError> {
-        self.descriptor(SCHEMA_DESCRIPTOR, 0)
+    fn metadata_descriptor(&self) -> Result<(usize, usize), ScanError> {
+        self.descriptor(METADATA_DESCRIPTOR, 0)
     }
 
     fn descriptor(
@@ -176,8 +164,8 @@ impl<'a> PayloadView<'a> {
             .checked_mul(DESCRIPTOR_BYTES)
             .and_then(|offset| directory.checked_add(offset))
             .ok_or_else(|| {
-                ScanError::WorkerPayload(
-                    "Iceberg worker descriptor offset overflowed usize".to_owned(),
+                ScanError::worker_payload(
+                    "Iceberg worker descriptor offset overflowed usize",
                 )
             })?;
         Ok((self.offset(offset)?, self.offset(offset + 8)?))
@@ -217,7 +205,7 @@ impl<'a> PayloadView<'a> {
         &self,
         descriptor: (usize, usize),
     ) -> Result<T, ScanError> {
-        codec()
+        PayloadCodec::options()
             .deserialize(self.slice(descriptor)?)
             .map_err(ScanError::from)
     }
@@ -225,20 +213,16 @@ impl<'a> PayloadView<'a> {
     fn decode_metadata(
         &self,
         descriptor: (usize, usize),
-    ) -> Result<WorkerTaskMetadata, ScanError> {
-        WorkerTaskMetadataCodec::decode(self.slice(descriptor)?)
+    ) -> Result<TaskInventoryMetadata, ScanError> {
+        TaskInventoryMetadataCodec::decode(self.slice(descriptor)?)
     }
 
     fn slice(&self, (offset, len): (usize, usize)) -> Result<&'a [u8], ScanError> {
         let end = offset.checked_add(len).ok_or_else(|| {
-            ScanError::WorkerPayload(
-                "Iceberg worker blob extent overflowed usize".to_owned(),
-            )
+            ScanError::worker_payload("Iceberg worker blob extent overflowed usize")
         })?;
         self.bytes.get(offset..end).ok_or_else(|| {
-            ScanError::WorkerPayload(
-                "Iceberg worker blob lies outside its payload".to_owned(),
-            )
+            ScanError::worker_payload("Iceberg worker blob lies outside its payload")
         })
     }
 
@@ -248,17 +232,13 @@ impl<'a> PayloadView<'a> {
 
     fn offset(&self, offset: usize) -> Result<usize, ScanError> {
         usize::try_from(self.u64(offset)?).map_err(|_| {
-            ScanError::WorkerPayload(
-                "Iceberg worker offset exceeds this platform".to_owned(),
-            )
+            ScanError::worker_payload("Iceberg worker offset exceeds this platform")
         })
     }
 
     fn u32(&self, offset: usize) -> Result<u32, ScanError> {
         let bytes = self.bytes.get(offset..offset + 4).ok_or_else(|| {
-            ScanError::WorkerPayload(
-                "Iceberg worker inventory is truncated".to_owned(),
-            )
+            ScanError::worker_payload("Iceberg worker inventory is truncated")
         })?;
         Ok(u32::from_le_bytes(
             bytes.try_into().expect("four-byte slice"),
@@ -267,9 +247,7 @@ impl<'a> PayloadView<'a> {
 
     fn u64(&self, offset: usize) -> Result<u64, ScanError> {
         let bytes = self.bytes.get(offset..offset + 8).ok_or_else(|| {
-            ScanError::WorkerPayload(
-                "Iceberg worker inventory is truncated".to_owned(),
-            )
+            ScanError::worker_payload("Iceberg worker inventory is truncated")
         })?;
         Ok(u64::from_le_bytes(
             bytes.try_into().expect("eight-byte slice"),

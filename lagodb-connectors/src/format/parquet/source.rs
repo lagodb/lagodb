@@ -239,8 +239,7 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
             )
             .into());
         }
-        self.reader =
-            self.build_reader(builder, binding.binding.roots(), range)?;
+        self.reader = self.build_reader(builder, binding.binding.roots(), range)?;
         Ok(true)
     }
 

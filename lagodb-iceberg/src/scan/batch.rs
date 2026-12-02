@@ -135,15 +135,32 @@ impl RowLocationLayout {
 
         Ok(Some(BoundRowLocations {
             file_path: file_values.value(file_value_index),
-            positions: positions.clone(),
+            positions: RowPositions(positions.clone()),
         }))
+    }
+}
+
+/// Validated `_pos` column bound from a single-file Iceberg reader batch.
+pub(crate) struct RowPositions(Int64Array);
+
+impl RowPositions {
+    /// Read a non-null, non-negative position produced by Iceberg's row-number
+    /// reader.
+    ///
+    /// # Safety
+    ///
+    /// `row` must be within this batch's row count.
+    #[inline]
+    pub(crate) unsafe fn get_unchecked(&self, row: usize) -> u64 {
+        let position = unsafe { self.0.value_unchecked(row) };
+        position as u64
     }
 }
 
 /// Typed row-location columns for one non-empty, single-file reader batch.
 pub(crate) struct BoundRowLocations<'a> {
     file_path: &'a str,
-    positions: Int64Array,
+    positions: RowPositions,
 }
 
 impl BoundRowLocations<'_> {
@@ -151,22 +168,9 @@ impl BoundRowLocations<'_> {
         self.file_path
     }
 
-    pub(crate) fn into_positions(self) -> Int64Array {
+    pub(crate) fn into_positions(self) -> RowPositions {
         self.positions
     }
-}
-
-/// Read a non-null, non-negative position produced by Iceberg's row-number
-/// reader.
-///
-/// # Safety
-///
-/// `row` must be within `positions`. The array must be the `_pos` column bound
-/// by `RowLocationLayout`.
-#[inline]
-pub(crate) unsafe fn position_unchecked(positions: &Int64Array, row: usize) -> u64 {
-    let position = unsafe { positions.value_unchecked(row) };
-    position as u64
 }
 
 #[cfg(test)]
@@ -217,7 +221,8 @@ mod tests {
 
         assert_eq!(locations.file_path(), "data.parquet");
         let positions = locations.into_positions();
-        assert_eq!(positions.values(), &[0, 1, 2]);
+        assert_eq!(positions.0.values(), &[0, 1, 2]);
+        assert_eq!(unsafe { positions.get_unchecked(2) }, 2);
     }
 
     #[test]

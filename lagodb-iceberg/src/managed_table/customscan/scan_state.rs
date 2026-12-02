@@ -10,7 +10,7 @@ use crate::managed_table::access::mutation::{
 };
 use crate::predicate::IcebergBoundPredicate;
 use crate::scan::{
-    PreparedRowScan, ReaderPredicate, ScanPredicates, StablePruningPredicate,
+    PreparedScan, ReaderPredicate, ScanPredicates, StablePruningPredicate,
 };
 use crate::schema::{IcebergTableKind, RelationLayout};
 use iceberg_lite::expr::Predicate;
@@ -36,7 +36,7 @@ pub(crate) struct IcebergScanState {
 /// PostgreSQL makes externally visible. Begin constructs the first state; Start
 /// and the outer ModifyTable binding consume a state and return its successor.
 enum ScanExecutionState {
-    SerialAwaitingStart(PreparedRowScan),
+    SerialAwaitingStart(PreparedScan),
     SerialScan(SerialScan),
     /// Spans Start: Gather initializes DSM before the leader runs its subplan,
     /// reinitializes it after a rescan whether or not the leader started, and
@@ -80,13 +80,13 @@ impl IcebergScanState {
         );
 
         let prepared = match projection {
-            None => PreparedRowScan::full(
+            None => PreparedScan::full(
                 IcebergTableKind::Managed,
                 snapshot,
                 predicates,
                 &layout,
             )?,
-            Some(projection) => PreparedRowScan::projected(
+            Some(projection) => PreparedScan::projected(
                 IcebergTableKind::Managed,
                 snapshot,
                 projection,
@@ -262,11 +262,8 @@ impl IcebergScanState {
         unsafe { self.postgres_parallel_mut().initialize_dsm(coordinate) }
     }
 
-    pub(super) unsafe fn reinitialize_dsm(
-        &mut self,
-        coordinate: *mut c_void,
-    ) -> Result<(), CustomScanError> {
-        unsafe { self.postgres_parallel_mut().reinitialize_dsm(coordinate) }
+    pub(super) fn reinitialize_dsm(&mut self) -> Result<(), CustomScanError> {
+        self.postgres_parallel_mut().reinitialize_dsm()
     }
 
     pub(super) unsafe fn initialize_worker(

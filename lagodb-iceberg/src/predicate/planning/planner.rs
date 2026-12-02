@@ -8,7 +8,7 @@ use iceberg_lite::spec::{
 use lagodb_core::datum::{Utf8ServerEncoding, numeric_typmod};
 use lagodb_core::expr::pushdown::{
     FilterPlan, FilterPlanningContext, FilterPushdownPlanner, PredicateFragment,
-    PredicatePlan, PredicatePlanner, ScalarExpr,
+    PredicateTranslation, PredicateTranslator, ScalarExpr,
 };
 use lagodb_core::expr::{
     BooleanTestKind, ColumnRef, PgComparisonKind, PgComparisonOp, PushdownCosting,
@@ -113,7 +113,7 @@ impl IcebergFilterPlanner {
         operator: PgComparisonOp,
         left: &ScalarExpr,
         right: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         let (column, value, mirrored) = match (left, right) {
             (ScalarExpr::Column(column), ScalarExpr::Value(value)) => {
                 (column, *value, false)
@@ -121,7 +121,7 @@ impl IcebergFilterPlanner {
             (ScalarExpr::Value(value), ScalarExpr::Column(column)) => {
                 (column, *value, true)
             }
-            _ => return Ok(PredicatePlan::Unsupported),
+            _ => return Ok(PredicateTranslation::Unsupported),
         };
         let value_slot = fragment.value(value);
         let Some(ResolvedComparison {
@@ -130,7 +130,7 @@ impl IcebergFilterPlanner {
             value_type,
         }) = self.resolve_comparison(column, value_slot, operator)?
         else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let planned_operator = if mirrored {
             supported.operator.commuted()
@@ -154,8 +154,10 @@ impl IcebergFilterPlanner {
             costing,
         };
         Ok(match supported.capability {
-            PredicateCapability::Exact => PredicatePlan::Exact(planned),
-            PredicateCapability::Conservative => PredicatePlan::Conservative(planned),
+            PredicateCapability::Exact => PredicateTranslation::Exact(planned),
+            PredicateCapability::Conservative => {
+                PredicateTranslation::Conservative(planned)
+            }
         })
     }
 
@@ -165,28 +167,28 @@ impl IcebergFilterPlanner {
         operator: PgComparisonOp,
         value: &ScalarExpr,
         set: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         let (ScalarExpr::Column(column), ScalarExpr::Value(set)) = (value, set)
         else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let set_slot = fragment.value(*set);
         // A set only prunes files, and file planning sees only rescan-stable
         // values.
         if !set_slot.source_kind.is_rescan_stable() {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let Some(element) = set_slot.array_element() else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(resolved) = self.resolve_comparison(column, &element, operator)?
         else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if resolved.supported.operator != PgComparisonKind::Equal
             || !PgPredicateAdmission::supports_set_membership(resolved.value_type)
         {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let costing = self.cost_model.in_set(
             resolved.supported,
@@ -194,7 +196,7 @@ impl IcebergFilterPlanner {
             resolved.value_type,
             resolved.column.field.id,
         );
-        Ok(PredicatePlan::Conservative(CostedNode {
+        Ok(PredicateTranslation::Conservative(CostedNode {
             node: PlannedNode::InSet {
                 column: resolved.column.to_planned(),
                 set: *set,
@@ -208,22 +210,22 @@ impl IcebergFilterPlanner {
         &self,
         value: &ScalarExpr,
         is_not_null: bool,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         let ScalarExpr::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(resolved) = self.resolve_column(column.attno)? else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PgPredicateAdmission::supports_null_test(
             column.declared_type.type_oid,
             &resolved.field.field_type,
         ) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let costing = self.cost_model.value_pruning(resolved.field.id);
         let planned = resolved.to_planned();
-        Ok(PredicatePlan::Exact(CostedNode {
+        Ok(PredicateTranslation::Exact(CostedNode {
             node: if is_not_null {
                 PlannedNode::IsNotNull(planned)
             } else {
@@ -237,18 +239,18 @@ impl IcebergFilterPlanner {
         &self,
         value: &ScalarExpr,
         is_not_nan: bool,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         let ScalarExpr::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(resolved) = self.resolve_column(column.attno)? else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PgPredicateAdmission::supports_nan_test(
             column,
             &resolved.field.field_type,
         ) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let costing = self.cost_model.value_pruning(resolved.field.id);
         let planned = resolved.to_planned();
@@ -263,7 +265,7 @@ impl IcebergFilterPlanner {
         // Negation remains semantic until binding. The binder therefore swaps
         // these nodes directly and adds the NotNull guard required by NotNan,
         // instead of complementing an already-built native predicate.
-        Ok(PredicatePlan::Exact(node))
+        Ok(PredicateTranslation::Exact(node))
     }
 
     fn plan_starts_with(
@@ -271,13 +273,13 @@ impl IcebergFilterPlanner {
         fragment: &PredicateFragment,
         value: &ScalarExpr,
         prefix: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         let (ScalarExpr::Column(column), ScalarExpr::Value(prefix)) = (value, prefix)
         else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(resolved) = self.resolve_column(column.attno)? else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PgPredicateAdmission::supports_starts_with(
             column,
@@ -285,10 +287,10 @@ impl IcebergFilterPlanner {
             &resolved.field.field_type,
             self.utf8,
         ) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let costing = self.cost_model.order_pruning(resolved.field.id);
-        Ok(PredicatePlan::ExactNoComplement(CostedNode {
+        Ok(PredicateTranslation::ExactNoComplement(CostedNode {
             node: PlannedNode::StartsWith {
                 column: resolved.to_planned(),
                 prefix: *prefix,
@@ -364,19 +366,21 @@ impl RelationPredicateAdapter<'_> {
     }
 }
 
-impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'_> {
+impl PredicateTranslator<ScalarExpr, PgComparisonOp>
+    for RelationPredicateAdapter<'_>
+{
     type Predicate = CostedNode;
     type Error = IcebergError;
 
-    fn always_true(&self) -> IcebergResult<PredicatePlan<CostedNode>> {
-        Ok(PredicatePlan::Exact(CostedNode {
+    fn always_true(&self) -> IcebergResult<PredicateTranslation<CostedNode>> {
+        Ok(PredicateTranslation::Exact(CostedNode {
             node: PlannedNode::AlwaysTrue,
             costing: PushdownCosting::StatisticsPruning,
         }))
     }
 
-    fn always_false(&self) -> IcebergResult<PredicatePlan<CostedNode>> {
-        Ok(PredicatePlan::Exact(CostedNode {
+    fn always_false(&self) -> IcebergResult<PredicateTranslation<CostedNode>> {
+        Ok(PredicateTranslation::Exact(CostedNode {
             node: PlannedNode::AlwaysFalse,
             costing: PushdownCosting::StatisticsPruning,
         }))
@@ -385,21 +389,21 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
     fn strict_true(
         &self,
         value: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         let ScalarExpr::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(resolved) = self.planner.resolve_column(column.attno)? else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PgPredicateAdmission::supports_null_test(
             column.declared_type.type_oid,
             &resolved.field.field_type,
         ) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let costing = self.planner.cost_model.value_pruning(resolved.field.id);
-        Ok(PredicatePlan::ExactNoComplement(CostedNode {
+        Ok(PredicateTranslation::ExactNoComplement(CostedNode {
             node: PlannedNode::IsNotNull(resolved.to_planned()),
             costing,
         }))
@@ -408,20 +412,20 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
     fn strict_false(
         &self,
         value: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         let ScalarExpr::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(resolved) = self.planner.resolve_column(column.attno)? else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PgPredicateAdmission::supports_null_test(
             column.declared_type.type_oid,
             &resolved.field.field_type,
         ) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
-        Ok(PredicatePlan::ExactNoComplement(CostedNode {
+        Ok(PredicateTranslation::ExactNoComplement(CostedNode {
             node: PlannedNode::AlwaysFalse,
             costing: self.planner.cost_model.value_pruning(resolved.field.id),
         }))
@@ -432,7 +436,7 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
         operator: &PgComparisonOp,
         left: &ScalarExpr,
         right: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         self.planner
             .plan_comparison(self.fragment, *operator, left, right)
     }
@@ -441,21 +445,21 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
         &self,
         kind: BooleanTestKind,
         value: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         let ScalarExpr::Column(column) = value else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let Some(resolved) = self.planner.resolve_column(column.attno)? else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         if !PgPredicateAdmission::supports_boolean_test(
             column,
             &resolved.field.field_type,
         ) {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         }
         let costing = self.planner.cost_model.value_pruning(resolved.field.id);
-        Ok(PredicatePlan::Exact(CostedNode {
+        Ok(PredicateTranslation::Exact(CostedNode {
             node: PlannedNode::BooleanTest {
                 kind,
                 column: resolved.to_planned(),
@@ -467,25 +471,28 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
     fn is_null(
         &self,
         value: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         self.planner.plan_null_test(value, false)
     }
 
     fn is_not_null(
         &self,
         value: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         self.planner.plan_null_test(value, true)
     }
 
-    fn is_nan(&self, value: &ScalarExpr) -> IcebergResult<PredicatePlan<CostedNode>> {
+    fn is_nan(
+        &self,
+        value: &ScalarExpr,
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         self.planner.plan_nan_test(value, false)
     }
 
     fn is_not_nan(
         &self,
         value: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         self.planner.plan_nan_test(value, true)
     }
 
@@ -493,7 +500,7 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
         &self,
         value: &ScalarExpr,
         prefix: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         self.planner.plan_starts_with(self.fragment, value, prefix)
     }
 
@@ -502,7 +509,7 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
         operator: &PgComparisonOp,
         value: &ScalarExpr,
         set: &ScalarExpr,
-    ) -> IcebergResult<PredicatePlan<CostedNode>> {
+    ) -> IcebergResult<PredicateTranslation<CostedNode>> {
         self.planner
             .plan_in_set(self.fragment, *operator, value, set)
     }
@@ -535,19 +542,19 @@ impl FilterPushdownPlanner for IcebergFilterPlanner {
             planner: self,
             fragment,
         };
-        Ok(match fragment.root().plan_with(&adapter)? {
-            PredicatePlan::Unsupported => FilterPlan::Unsupported,
-            PredicatePlan::Partial(planned) => FilterPlan::partial(
+        Ok(match fragment.root().translate_with(&adapter)? {
+            PredicateTranslation::Unsupported => FilterPlan::Unsupported,
+            PredicateTranslation::Partial(planned) => FilterPlan::partial(
                 IcebergPlannedPredicate::new(self.schema.schema_id(), planned.node),
                 planned.costing,
             ),
-            PredicatePlan::Exact(planned)
-            | PredicatePlan::ExactNoComplement(planned) => FilterPlan::exact(
+            PredicateTranslation::Exact(planned)
+            | PredicateTranslation::ExactNoComplement(planned) => FilterPlan::exact(
                 IcebergPlannedPredicate::new(self.schema.schema_id(), planned.node),
                 planned.costing,
             ),
             // A set plans conservatively, so no exact tree holds one.
-            PredicatePlan::Conservative(planned) => {
+            PredicateTranslation::Conservative(planned) => {
                 let evaluation = planned.node.evaluation();
                 let predicate = IcebergPlannedPredicate::new(
                     self.schema.schema_id(),

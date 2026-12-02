@@ -6,8 +6,8 @@ use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_schema::ffi::FFI_ArrowSchema;
 use lagodb_core::diag::PgReportError;
 use lagodb_core::expr::pushdown::{
-    FilterPlanningContext, FilterPushdownPlanner, PredicatePlan,
-    QueryExpressionNormalizer, QueryExpressionScope, QueryPruningPlanner,
+    FilterPlanningContext, FilterPushdownPlanner, PredicateTranslation,
+    QueryExpressionNormalizer, QueryExpressionScope, QueryPruningNegotiator,
 };
 use lagodb_core::handles::ExecutorHandle;
 use lagodb_core::hooks::register_table_scan;
@@ -161,7 +161,7 @@ impl<P: TableScanProvider> TableScanAdapter<P> {
                 planning.scan(),
             ));
         let Some(negotiated) = (unsafe {
-            QueryPruningPlanner::new(&normalizer)
+            QueryPruningNegotiator::new(&normalizer)
                 .negotiate(expression, &mut filter_planner)
         })
         .map_err(PgReportError::from_domain_error)?
@@ -293,17 +293,17 @@ impl<P: TableScanProvider> TableScanAdapter<P> {
                 .map_err(P::Error::from)
                 .map_err(PgReportError::from_domain_error)?;
             let (support, predicate) = match provider
-                .plan_predicate(scan, &predicate)
+                .negotiate_predicate(scan, &predicate)
                 .map_err(PgReportError::from_domain_error)?
             {
-                PredicatePlan::Unsupported => (0, ptr::null_mut()),
-                PredicatePlan::Partial(predicate)
-                | PredicatePlan::Conservative(predicate) => (
+                PredicateTranslation::Unsupported => (0, ptr::null_mut()),
+                PredicateTranslation::Partial(predicate)
+                | PredicateTranslation::Conservative(predicate) => (
                     PredicateSupport::Conservative.code(),
                     Box::into_raw(Box::new(predicate)).cast(),
                 ),
-                PredicatePlan::Exact(predicate)
-                | PredicatePlan::ExactNoComplement(predicate) => (
+                PredicateTranslation::Exact(predicate)
+                | PredicateTranslation::ExactNoComplement(predicate) => (
                     PredicateSupport::Exact.code(),
                     Box::into_raw(Box::new(predicate)).cast(),
                 ),

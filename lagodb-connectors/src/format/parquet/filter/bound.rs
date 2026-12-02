@@ -5,7 +5,7 @@
 //! lets per-file evaluation return non-null masks for null-safe leaves.
 
 use lagodb_core::expr::BooleanTestKind;
-use lagodb_core::expr::pushdown::PredicatePlan;
+use lagodb_core::expr::pushdown::PredicateTranslation;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::ConnectorError;
@@ -67,21 +67,21 @@ impl<V> ParquetNode<V> {
     /// groups, so this keeps what the shared AND-widening and complete-OR
     /// rules keep without them. Planning derives the same projection for its
     /// `FilterEvaluation` (`PlannedNode::evaluation`).
-    pub(super) fn row_filter(&self) -> PredicatePlan<Self>
+    pub(super) fn row_filter(&self) -> PredicateTranslation<Self>
     where
         V: Clone,
     {
         match self {
-            Self::InSet { .. } => PredicatePlan::Unsupported,
-            Self::And(children) => PredicatePlan::conjunction(
+            Self::InSet { .. } => PredicateTranslation::Unsupported,
+            Self::And(children) => PredicateTranslation::conjunction(
                 children.iter().map(Self::row_filter),
                 |children| Self::And(children.into_boxed_slice()),
             ),
-            Self::Or(children) => PredicatePlan::disjunction(
+            Self::Or(children) => PredicateTranslation::disjunction(
                 children.iter().map(Self::row_filter),
                 |children| Self::Or(children.into_boxed_slice()),
             ),
-            node => PredicatePlan::Exact(node.clone()),
+            node => PredicateTranslation::Exact(node.clone()),
         }
     }
 }

@@ -1,5 +1,7 @@
 //! Catalog-independent Iceberg query and parallel-scan failures.
 
+use std::borrow::Cow;
+
 use bincode::Error as BinaryCodecError;
 use iceberg_lite::Error as IcebergLiteError;
 use lagodb_core::diag::{PgReportError, SqlStateError};
@@ -20,9 +22,15 @@ pub(crate) enum ScanError {
     #[error("invalid Iceberg parallel scan configuration")]
     ParallelScanConfiguration(#[from] TaskGroupingError),
     #[error("invalid Iceberg worker source payload: {0}")]
-    WorkerPayload(String),
+    WorkerPayload(Cow<'static, str>),
     #[error("invalid PostgreSQL parallel scan state")]
     ParallelCoordinator(#[from] ParallelScanError),
+}
+
+impl ScanError {
+    pub(crate) fn worker_payload(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::WorkerPayload(message.into())
+    }
 }
 
 impl From<IcebergLiteError> for ScanError {
@@ -41,12 +49,12 @@ impl SqlStateError for ScanError {
     fn sql_error_code(&self) -> PgSqlErrorCode {
         match self {
             Self::Iceberg(error) => error.sql_error_code(),
-            Self::RuntimePredicate(_) => PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
             Self::ParallelScanConfiguration(_) => {
                 PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE
             }
-            Self::WorkerPayload(_) => PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
-            Self::ParallelCoordinator(_) => PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            Self::RuntimePredicate(_)
+            | Self::WorkerPayload(_)
+            | Self::ParallelCoordinator(_) => PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
         }
     }
 

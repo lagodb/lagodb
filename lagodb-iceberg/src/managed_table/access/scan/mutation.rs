@@ -14,7 +14,7 @@ use crate::managed_table::access::mutation::{
 use crate::managed_table::{ManagedResult, ManagedTableReadView};
 use crate::predicate::IcebergBoundPredicate;
 use crate::scan::{
-    PreparedRowScan, ReaderPredicate, ScanPredicates, StablePruningPredicate,
+    PreparedScan, ReaderPredicate, ScanPredicates, StablePruningPredicate,
 };
 use crate::schema::IcebergTableKind;
 
@@ -58,7 +58,7 @@ impl PreparedModifySeqScan {
             )),
         );
         let prepared = match needed_columns {
-            NeededColumns::All => PreparedRowScan::full(
+            NeededColumns::All => PreparedScan::full(
                 IcebergTableKind::Managed,
                 snapshot,
                 predicates,
@@ -67,7 +67,7 @@ impl PreparedModifySeqScan {
             NeededColumns::Subset(attnos) => {
                 // Native SeqScan keeps the full relation descriptor. Prune
                 // storage columns without compacting their slot destinations.
-                PreparedRowScan::projected_relation(
+                PreparedScan::projected_relation(
                     IcebergTableKind::Managed,
                     snapshot,
                     attnos,

@@ -3,8 +3,8 @@
 use lagodb_core::datum::Utf8ServerEncoding;
 use lagodb_core::diag::PgReportError;
 use lagodb_core::expr::pushdown::{
-    FilterPlan, FilterPlanningContext, PredicateFragment, PredicatePlan,
-    PredicatePlanner, ScalarExpr,
+    FilterPlan, FilterPlanningContext, PredicateFragment, PredicateTranslation,
+    PredicateTranslator, ScalarExpr,
 };
 use lagodb_core::expr::{
     BooleanTestKind, ColumnRef, PgComparisonOp, PushdownCosting, RuntimeValueSource,
@@ -66,19 +66,19 @@ impl ParquetFilterPlanner {
             planner: self,
             fragment,
         };
-        Ok(match fragment.root().plan_with(&adapter)? {
-            PredicatePlan::Unsupported => FilterPlan::Unsupported,
-            PredicatePlan::Partial(planned) => FilterPlan::partial(
+        Ok(match fragment.root().translate_with(&adapter)? {
+            PredicateTranslation::Unsupported => FilterPlan::Unsupported,
+            PredicateTranslation::Partial(planned) => FilterPlan::partial(
                 ParquetPlannedPredicate::new(planned.node),
                 planned.costing,
             ),
-            PredicatePlan::Exact(planned)
-            | PredicatePlan::ExactNoComplement(planned) => FilterPlan::exact(
+            PredicateTranslation::Exact(planned)
+            | PredicateTranslation::ExactNoComplement(planned) => FilterPlan::exact(
                 ParquetPlannedPredicate::new(planned.node),
                 planned.costing,
             ),
             // A set plans conservatively, so no exact tree holds one.
-            PredicatePlan::Conservative(planned) => {
+            PredicateTranslation::Conservative(planned) => {
                 let evaluation = planned.node.evaluation();
                 FilterPlan::conservative(
                     ParquetPlannedPredicate::new(planned.node),
@@ -117,7 +117,7 @@ impl ParquetFilterPlanner {
         operator: PgComparisonOp,
         left: &ScalarExpr,
         right: &ScalarExpr,
-    ) -> PredicatePlan<CostedNode> {
+    ) -> PredicateTranslation<CostedNode> {
         let (column, value, mirrored) = match (left, right) {
             (ScalarExpr::Column(column), ScalarExpr::Value(value)) => {
                 (column, *value, false)
@@ -125,7 +125,7 @@ impl ParquetFilterPlanner {
             (ScalarExpr::Value(value), ScalarExpr::Column(column)) => {
                 (column, *value, true)
             }
-            _ => return PredicatePlan::Unsupported,
+            _ => return PredicateTranslation::Unsupported,
         };
         let slot = fragment.value(value);
         let Some(supported) = ParquetPushdownPolicy::comparison(
@@ -134,10 +134,10 @@ impl ParquetFilterPlanner {
             operator.identity(),
             self.utf8,
         ) else {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         };
         let Some(planned_column) = self.column(column) else {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         };
         let operator = if mirrored {
             supported.operator.mirrored()
@@ -164,8 +164,8 @@ impl ParquetFilterPlanner {
             costing: Self::costing(prunable, supported.capability, slot.source_kind),
         };
         match supported.capability {
-            Capability::Exact => PredicatePlan::Exact(planned),
-            Capability::Conservative => PredicatePlan::Conservative(planned),
+            Capability::Exact => PredicateTranslation::Exact(planned),
+            Capability::Conservative => PredicateTranslation::Conservative(planned),
         }
     }
 
@@ -175,14 +175,14 @@ impl ParquetFilterPlanner {
         operator: PgComparisonOp,
         value: &ScalarExpr,
         set: &ScalarExpr,
-    ) -> PredicatePlan<CostedNode> {
+    ) -> PredicateTranslation<CostedNode> {
         let (ScalarExpr::Column(column), ScalarExpr::Value(set)) = (value, set)
         else {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         };
         let slot = fragment.value(*set);
         let Some(element) = slot.array_element() else {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         };
         let Some(supported) = ParquetPushdownPolicy::comparison(
             column,
@@ -190,20 +190,20 @@ impl ParquetFilterPlanner {
             operator.identity(),
             self.utf8,
         ) else {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         };
         if supported.operator != ComparisonOperator::Eq
             || !ParquetPushdownPolicy::supports_set_membership(supported.value_type)
         {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         }
         let Some(planned_column) = self.column(column) else {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         };
         // A set prunes row groups as the OR of its equalities; the rows of
         // every selected group reach PostgreSQL, which the filter's
         // evaluation, not its costing, prices.
-        PredicatePlan::Conservative(CostedNode {
+        PredicateTranslation::Conservative(CostedNode {
             node: PlannedNode::InSet {
                 column: planned_column,
                 set: *set,
@@ -219,16 +219,16 @@ impl ParquetFilterPlanner {
         admitted: impl FnOnce(&ColumnRef) -> bool,
         prunable: bool,
         build: impl FnOnce(PlannedColumn) -> PlannedNode,
-        accepted: fn(CostedNode) -> PredicatePlan<CostedNode>,
-    ) -> PredicatePlan<CostedNode> {
+        accepted: fn(CostedNode) -> PredicateTranslation<CostedNode>,
+    ) -> PredicateTranslation<CostedNode> {
         let ScalarExpr::Column(column) = value else {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         };
         if !admitted(column) {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         }
         let Some(column) = self.column(column) else {
-            return PredicatePlan::Unsupported;
+            return PredicateTranslation::Unsupported;
         };
         accepted(CostedNode {
             node: build(column),
@@ -269,49 +269,51 @@ impl RelationPredicateAdapter<'_> {
         }
     }
 
-    fn constant(node: PlannedNode) -> PredicatePlan<CostedNode> {
-        PredicatePlan::Exact(CostedNode {
+    fn constant(node: PlannedNode) -> PredicateTranslation<CostedNode> {
+        PredicateTranslation::Exact(CostedNode {
             node,
             costing: PushdownCosting::StatisticsPruning,
         })
     }
 }
 
-impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'_> {
+impl PredicateTranslator<ScalarExpr, PgComparisonOp>
+    for RelationPredicateAdapter<'_>
+{
     type Predicate = CostedNode;
     type Error = ConnectorError;
 
-    fn always_true(&self) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    fn always_true(&self) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(Self::constant(PlannedNode::AlwaysTrue))
     }
 
-    fn always_false(&self) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    fn always_false(&self) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(Self::constant(PlannedNode::AlwaysFalse))
     }
 
     fn strict_true(
         &self,
         value: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(self.planner.plan_column_test(
             value,
             |_| true,
             true,
             PlannedNode::IsNotNull,
-            PredicatePlan::ExactNoComplement,
+            PredicateTranslation::ExactNoComplement,
         ))
     }
 
     fn strict_false(
         &self,
         value: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(self.planner.plan_column_test(
             value,
             |_| true,
             true,
             |_| PlannedNode::AlwaysFalse,
-            PredicatePlan::ExactNoComplement,
+            PredicateTranslation::ExactNoComplement,
         ))
     }
 
@@ -320,7 +322,7 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
         operator: &PgComparisonOp,
         left: &ScalarExpr,
         right: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(self
             .planner
             .plan_comparison(self.fragment, *operator, left, right))
@@ -330,7 +332,7 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
         &self,
         kind: BooleanTestKind,
         value: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         // NOT TRUE / NOT FALSE accept NULL rows, which statistics cannot exclude.
         let prunable = !matches!(
             kind,
@@ -341,60 +343,60 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
             ParquetPushdownPolicy::supports_boolean_test,
             prunable,
             |column| PlannedNode::BooleanTest { kind, column },
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         ))
     }
 
     fn is_null(
         &self,
         value: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(self.planner.plan_column_test(
             value,
             |_| true,
             true,
             PlannedNode::IsNull,
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         ))
     }
 
     fn is_not_null(
         &self,
         value: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(self.planner.plan_column_test(
             value,
             |_| true,
             true,
             PlannedNode::IsNotNull,
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         ))
     }
 
     fn is_nan(
         &self,
         value: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         // Binding swaps NaN tests under NOT rather than complementing them.
         Ok(self.planner.plan_column_test(
             value,
             ParquetPushdownPolicy::supports_nan_test,
             false,
             PlannedNode::IsNan,
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         ))
     }
 
     fn is_not_nan(
         &self,
         value: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(self.planner.plan_column_test(
             value,
             ParquetPushdownPolicy::supports_nan_test,
             false,
             PlannedNode::IsNotNan,
-            PredicatePlan::Exact,
+            PredicateTranslation::Exact,
         ))
     }
 
@@ -402,9 +404,9 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
         &self,
         value: &ScalarExpr,
         prefix: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         let ScalarExpr::Value(prefix) = prefix else {
-            return Ok(PredicatePlan::Unsupported);
+            return Ok(PredicateTranslation::Unsupported);
         };
         let slot = self.fragment.value(*prefix);
         let utf8 = self.planner.utf8;
@@ -416,7 +418,7 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
                 column,
                 prefix: *prefix,
             },
-            PredicatePlan::ExactNoComplement,
+            PredicateTranslation::ExactNoComplement,
         ))
     }
 
@@ -425,7 +427,7 @@ impl PredicatePlanner<ScalarExpr, PgComparisonOp> for RelationPredicateAdapter<'
         operator: &PgComparisonOp,
         value: &ScalarExpr,
         set: &ScalarExpr,
-    ) -> Result<PredicatePlan<CostedNode>, Self::Error> {
+    ) -> Result<PredicateTranslation<CostedNode>, Self::Error> {
         Ok(self
             .planner
             .plan_in_set(self.fragment, *operator, value, set))

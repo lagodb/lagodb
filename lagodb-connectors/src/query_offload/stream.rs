@@ -12,7 +12,7 @@ use lagodb_arrow::scan::{
 
 use crate::format::parquet::{
     ParquetBatchSource, ParquetBoundPredicate, ParquetColumnarBinding,
-    ParquetRuntimePlanner, ParquetSplit, ParquetSplits,
+    ParquetRuntimePredicateTranslator, ParquetSplit, ParquetSplits,
 };
 use crate::storage::StorageInput;
 
@@ -54,8 +54,8 @@ impl EvolvingFilters {
         let generation = update.generation();
         let supplemental = match update {
             RuntimePredicateUpdate::Replace { predicate, .. } => {
-                ParquetRuntimePlanner::new(&self.schema)
-                    .plan(&predicate)?
+                ParquetRuntimePredicateTranslator::new(&self.schema)
+                    .translate(&predicate)?
                     .into_predicate()
             }
             RuntimePredicateUpdate::Clear { .. } => None,

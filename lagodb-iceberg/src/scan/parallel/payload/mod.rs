@@ -1,14 +1,19 @@
-//! Binary Iceberg worker inventory.
+//! Binary Iceberg task inventory shared across parallel participants.
 //!
-//! File-level data is stored once in the DSM-backed byte image, byte ranges are
-//! fixed-size records, and groups contain only range identifiers. Worker entry
-//! decodes shared task metadata; file records
-//! become owned `FileScanTask`s only when that worker claims their group.
+//! Scan-level metadata (schema, projected field IDs, bound predicate, and
+//! deduplicated partition specs) is encoded once in the DSM-backed byte image,
+//! file-level data is stored once per file, byte ranges are fixed-size records,
+//! and groups contain only range identifiers. Decoding an inventory retains an
+//! immutable view over DSM; file records become owned `FileScanTask`s only when
+//! a participant reads a group.
+
+mod decode;
+mod encode;
+mod metadata;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::SchemaRef;
 use bincode::Options;
 use iceberg_lite::expr::BoundPredicate;
 use iceberg_lite::scan::{FileScanTask, FileScanTaskDeleteFile};
@@ -18,20 +23,27 @@ use iceberg_lite::spec::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::super::ScanError;
 use super::grouping::{GroupedTaskRanges, TaskRange};
+use crate::scan::ScanError;
+pub(super) use decode::DecodedTaskInventory;
+use encode::FlatPayloadEncoder;
+use metadata::TaskInventoryMetadataCodec;
 
-mod flat;
-mod metadata;
+pub(super) struct TaskInventoryPayload;
 
-pub(super) use flat::DecodedTaskInventory;
-use metadata::WorkerTaskMetadataCodec;
+pub(super) struct PayloadCodec;
 
-pub(super) struct WorkerSourcePayload;
+impl PayloadCodec {
+    pub(super) fn options() -> impl Options {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+    }
+}
 
 #[derive(PartialEq, Serialize, Deserialize)]
-struct WorkerFileRecord {
-    metadata_id: u32,
+struct TaskFileRecord {
+    partition_spec_index: Option<u32>,
     file_size_in_bytes: u64,
     first_row_id: Option<u64>,
     data_sequence_number: Option<i64>,
@@ -40,83 +52,101 @@ struct WorkerFileRecord {
     partition_spec_id: i32,
     key_metadata: Option<Box<[u8]>>,
     deletes: Vec<FileScanTaskDeleteFile>,
-    partition: Option<Vec<Option<WorkerPartitionValue>>>,
+    partition: Option<Vec<Option<TaskPartitionValue>>>,
 }
 
 // Iceberg metadata uses self-describing serde representations such as
-// `flatten`, `untagged`, and `deserialize_any`; see `WorkerTaskMetadataCodec`.
+// `flatten`, `untagged`, and `deserialize_any`; see `TaskInventoryMetadataCodec`.
+// Always encoded once, even when `tasks` is empty, so workers can validate the
+// leader's projected field contract.
 #[derive(Serialize, Deserialize)]
-struct WorkerTaskMetadata {
+struct TaskInventoryMetadata {
     schema: IcebergSchemaRef,
     project_field_ids: Vec<i32>,
     predicate: Option<BoundPredicate>,
-    partition_spec: Option<Arc<PartitionSpec>>,
     unified_partition_type: Option<Arc<StructType>>,
     name_mapping: Option<Arc<NameMapping>>,
     case_sensitive: bool,
+    partition_specs: Vec<Arc<PartitionSpec>>,
 }
 
-impl WorkerTaskMetadata {
-    fn from_task(task: &FileScanTask) -> Self {
-        Self {
-            schema: Arc::clone(&task.schema),
-            project_field_ids: task.project_field_ids.clone(),
-            predicate: task.predicate.clone(),
-            partition_spec: task.partition_spec.as_ref().map(Arc::clone),
-            unified_partition_type: task
-                .unified_partition_type
-                .as_ref()
-                .map(Arc::clone),
-            name_mapping: task.name_mapping.as_ref().map(Arc::clone),
-            case_sensitive: task.case_sensitive,
+impl TaskInventoryMetadata {
+    fn new(
+        schema: &IcebergSchemaRef,
+        project_field_ids: &[i32],
+        tasks: &[FileScanTask],
+    ) -> Self {
+        if let Some(first) = tasks.first() {
+            debug_assert!(Arc::ptr_eq(schema, &first.schema));
+            debug_assert_eq!(project_field_ids, first.project_field_ids.as_slice());
+            Self {
+                schema: Arc::clone(schema),
+                project_field_ids: project_field_ids.to_vec(),
+                predicate: first.predicate.clone(),
+                unified_partition_type: first
+                    .unified_partition_type
+                    .as_ref()
+                    .map(Arc::clone),
+                name_mapping: first.name_mapping.as_ref().map(Arc::clone),
+                case_sensitive: first.case_sensitive,
+                partition_specs: Vec::new(),
+            }
+        } else {
+            Self {
+                schema: Arc::clone(schema),
+                project_field_ids: project_field_ids.to_vec(),
+                predicate: None,
+                unified_partition_type: None,
+                name_mapping: None,
+                case_sensitive: true,
+                partition_specs: Vec::new(),
+            }
         }
     }
 
-    fn matches(&self, task: &FileScanTask) -> bool {
-        Arc::ptr_eq(&self.schema, &task.schema)
-            && self.project_field_ids == task.project_field_ids
-            && self.predicate == task.predicate
-            && self.partition_spec.as_ref().map(Arc::as_ptr)
-                == task.partition_spec.as_ref().map(Arc::as_ptr)
-            && self.unified_partition_type.as_ref().map(Arc::as_ptr)
-                == task.unified_partition_type.as_ref().map(Arc::as_ptr)
-            && self.name_mapping.as_ref().map(Arc::as_ptr)
-                == task.name_mapping.as_ref().map(Arc::as_ptr)
-            && self.case_sensitive == task.case_sensitive
+    fn intern_partition_spec(
+        &mut self,
+        spec: Option<&Arc<PartitionSpec>>,
+    ) -> Result<Option<u32>, ScanError> {
+        let Some(spec) = spec else {
+            return Ok(None);
+        };
+        if let Some(index) = self.partition_specs.iter().position(|existing| {
+            Arc::ptr_eq(existing, spec)
+                || (existing.spec_id() == spec.spec_id()
+                    && existing.as_ref() == spec.as_ref())
+        }) {
+            return Ok(Some(index as u32));
+        }
+        let index = u32::try_from(self.partition_specs.len()).map_err(|_| {
+            ScanError::worker_payload("Iceberg partition-spec inventory exceeds u32")
+        })?;
+        self.partition_specs.push(Arc::clone(spec));
+        Ok(Some(index))
     }
 }
 
-impl WorkerSourcePayload {
+impl TaskInventoryPayload {
     pub(super) fn encode(
         prefix: &[u8],
-        schema: &SchemaRef,
+        schema: &IcebergSchemaRef,
+        project_field_ids: &[i32],
         tasks: &[FileScanTask],
         mut grouped: GroupedTaskRanges,
     ) -> Result<Box<[u8]>, ScanError> {
-        let mut metadata = Vec::<WorkerTaskMetadata>::new();
-        let mut files = Vec::<WorkerFileRecord>::new();
-        let mut file_ids = HashMap::<&str, u32>::new();
+        let mut metadata =
+            TaskInventoryMetadata::new(schema, project_field_ids, tasks);
+        let mut files = Vec::<TaskFileRecord>::with_capacity(tasks.len());
+        let mut file_ids = HashMap::<&str, u32>::with_capacity(tasks.len());
         let mut task_file_ids = Vec::with_capacity(tasks.len());
         for task in tasks {
-            let metadata_id =
-                match metadata.iter().position(|entry| entry.matches(task)) {
-                    Some(index) => index,
-                    None => {
-                        let index = metadata.len();
-                        metadata.push(WorkerTaskMetadata::from_task(task));
-                        index
-                    }
-                };
-            let metadata_id = u32::try_from(metadata_id).map_err(|_| {
-                ScanError::WorkerPayload(
-                    "Iceberg metadata inventory exceeds u32".to_owned(),
-                )
-            })?;
-            let record = WorkerFileRecord::encode(task, metadata_id)?;
+            let partition_spec_index =
+                metadata.intern_partition_spec(task.partition_spec.as_ref())?;
+            let record = TaskFileRecord::encode(task, partition_spec_index)?;
             let file_id = match file_ids.get(task.data_file_path.as_str()) {
                 Some(file_id) => {
                     if files[*file_id as usize] != record {
-                        return Err(ScanError::WorkerPayload(format!(
+                        return Err(ScanError::worker_payload(format!(
                             "data file {} has inconsistent file-level task metadata",
                             task.data_file_path,
                         )));
@@ -125,8 +155,8 @@ impl WorkerSourcePayload {
                 }
                 None => {
                     let file_id = u32::try_from(files.len()).map_err(|_| {
-                        ScanError::WorkerPayload(
-                            "Iceberg file inventory exceeds u32".to_owned(),
+                        ScanError::worker_payload(
+                            "Iceberg file inventory exceeds u32",
                         )
                     })?;
                     files.push(record);
@@ -139,9 +169,8 @@ impl WorkerSourcePayload {
         for range in grouped.ranges.iter_mut() {
             range.file_id = task_file_ids[range.file_id as usize];
         }
-        flat::FlatPayloadEncoder::encode(
+        FlatPayloadEncoder::encode(
             prefix,
-            schema,
             &metadata,
             &files,
             &grouped.ranges,
@@ -156,14 +185,8 @@ impl WorkerSourcePayload {
     }
 }
 
-fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .reject_trailing_bytes()
-}
-
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-enum WorkerPartitionValue {
+enum TaskPartitionValue {
     Boolean(bool),
     Int(i32),
     Long(i64),
@@ -177,11 +200,11 @@ enum WorkerPartitionValue {
     BelowMin,
 }
 
-impl WorkerPartitionValue {
+impl TaskPartitionValue {
     fn encode(value: &Literal) -> Result<Self, ScanError> {
         let Literal::Primitive(value) = value else {
-            return Err(ScanError::WorkerPayload(
-                "partition data contains a non-primitive value".to_owned(),
+            return Err(ScanError::worker_payload(
+                "partition data contains a non-primitive value",
             ));
         };
         Ok(match value {
@@ -222,20 +245,23 @@ impl WorkerPartitionValue {
     }
 }
 
-impl WorkerFileRecord {
-    fn encode(task: &FileScanTask, metadata_id: u32) -> Result<Self, ScanError> {
+impl TaskFileRecord {
+    fn encode(
+        task: &FileScanTask,
+        partition_spec_index: Option<u32>,
+    ) -> Result<Self, ScanError> {
         let partition = task
             .partition
             .as_ref()
             .map(|partition| {
                 partition
                     .iter()
-                    .map(|value| value.map(WorkerPartitionValue::encode).transpose())
+                    .map(|value| value.map(TaskPartitionValue::encode).transpose())
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
         Ok(Self {
-            metadata_id,
+            partition_spec_index,
             file_size_in_bytes: task.file_size_in_bytes,
             first_row_id: task.first_row_id,
             data_sequence_number: task.data_sequence_number,
@@ -251,7 +277,7 @@ impl WorkerFileRecord {
     fn into_task(
         self,
         range: TaskRange,
-        metadata: &WorkerTaskMetadata,
+        metadata: &TaskInventoryMetadata,
     ) -> FileScanTask {
         FileScanTask {
             file_size_in_bytes: self.file_size_in_bytes,
@@ -270,16 +296,18 @@ impl WorkerFileRecord {
             partition: self.partition.map(|values| {
                 values
                     .into_iter()
-                    .map(|value| value.map(WorkerPartitionValue::into_literal))
+                    .map(|value| value.map(TaskPartitionValue::into_literal))
                     .collect::<Struct>()
             }),
-            partition_spec: metadata.partition_spec.as_ref().map(Arc::clone),
+            partition_spec: self
+                .partition_spec_index
+                .map(|index| Arc::clone(&metadata.partition_specs[index as usize])),
             unified_partition_type: metadata
                 .unified_partition_type
                 .as_ref()
                 .map(Arc::clone),
-            // Sort metadata is not consumed by the worker reader. Keep it out
-            // of DSM until execution has semantics that require it.
+            // Sort metadata is not consumed by the reader. Keep it out of DSM
+            // until execution has semantics that require it.
             sort_order_id: None,
             sort_order: None,
             name_mapping: metadata.name_mapping.as_ref().map(Arc::clone),

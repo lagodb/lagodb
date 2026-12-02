@@ -11,10 +11,17 @@ use pgrx::prelude::PgSqlErrorCode;
 use crate::error::IcebergError;
 use crate::foreign_table::IcebergFdwError;
 use crate::managed_table::ManagedTableError;
-use crate::predicate::IcebergFilterError;
 use crate::scan::ScanError;
 
-use super::plan::PlanError;
+#[derive(Debug, thiserror::Error)]
+pub(super) enum PlanError {
+    #[error("Iceberg scan plan-data primitive failed")]
+    PlanData(#[from] PlanDataError),
+    #[error("Iceberg scan plan kind {found} is unsupported")]
+    UnknownPlan { found: i32 },
+    #[error("Iceberg scan projection kind {found} is unsupported")]
+    UnknownProjection { found: i32 },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -28,8 +35,6 @@ pub(super) enum Error {
     Managed(Box<ManagedTableError>),
     #[error(transparent)]
     Foreign(Box<IcebergFdwError>),
-    #[error(transparent)]
-    Filter(#[from] IcebergFilterError),
     #[error(transparent)]
     Scan(#[from] ScanError),
     #[error("invalid shared query expression")]
@@ -76,7 +81,6 @@ impl SqlStateError for Error {
             Self::Iceberg(error) => error.sql_error_code(),
             Self::Managed(error) => error.sql_error_code(),
             Self::Foreign(error) => error.sql_error_code(),
-            Self::Filter(error) => error.sql_error_code(),
             Self::Scan(error) => error.sql_error_code(),
             Self::BatchRowLimit { .. } => {
                 PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED
@@ -93,7 +97,6 @@ impl SqlStateError for Error {
             Self::Iceberg(error) => Some(error),
             Self::Managed(error) => Some(error.as_ref()),
             Self::Foreign(error) => Some(error.as_ref()),
-            Self::Filter(error) => Some(error),
             Self::Scan(error) => Some(error),
             _ => None,
         }

@@ -7,27 +7,27 @@ use lagodb_core::runtime_api::TableScanTaskMetrics;
 use pgrx::pg_sys;
 
 use crate::scan::parallel::PostgresParallelExecution;
-use crate::scan::{PgRowCursor, PreparedRowScan, ReaderPredicate};
+use crate::scan::{PreparedScan, ReaderPredicate, SlotCursor};
 
-/// Serial read over one complete row cursor.
+/// Serial read over one complete slot cursor.
 pub(super) struct SerialScan {
-    cursor: PgRowCursor,
-    prepared: PreparedRowScan,
+    cursor: SlotCursor,
+    prepared: PreparedScan,
 }
 
 impl SerialScan {
     /// Bind Start's complete reader predicate and open the first cursor.
     pub(super) fn open(
-        mut prepared: PreparedRowScan,
+        mut prepared: PreparedScan,
         predicate: ReaderPredicate,
     ) -> Result<Self, ForeignScanError> {
         prepared.rebind_reader_filter(predicate);
-        let cursor = prepared.open_row_cursor()?;
+        let cursor = prepared.open_cursor()?;
         Ok(Self { cursor, prepared })
     }
 
     pub(super) fn task_metrics(&self) -> Option<TableScanTaskMetrics> {
-        self.prepared.query_task_metrics()
+        self.prepared.task_metrics()
     }
 
     pub(super) fn next_slot(
@@ -50,7 +50,7 @@ impl SerialScan {
         if let Some(predicate) = replacement {
             self.prepared.rebind_reader_filter(predicate);
         }
-        self.cursor = self.prepared.open_row_cursor()?;
+        self.cursor = self.prepared.open_cursor()?;
         Ok(())
     }
 }
@@ -58,7 +58,7 @@ impl SerialScan {
 /// PostgreSQL native-parallel read under `Gather`.
 pub(super) struct PostgresParallelScan {
     execution: PostgresParallelExecution,
-    prepared: PreparedRowScan,
+    prepared: PreparedScan,
     /// Fixed for this execution. When false, core skips every DSM setup
     /// callback and the unattached execution reads the complete input.
     workers_allowed: bool,
@@ -66,7 +66,7 @@ pub(super) struct PostgresParallelScan {
 
 impl PostgresParallelScan {
     pub(super) fn new(
-        mut prepared: PreparedRowScan,
+        mut prepared: PreparedScan,
         workers_allowed: bool,
     ) -> Result<Self, ForeignScanError> {
         let mut execution = PostgresParallelExecution::new();
@@ -90,7 +90,7 @@ impl PostgresParallelScan {
     }
 
     pub(super) fn task_metrics(&self) -> Option<TableScanTaskMetrics> {
-        self.prepared.query_task_metrics()
+        self.prepared.task_metrics()
     }
 
     pub(super) fn start(&mut self, predicate: ReaderPredicate) {
@@ -143,15 +143,10 @@ impl PostgresParallelScan {
             .map_err(ForeignScanError::provider)
     }
 
-    pub(super) unsafe fn reinitialize_dsm(
-        &mut self,
-        coordinate: *mut c_void,
-    ) -> Result<(), ForeignScanError> {
-        unsafe {
-            self.execution
-                .reinitialize_shared(coordinate, &self.prepared)
-        }
-        .map_err(ForeignScanError::provider)
+    pub(super) fn reinitialize_dsm(&mut self) -> Result<(), ForeignScanError> {
+        self.execution
+            .reinitialize_shared()
+            .map_err(ForeignScanError::provider)
     }
 
     pub(super) unsafe fn initialize_worker(

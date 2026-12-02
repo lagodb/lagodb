@@ -1,7 +1,9 @@
 //! Planner-owned, `copyObject`-safe Iceberg table scan descriptors.
 
+use std::sync::Arc;
+
 use lagodb_core::handles::{ExecutorHandle, RelationGuard};
-use lagodb_core::plan_data::{PlanDataError, PlanDataReader, PlanDataWriter};
+use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
 use pgrx::pg_sys;
 
 use crate::foreign_table::{
@@ -9,16 +11,17 @@ use crate::foreign_table::{
     ResolvedForeignTableBinding,
 };
 use crate::managed_table::ManagedTableReadView;
-use crate::scan::columnar::BoundScan as BoundQueryScan;
 use crate::scan::parallel::TaskGroupingConfig;
 use crate::schema::RelationLayout;
 
-use super::error::Error;
+use super::error::{Error, PlanError};
 use super::projection::PlanProjection;
-use super::worker::ReopenPlan;
+use super::scan::ColumnarScan;
+use super::worker::WorkerReopenSpec;
 
 const PLAN_MANAGED: i32 = 1;
 const PLAN_FOREIGN: i32 = 2;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ManagedScanPlan {
     relation_oid: pg_sys::Oid,
@@ -33,20 +36,26 @@ impl ManagedScanPlan {
         )?;
         let task_grouping = TaskGroupingConfig::from_properties(view.properties());
         let snapshot = view.into_read_snapshot()?;
-        let scan = match &self.projection {
-            PlanProjection::CountRows => PlanProjection::bind_count(snapshot)?,
+        let projection = match &self.projection {
+            PlanProjection::CountRows => {
+                PlanProjection::count_projection(Arc::clone(snapshot.schema()))
+            }
             PlanProjection::Columns(attnos) => {
                 let relation = RelationGuard::open_table(
                     self.relation_oid,
                     pg_sys::NoLock as pg_sys::LOCKMODE,
                 )?;
                 let layout = RelationLayout::from_relation(&relation.as_handle())?;
-                PlanProjection::bind_columns(attnos, snapshot, &layout)?
+                PlanProjection::column_projection(
+                    attnos,
+                    Arc::clone(snapshot.schema()),
+                    &layout,
+                )?
             }
         };
         Ok(BoundScan {
-            scan: BoundQueryScan::new(scan, task_grouping),
-            worker: Some(ReopenPlan::Managed {
+            scan: ColumnarScan::bind(snapshot, projection, task_grouping)?,
+            worker: Some(WorkerReopenSpec::Managed {
                 relation_oid: self.relation_oid,
             }),
         })
@@ -104,10 +113,12 @@ impl ForeignScanPlan {
         let layout = binding.into_relation_layout();
         let worker_reconstructible = read.worker_reconstructible();
         let (snapshot, generation) = read.into_parts();
-        let scan = self.projection.bind_with_layout(snapshot, &layout)?;
+        let projection = self
+            .projection
+            .projection_with_layout(Arc::clone(snapshot.schema()), &layout)?;
         Ok(BoundScan {
-            scan: BoundQueryScan::new(scan, task_grouping),
-            worker: worker_reconstructible.then(|| ReopenPlan::Foreign {
+            scan: ColumnarScan::bind(snapshot, projection, task_grouping)?,
+            worker: worker_reconstructible.then(|| WorkerReopenSpec::Foreign {
                 relation_oid: self.relation_oid,
                 effective_user_oid,
                 identity: self.identity.clone(),
@@ -118,12 +129,12 @@ impl ForeignScanPlan {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Plan {
+pub(super) enum ScanPlan {
     Managed(ManagedScanPlan),
     Foreign(ForeignScanPlan),
 }
 
-impl Plan {
+impl ScanPlan {
     pub(super) fn managed(
         relation_oid: pg_sys::Oid,
         projection: PlanProjection,
@@ -205,16 +216,6 @@ impl Plan {
 }
 
 pub(super) struct BoundScan {
-    pub(super) scan: BoundQueryScan,
-    pub(super) worker: Option<ReopenPlan>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(super) enum PlanError {
-    #[error("Iceberg scan plan-data primitive failed")]
-    PlanData(#[from] PlanDataError),
-    #[error("Iceberg scan plan kind {found} is unsupported")]
-    UnknownPlan { found: i32 },
-    #[error("Iceberg scan projection kind {found} is unsupported")]
-    UnknownProjection { found: i32 },
+    pub(super) scan: ColumnarScan,
+    pub(super) worker: Option<WorkerReopenSpec>,
 }

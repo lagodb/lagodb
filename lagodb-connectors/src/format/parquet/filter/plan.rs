@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use lagodb_core::expr::pushdown::{FilterEvaluation, PredicatePlan};
+use lagodb_core::expr::pushdown::{FilterEvaluation, PredicateTranslation};
 use lagodb_core::expr::{BooleanTestKind, RuntimeValueId};
 use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
 use pgrx::pg_sys;
@@ -90,16 +90,16 @@ impl PlannedNode {
     /// [`Self::row_filter`] keeps, or nothing. Only sets stay out.
     pub(super) fn evaluation(&self) -> FilterEvaluation {
         let Ok(plan) = self.row_filter::<(), Infallible>(
-            &|_| Ok(PredicatePlan::Exact(())),
+            &|_| Ok(PredicateTranslation::Exact(())),
             |_| (),
             |_| (),
         );
         match plan {
-            PredicatePlan::Unsupported => FilterEvaluation::PruningOnly,
-            PredicatePlan::Partial(()) => FilterEvaluation::Projected,
-            PredicatePlan::Exact(())
-            | PredicatePlan::ExactNoComplement(())
-            | PredicatePlan::Conservative(()) => FilterEvaluation::PerRow,
+            PredicateTranslation::Unsupported => FilterEvaluation::PruningOnly,
+            PredicateTranslation::Partial(()) => FilterEvaluation::Projected,
+            PredicateTranslation::Exact(())
+            | PredicateTranslation::ExactNoComplement(())
+            | PredicateTranslation::Conservative(()) => FilterEvaluation::PerRow,
         }
     }
 
@@ -109,10 +109,10 @@ impl PlannedNode {
     /// bound tree projects identically (`ParquetNode::row_filter`).
     pub(super) fn row_filter<T, E>(
         &self,
-        leaf: &impl Fn(&Self) -> Result<PredicatePlan<T>, E>,
+        leaf: &impl Fn(&Self) -> Result<PredicateTranslation<T>, E>,
         conjunction: fn(Vec<T>) -> T,
         disjunction: fn(Vec<T>) -> T,
-    ) -> Result<PredicatePlan<T>, E> {
+    ) -> Result<PredicateTranslation<T>, E> {
         let children = |nodes: &[Self]| {
             nodes
                 .iter()
@@ -120,12 +120,12 @@ impl PlannedNode {
                 .collect::<Result<Vec<_>, E>>()
         };
         Ok(match self {
-            Self::InSet { .. } => PredicatePlan::Unsupported,
+            Self::InSet { .. } => PredicateTranslation::Unsupported,
             Self::And(nodes) => {
-                PredicatePlan::conjunction(children(nodes)?, conjunction)
+                PredicateTranslation::conjunction(children(nodes)?, conjunction)
             }
             Self::Or(nodes) => {
-                PredicatePlan::disjunction(children(nodes)?, disjunction)
+                PredicateTranslation::disjunction(children(nodes)?, disjunction)
             }
             node => leaf(node)?,
         })

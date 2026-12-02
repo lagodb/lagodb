@@ -1,10 +1,10 @@
-//! Provider-neutral predicate-tree negotiation.
+//! Provider-neutral predicate-tree translation.
 
 use super::PredicateExpr;
 use crate::expr::BooleanTestKind;
 
-/// Provider-owned result of negotiating one predicate tree.
-pub enum PredicatePlan<P> {
+/// Provider-owned result of translating one predicate tree.
+pub enum PredicateTranslation<P> {
     Unsupported,
     /// A safe widened tree whose provider artifact omits at least one child.
     /// The framework must reconstruct this predicate from independently
@@ -18,7 +18,7 @@ pub enum PredicatePlan<P> {
     ExactNoComplement(P),
 }
 
-impl<P> PredicatePlan<P> {
+impl<P> PredicateTranslation<P> {
     pub fn into_predicate(self) -> Option<P> {
         match self {
             Self::Unsupported => None,
@@ -29,7 +29,7 @@ impl<P> PredicatePlan<P> {
         }
     }
 
-    /// Negotiate a conjunction. Unsupported children are safely omitted and
+    /// Translate a conjunction. Unsupported children are safely omitted and
     /// mark the artifact dependency-incomplete; no accepted child means
     /// unsupported.
     pub fn conjunction(
@@ -75,7 +75,7 @@ impl<P> PredicatePlan<P> {
         }
     }
 
-    /// Negotiate a disjunction. Every branch must be accepted because
+    /// Translate a disjunction. Every branch must be accepted because
     /// omitting one would create false negatives.
     pub fn disjunction(
         children: impl IntoIterator<Item = Self>,
@@ -130,74 +130,78 @@ impl<P> PredicatePlan<P> {
     }
 }
 
-/// Typed provider adapter for one [`PredicateExpr`] specialization.
+/// Typed provider translator for one [`PredicateExpr`] specialization.
 ///
 /// The shared tree walker owns AND widening, complete-OR, and exact-NOT
 /// semantics. Implementations decide only leaf capability and construction of
 /// their provider-owned immutable artifact.
-pub trait PredicatePlanner<S, O> {
+pub trait PredicateTranslator<S, O> {
     type Predicate;
     type Error;
 
-    fn always_true(&self) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    fn always_true(
+        &self,
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
-    fn always_false(&self) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    fn always_false(
+        &self,
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn strict_true(
         &self,
         value: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn strict_false(
         &self,
         value: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn comparison(
         &self,
         operator: &O,
         left: &S,
         right: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn boolean_test(
         &self,
         kind: BooleanTestKind,
         value: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn is_null(
         &self,
         value: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn is_not_null(
         &self,
         value: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn is_nan(
         &self,
         value: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn is_not_nan(
         &self,
         value: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn starts_with(
         &self,
         value: &S,
         prefix: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn in_set(
         &self,
         operator: &O,
         value: &S,
         set: &S,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     fn conjunction(&self, children: Vec<Self::Predicate>) -> Self::Predicate;
 
@@ -207,58 +211,62 @@ pub trait PredicatePlanner<S, O> {
 }
 
 impl<S, O> PredicateExpr<S, O> {
-    pub fn plan_with<P>(
+    pub fn translate_with<P>(
         &self,
-        planner: &P,
-    ) -> Result<PredicatePlan<P::Predicate>, P::Error>
+        translator: &P,
+    ) -> Result<PredicateTranslation<P::Predicate>, P::Error>
     where
-        P: PredicatePlanner<S, O>,
+        P: PredicateTranslator<S, O>,
     {
         match self {
-            Self::AlwaysTrue => planner.always_true(),
-            Self::AlwaysFalse => planner.always_false(),
-            Self::StrictTrue(value) => planner.strict_true(value),
-            Self::StrictFalse(value) => planner.strict_false(value),
+            Self::AlwaysTrue => translator.always_true(),
+            Self::AlwaysFalse => translator.always_false(),
+            Self::StrictTrue(value) => translator.strict_true(value),
+            Self::StrictFalse(value) => translator.strict_false(value),
             Self::Comparison {
                 operator,
                 left,
                 right,
-            } => planner.comparison(operator, left, right),
-            Self::BooleanTest { kind, value } => planner.boolean_test(*kind, value),
-            Self::IsNull(value) => planner.is_null(value),
-            Self::IsNotNull(value) => planner.is_not_null(value),
-            Self::IsNan(value) => planner.is_nan(value),
-            Self::IsNotNan(value) => planner.is_not_nan(value),
-            Self::StartsWith { value, prefix } => planner.starts_with(value, prefix),
+            } => translator.comparison(operator, left, right),
+            Self::BooleanTest { kind, value } => {
+                translator.boolean_test(*kind, value)
+            }
+            Self::IsNull(value) => translator.is_null(value),
+            Self::IsNotNull(value) => translator.is_not_null(value),
+            Self::IsNan(value) => translator.is_nan(value),
+            Self::IsNotNan(value) => translator.is_not_nan(value),
+            Self::StartsWith { value, prefix } => {
+                translator.starts_with(value, prefix)
+            }
             Self::InSet {
                 operator,
                 value,
                 set,
-            } => planner.in_set(operator, value, set),
+            } => translator.in_set(operator, value, set),
             Self::And(children) => {
                 let children = children
                     .iter()
-                    .map(|child| child.plan_with(planner))
+                    .map(|child| child.translate_with(translator))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(PredicatePlan::conjunction(children, |children| {
-                    planner.conjunction(children)
+                Ok(PredicateTranslation::conjunction(children, |children| {
+                    translator.conjunction(children)
                 }))
             }
             Self::Or(children) => {
                 let children = children
                     .iter()
-                    .map(|child| child.plan_with(planner))
+                    .map(|child| child.translate_with(translator))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(PredicatePlan::disjunction(children, |children| {
-                    planner.disjunction(children)
+                Ok(PredicateTranslation::disjunction(children, |children| {
+                    translator.disjunction(children)
                 }))
             }
             Self::Not(child) => {
                 if let Self::BooleanTest { kind, value } = child.as_ref() {
-                    return planner.boolean_test(kind.negated(), value);
+                    return translator.boolean_test(kind.negated(), value);
                 }
-                let child = child.plan_with(planner)?;
-                Ok(child.negate(|predicate| planner.negate(predicate)))
+                let child = child.translate_with(translator)?;
+                Ok(child.negate(|predicate| translator.negate(predicate)))
             }
         }
     }

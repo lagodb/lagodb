@@ -1,40 +1,33 @@
 use std::mem::size_of;
 
-use arrow_schema::SchemaRef;
 use bincode::Options;
 use serde::Serialize;
 
-use super::super::{
-    TaskRange, WorkerFileRecord, WorkerTaskMetadata, WorkerTaskMetadataCodec, codec,
+use super::decode::{
+    DESCRIPTOR_BYTES, FILES_DIRECTORY, GROUP_COUNT, GROUPS_DIRECTORY, HEADER_BYTES,
+    METADATA_DESCRIPTOR, PayloadLayout, RANGE_BYTES, RANGES_DIRECTORY, SPLIT,
 };
 use super::{
-    DESCRIPTOR_BYTES, FILES_DIRECTORY, GROUP_COUNT, GROUPS_DIRECTORY, HEADER_BYTES,
-    METADATA_COUNT, METADATA_DIRECTORY, PayloadLayout, RANGE_BYTES, RANGES_DIRECTORY,
-    SCHEMA_DESCRIPTOR, SPLIT,
+    PayloadCodec, TaskFileRecord, TaskInventoryMetadata, TaskInventoryMetadataCodec,
+    TaskRange,
 };
 use crate::scan::ScanError;
 
-pub(in super::super) struct FlatPayloadEncoder {
+pub(super) struct FlatPayloadEncoder {
     bytes: Vec<u8>,
     base: usize,
     ranges: usize,
 }
 
 impl FlatPayloadEncoder {
-    pub(in super::super) fn encode(
+    pub(super) fn encode(
         prefix: &[u8],
-        schema: &SchemaRef,
-        metadata: &[WorkerTaskMetadata],
-        files: &[WorkerFileRecord],
+        metadata: &TaskInventoryMetadata,
+        files: &[TaskFileRecord],
         ranges: &[TaskRange],
         groups: &[Box<[u32]>],
     ) -> Result<Box<[u8]>, ScanError> {
-        let metadata_directory = HEADER_BYTES;
-        let files_directory = PayloadLayout::section_end(
-            metadata_directory,
-            metadata.len(),
-            DESCRIPTOR_BYTES,
-        )?;
+        let files_directory = HEADER_BYTES;
         let ranges_offset = PayloadLayout::section_end(
             files_directory,
             files.len(),
@@ -49,8 +42,8 @@ impl FlatPayloadEncoder {
         )?;
         let base = prefix.len();
         let total = base.checked_add(blob_offset).ok_or_else(|| {
-            ScanError::WorkerPayload(
-                "Iceberg worker payload length overflowed usize".to_owned(),
+            ScanError::worker_payload(
+                "Iceberg worker payload length overflowed usize",
             )
         })?;
         let mut bytes = Vec::with_capacity(total);
@@ -61,22 +54,13 @@ impl FlatPayloadEncoder {
             base,
             ranges: ranges_offset,
         };
-        encoder.put_count(METADATA_COUNT, metadata.len(), "metadata")?;
         encoder.put_count(GROUP_COUNT, groups.len(), "group")?;
-        encoder.put_u64(METADATA_DIRECTORY, metadata_directory as u64);
         encoder.put_u64(FILES_DIRECTORY, files_directory as u64);
         encoder.put_u64(RANGES_DIRECTORY, ranges_offset as u64);
         encoder.put_u64(GROUPS_DIRECTORY, groups_directory as u64);
 
-        let descriptor = encoder.append_binary(schema)?;
-        encoder.put_descriptor(SCHEMA_DESCRIPTOR, descriptor);
-        for (index, metadata) in metadata.iter().enumerate() {
-            let descriptor = encoder.append_metadata(metadata)?;
-            encoder.put_descriptor(
-                metadata_directory + index * DESCRIPTOR_BYTES,
-                descriptor,
-            );
-        }
+        let metadata_descriptor = encoder.append_metadata(metadata)?;
+        encoder.put_descriptor(METADATA_DESCRIPTOR, metadata_descriptor);
         for (index, file) in files.iter().enumerate() {
             let descriptor = encoder.append_binary(file)?;
             encoder.put_descriptor(
@@ -91,8 +75,8 @@ impl FlatPayloadEncoder {
             let start = encoder.bytes.len() - encoder.base;
             let bytes =
                 group.len().checked_mul(size_of::<u32>()).ok_or_else(|| {
-                    ScanError::WorkerPayload(
-                        "Iceberg group byte length overflowed usize".to_owned(),
+                    ScanError::worker_payload(
+                        "Iceberg group byte length overflowed usize",
                     )
                 })?;
             encoder.bytes.reserve(bytes);
@@ -114,7 +98,7 @@ impl FlatPayloadEncoder {
         kind: &'static str,
     ) -> Result<(), ScanError> {
         let value = u32::try_from(value).map_err(|_| {
-            ScanError::WorkerPayload(format!("Iceberg {kind} inventory exceeds u32"))
+            ScanError::worker_payload(format!("Iceberg {kind} inventory exceeds u32"))
         })?;
         self.put_u32(offset, value);
         Ok(())
@@ -125,16 +109,16 @@ impl FlatPayloadEncoder {
         value: &T,
     ) -> Result<(usize, usize), ScanError> {
         let offset = self.bytes.len() - self.base;
-        codec().serialize_into(&mut self.bytes, value)?;
+        PayloadCodec::options().serialize_into(&mut self.bytes, value)?;
         Ok((offset, self.bytes.len() - self.base - offset))
     }
 
     fn append_metadata(
         &mut self,
-        metadata: &WorkerTaskMetadata,
+        metadata: &TaskInventoryMetadata,
     ) -> Result<(usize, usize), ScanError> {
         let offset = self.bytes.len() - self.base;
-        WorkerTaskMetadataCodec::encode_into(&mut self.bytes, metadata)?;
+        TaskInventoryMetadataCodec::encode_into(&mut self.bytes, metadata)?;
         Ok((offset, self.bytes.len() - self.base - offset))
     }
 

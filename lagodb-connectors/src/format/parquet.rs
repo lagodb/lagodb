@@ -21,7 +21,7 @@ use super::{
 pub(crate) use columnar::{DeclaredColumn, ParquetColumnarBinding};
 pub(crate) use filter::{
     ParquetBoundPredicate, ParquetFilePredicate, ParquetFilterPlanner,
-    ParquetPlannedPredicate, ParquetRuntimePlanner,
+    ParquetPlannedPredicate, ParquetRuntimePredicateTranslator,
 };
 pub(crate) use output_writer::ParquetOutputWriter;
 pub(crate) use read_binding::ParquetReadBinding;

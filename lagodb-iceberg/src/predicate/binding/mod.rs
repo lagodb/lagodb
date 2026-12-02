@@ -5,7 +5,7 @@ mod datum;
 
 use iceberg_lite::expr::Predicate;
 use lagodb_core::expr::RuntimeValueBindings;
-use lagodb_core::expr::pushdown::{FilterBindResult, PredicatePlan};
+use lagodb_core::expr::pushdown::{FilterBindResult, PredicateTranslation};
 
 use crate::predicate::error::IcebergFilterError;
 use crate::predicate::ir::IcebergPlannedPredicate;
@@ -29,11 +29,14 @@ enum RowFilter {
 }
 
 impl RowFilter {
-    fn into_plan(self, pruning: &Predicate) -> PredicatePlan<Predicate> {
+    fn into_translation(
+        self,
+        pruning: &Predicate,
+    ) -> PredicateTranslation<Predicate> {
         match self {
-            Self::Whole => PredicatePlan::Exact(pruning.clone()),
-            Self::Projected(predicate) => PredicatePlan::Partial(predicate),
-            Self::Skipped => PredicatePlan::Unsupported,
+            Self::Whole => PredicateTranslation::Exact(pruning.clone()),
+            Self::Projected(predicate) => PredicateTranslation::Partial(predicate),
+            Self::Skipped => PredicateTranslation::Unsupported,
         }
     }
 }

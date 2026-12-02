@@ -3,8 +3,8 @@ use arrow_schema::SchemaRef;
 use lagodb_core::diag::{PgReportError, SqlStateError};
 use lagodb_core::expr::ExpressionCodecError;
 use lagodb_core::expr::pushdown::{
-    CostedConjunct, FilterPlanningContext, FilterPushdown, PredicatePlan,
-    PruningEstimate, RelationFilterEstimator,
+    CostedConjunct, FilterPlanningContext, FilterPushdownPlanner,
+    PredicateTranslation, PruningEstimate, RelationFilterEstimator,
 };
 use lagodb_core::handles::ExecutorHandle;
 use lagodb_core::plan_data::{PlanDataError, PlanDataReader, PlanDataWriter};
@@ -377,7 +377,7 @@ pub trait TableScanProvider: Send + Sync + 'static {
     /// PostgreSQL storage objects routed to this callback implementation.
     const ROUTES: TableScanRoutes;
 
-    type Filter: FilterPushdown;
+    type FilterPlanner: FilterPushdownPlanner;
     type Predicate: 'static;
     type ScanPlan: 'static;
     type BoundScan: Send + Sync + 'static;
@@ -386,8 +386,7 @@ pub trait TableScanProvider: Send + Sync + 'static {
     type Error: SqlStateError
         + From<PlanDataError>
         + From<ExpressionCodecError>
-        + From<RuntimePredicateCodecError>
-        + From<<Self::Filter as FilterPushdown>::Error>;
+        + From<RuntimePredicateCodecError>;
 
     /// Return whether this provider owns the supplied valid foreign server.
     /// The runtime calls this only during foreign-table path planning and only
@@ -397,16 +396,13 @@ pub trait TableScanProvider: Send + Sync + 'static {
         false
     }
 
-    /// Construct the predicate planner for this table-scan planning attempt.
-    /// Providers may override this to supply relation-scoped metadata while
-    /// keeping the shared filter contract independent of storage adapters.
+    /// Construct the relation-scoped predicate planner for this table-scan
+    /// planning attempt.
     fn begin_filter_planning(
         &self,
-        _scan: &ScanPlanningContext<'_>,
+        scan: &ScanPlanningContext<'_>,
         context: &FilterPlanningContext,
-    ) -> Result<<Self::Filter as FilterPushdown>::Planner, Self::Error> {
-        Self::Filter::begin_filter_planning(context).map_err(Into::into)
-    }
+    ) -> Result<Self::FilterPlanner, Self::Error>;
 
     /// Plan the requested source projection and expose its Arrow representation.
     /// The query engine owns expression admission against that schema; storage
@@ -458,11 +454,11 @@ pub trait TableScanProvider: Send + Sync + 'static {
     /// Negotiate a concrete static or dynamic predicate against the immutable
     /// statement-bound schema and snapshot. This is the sole provider
     /// capability policy used by support probing and final task planning.
-    fn plan_predicate(
+    fn negotiate_predicate(
         &self,
         bound: &Self::BoundScan,
         predicate: &RuntimePruningPredicate<'_>,
-    ) -> Result<PredicatePlan<Self::Predicate>, Self::Error>;
+    ) -> Result<PredicateTranslation<Self::Predicate>, Self::Error>;
 
     /// Plan physical tasks separately from [`Self::bind_scan`], so binding a
     /// schema does not enumerate files. Metadata COUNT candidates request tasks

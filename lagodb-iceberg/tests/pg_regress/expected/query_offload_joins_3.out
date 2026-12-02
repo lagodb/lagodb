@@ -1443,10 +1443,10 @@ JOIN (
 ORDER BY a.label;
                                      QUERY PLAN                                     
 ------------------------------------------------------------------------------------
- Sort
-   Sort Key: a.label
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: a.label ASC NULLS LAST
          ->  Projection
                ->  Hash Join
                      Join Type: Inner

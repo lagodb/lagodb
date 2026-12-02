@@ -210,9 +210,9 @@ impl FdwScan for LagodbIceberg {
 
     unsafe fn reinitialize_dsm(
         state: &mut Self::State,
-        coordinate: *mut core::ffi::c_void,
+        _coordinate: *mut core::ffi::c_void,
     ) -> Result<(), ForeignScanError> {
-        unsafe { state.reinitialize_dsm(coordinate) }
+        state.reinitialize_dsm()
     }
 
     unsafe fn initialize_worker(

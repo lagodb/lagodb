@@ -16,7 +16,7 @@ use pgrx::pg_sys;
 use super::super::provider::LagodbIceberg;
 use super::ForeignMutationScan;
 use crate::predicate::IcebergBoundPredicate;
-use crate::scan::{PreparedRowScan, ReaderPredicate};
+use crate::scan::{PreparedScan, ReaderPredicate};
 
 use execution::{PostgresParallelScan, SerialScan};
 use mutation::{MutationTargetScan, PreparedMutationScan};
@@ -30,7 +30,7 @@ pub(crate) struct IcebergFdwScanState {
 /// PostgreSQL makes externally visible. Begin constructs the first state;
 /// Start consumes it and returns its successor.
 enum ScanExecutionState {
-    SerialAwaitingStart(PreparedRowScan),
+    SerialAwaitingStart(PreparedScan),
     SerialScan(SerialScan),
     /// Spans Start: Gather initializes DSM before the leader runs its subplan,
     /// reinitializes it after a rescan whether or not the leader started, and
@@ -142,11 +142,8 @@ impl IcebergFdwScanState {
         unsafe { self.parallel_mut().initialize_dsm(coordinate) }
     }
 
-    pub(crate) unsafe fn reinitialize_dsm(
-        &mut self,
-        coordinate: *mut c_void,
-    ) -> Result<(), ForeignScanError> {
-        unsafe { self.parallel_mut().reinitialize_dsm(coordinate) }
+    pub(crate) fn reinitialize_dsm(&mut self) -> Result<(), ForeignScanError> {
+        self.parallel_mut().reinitialize_dsm()
     }
 
     pub(crate) unsafe fn initialize_worker(

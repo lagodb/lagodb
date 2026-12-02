@@ -3,7 +3,7 @@
 use core::fmt::Write;
 
 use lagodb_core::datum::Decimal128Semantics;
-use lagodb_core::expr::pushdown::{FilterEvaluation, PredicatePlan};
+use lagodb_core::expr::pushdown::{FilterEvaluation, PredicateTranslation};
 use lagodb_core::expr::{
     BooleanTestKind, PgBpcharSemantics, PgComparisonKind, RuntimeValueId,
 };
@@ -78,27 +78,27 @@ impl PlannedNode {
     /// them (`PredicateBinder::bind_logical`). Only AND and OR can hold a set
     /// because negation refuses Conservative plans.
     pub(in crate::predicate) fn evaluation(&self) -> FilterEvaluation {
-        match self.row_filter_plan() {
-            PredicatePlan::Unsupported => FilterEvaluation::PruningOnly,
-            PredicatePlan::Partial(()) => FilterEvaluation::Projected,
-            PredicatePlan::Exact(())
-            | PredicatePlan::ExactNoComplement(())
-            | PredicatePlan::Conservative(()) => FilterEvaluation::PerRow,
+        match self.row_filter_translation() {
+            PredicateTranslation::Unsupported => FilterEvaluation::PruningOnly,
+            PredicateTranslation::Partial(()) => FilterEvaluation::Projected,
+            PredicateTranslation::Exact(())
+            | PredicateTranslation::ExactNoComplement(())
+            | PredicateTranslation::Conservative(()) => FilterEvaluation::PerRow,
         }
     }
 
-    fn row_filter_plan(&self) -> PredicatePlan<()> {
+    fn row_filter_translation(&self) -> PredicateTranslation<()> {
         match self {
-            Self::InSet { .. } => PredicatePlan::Unsupported,
-            Self::And(nodes) => PredicatePlan::conjunction(
-                nodes.iter().map(Self::row_filter_plan),
+            Self::InSet { .. } => PredicateTranslation::Unsupported,
+            Self::And(nodes) => PredicateTranslation::conjunction(
+                nodes.iter().map(Self::row_filter_translation),
                 |_| (),
             ),
-            Self::Or(nodes) => PredicatePlan::disjunction(
-                nodes.iter().map(Self::row_filter_plan),
+            Self::Or(nodes) => PredicateTranslation::disjunction(
+                nodes.iter().map(Self::row_filter_translation),
                 |_| (),
             ),
-            _ => PredicatePlan::Exact(()),
+            _ => PredicateTranslation::Exact(()),
         }
     }
 

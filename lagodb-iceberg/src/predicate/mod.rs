@@ -12,4 +12,4 @@ pub(crate) use binding::IcebergBoundPredicate;
 pub(crate) use error::IcebergFilterError;
 pub(crate) use ir::IcebergPlannedPredicate;
 pub(crate) use planning::{IcebergFilterPlanner, PredicateStorageContract};
-pub(crate) use runtime::IcebergRuntimePlanner;
+pub(crate) use runtime::IcebergRuntimePredicateTranslator;

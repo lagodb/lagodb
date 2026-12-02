@@ -1,6 +1,6 @@
 //! Visible rows returned by the delete-aware ANALYZE reader.
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::RecordBatch;
 use lagodb_arrow::{ArrowColumnDecoder, BoundBatch};
 use lagodb_core::prelude::*;
 
@@ -8,7 +8,7 @@ use super::cursor::RowIdentity;
 use crate::error::IcebergError;
 use crate::managed_table::ManagedResult;
 use crate::scan::batch::{
-    InterruptibleArrowBatches, RowLocationLayout, position_unchecked,
+    InterruptibleArrowBatches, RowLocationLayout, RowPositions,
 };
 
 /// Reader output in planned `(file, position)` order.
@@ -29,7 +29,7 @@ pub(super) struct ReturnedRows {
 
 struct ReturnedBatch {
     decoded: BoundBatch,
-    positions: Int64Array,
+    positions: RowPositions,
 }
 
 /// The reader's current row; valid until the reader advances.
@@ -139,7 +139,7 @@ impl ReturnedRow<'_> {
             // SAFETY: `row` is within the batch, and Iceberg's row-number
             // producer supplies non-null, non-negative positions before
             // publishing it.
-            position: unsafe { position_unchecked(&self.batch.positions, self.row) },
+            position: unsafe { self.batch.positions.get_unchecked(self.row) },
         }
     }
 

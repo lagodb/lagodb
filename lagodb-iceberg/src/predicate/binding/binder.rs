@@ -2,7 +2,7 @@
 
 use iceberg_lite::expr::Predicate;
 use lagodb_core::datum::ArrayDatumLayout;
-use lagodb_core::expr::pushdown::{FilterBindResult, PredicatePlan};
+use lagodb_core::expr::pushdown::{FilterBindResult, PredicateTranslation};
 use lagodb_core::expr::{PgComparisonKind, RuntimeValue, RuntimeValueBindings};
 
 use crate::predicate::error::IcebergFilterError;
@@ -276,24 +276,24 @@ impl<'a> PredicateBinder<'a> {
             LogicalKind::Or => Predicate::or,
         };
         let mut pruning: Option<Predicate> = None;
-        let mut row_plans: Option<Vec<PredicatePlan<Predicate>>> = None;
+        let mut row_translations: Option<Vec<PredicateTranslation<Predicate>>> = None;
 
         for child in children {
             let Some(bound) = self.bind_node(child, negated)? else {
                 return Ok(None);
             };
-            match (&mut row_plans, bound.row_filter) {
+            match (&mut row_translations, bound.row_filter) {
                 (None, RowFilter::Whole) => {}
-                (Some(plans), row_filter) => {
-                    plans.push(row_filter.into_plan(&bound.pruning));
+                (Some(translations), row_filter) => {
+                    translations.push(row_filter.into_translation(&bound.pruning));
                 }
                 (None, row_filter) => {
-                    let mut plans = Vec::with_capacity(children.len());
+                    let mut translations = Vec::with_capacity(children.len());
                     if let Some(prior) = &pruning {
-                        plans.push(PredicatePlan::Exact(prior.clone()));
+                        translations.push(PredicateTranslation::Exact(prior.clone()));
                     }
-                    plans.push(row_filter.into_plan(&bound.pruning));
-                    row_plans = Some(plans);
+                    translations.push(row_filter.into_translation(&bound.pruning));
+                    row_translations = Some(translations);
                 }
             }
             pruning = Some(match pruning {
@@ -303,18 +303,23 @@ impl<'a> PredicateBinder<'a> {
         }
 
         let pruning = pruning.expect("logical filter nodes are non-empty");
-        let row_filter = match row_plans {
+        let row_filter = match row_translations {
             None => RowFilter::Whole,
-            Some(plans) => {
-                let plan = match kind {
-                    LogicalKind::And => PredicatePlan::conjunction(plans, |items| {
-                        Self::reduce(items, Predicate::and)
-                    }),
-                    LogicalKind::Or => PredicatePlan::disjunction(plans, |items| {
-                        Self::reduce(items, Predicate::or)
-                    }),
+            Some(translations) => {
+                let translated = match kind {
+                    LogicalKind::And => {
+                        PredicateTranslation::conjunction(translations, |items| {
+                            Self::reduce(items, Predicate::and)
+                        })
+                    }
+                    LogicalKind::Or => {
+                        PredicateTranslation::disjunction(translations, |items| {
+                            Self::reduce(items, Predicate::or)
+                        })
+                    }
                 };
-                plan.into_predicate()
+                translated
+                    .into_predicate()
                     .map_or(RowFilter::Skipped, RowFilter::Projected)
             }
         };

@@ -1,6 +1,6 @@
 //! Slot-first cursor for managed-table mutation scans.
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::RecordBatch;
 use lagodb_arrow::{ArrowColumnDecoder, BoundBatch};
 use lagodb_core::prelude::*;
 use pgrx::pg_sys;
@@ -8,8 +8,8 @@ use pgrx::pg_sys;
 use crate::managed_table::access::mutation::{
     IcebergFileSource, IcebergModifyQueryState,
 };
-use crate::scan::RowLocationScanInput;
-use crate::scan::batch::{ArrowBatches, RowLocationLayout, position_unchecked};
+use crate::scan::PositionedBatches;
+use crate::scan::batch::{ArrowBatches, RowLocationLayout, RowPositions};
 use crate::write::IcebergFileId;
 
 /// Row-location-bearing cursor for a managed-table modification scan.
@@ -19,14 +19,14 @@ pub(crate) struct ManagedMutationCursor {
 
 impl ManagedMutationCursor {
     pub(crate) fn new(
-        input: RowLocationScanInput,
+        batches: PositionedBatches,
         binding: ModifyScanBinding<IcebergModifyQueryState>,
         table_oid: pg_sys::Oid,
     ) -> Self {
         Self {
             inner: MutationBatchCursor {
-                source: input.source,
-                decoder: input.decoder,
+                source: batches.source,
+                decoder: batches.decoder,
                 current: None,
                 row_location_layout: None,
                 row_index: 0,
@@ -49,7 +49,7 @@ impl ManagedMutationCursor {
 
 struct MutationBoundBatch {
     decoded: BoundBatch,
-    positions: Int64Array,
+    positions: RowPositions,
     file_id: IcebergFileId,
 }
 
@@ -83,7 +83,7 @@ impl MutationBatchCursor {
         };
         let file_id = self.context.register_file(locations.file_path())?;
         let positions = locations.into_positions();
-        // SAFETY: RowLocationScanInput preserves the ReadSchemaBinding pairing;
+        // SAFETY: PositionedBatches preserves the ReadSchemaBinding pairing;
         // iceberg-lite transforms file batches to that projected scan schema.
         let decoded = unsafe { self.decoder.bind_batch_unchecked(batch) };
         Ok(Some(MutationBoundBatch {
@@ -110,8 +110,7 @@ impl MutationBatchCursor {
                 }?;
                 // SAFETY: the position array belongs to the same bound batch,
                 // and the decoder row count is that RecordBatch's row count.
-                let position =
-                    unsafe { position_unchecked(&bound.positions, row_index) };
+                let position = unsafe { bound.positions.get_unchecked(row_index) };
                 let tid = IcebergModifyQueryState::encode_row_identity(
                     bound.file_id,
                     &position,

@@ -23,7 +23,7 @@ pub use estimate::{
 };
 pub use ir::{PredicateExpr, PredicateFragment, ScalarExpr};
 pub(crate) use negotiate::{FilterNegotiator, ScanClauseSource};
-pub use negotiation::{CostedConjunct, QueryPruningPlan, QueryPruningPlanner};
+pub use negotiation::{CostedConjunct, NegotiatedPruning, QueryPruningNegotiator};
 pub(crate) use normalize::RelationExpressionNormalizer;
 pub use normalize::{NormalizedPredicate, QueryExpressionNormalizer};
 pub use plan_set::FilterPlanSummary;
@@ -33,4 +33,4 @@ pub(crate) use plan_set::{
 };
 pub(crate) use runtime::{RelationFilterBinding, RelationFilterBindingError};
 pub use scope::{QueryExpressionScope, SourceEntry};
-pub use tree::{PredicatePlan, PredicatePlanner};
+pub use tree::{PredicateTranslation, PredicateTranslator};

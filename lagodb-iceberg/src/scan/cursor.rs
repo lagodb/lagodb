@@ -1,4 +1,4 @@
-//! PostgreSQL row-materialization cursor shared by scan adapters.
+//! PostgreSQL tuple-slot cursor shared by scan adapters.
 
 use arrow_array::RecordBatch;
 use lagodb_arrow::{ArrowColumnDecoder, BoundBatch};
@@ -7,14 +7,14 @@ use lagodb_core::tuple::SlotDatumWriter;
 use super::batch::ArrowBatches;
 use crate::error::IcebergResult;
 
-pub(crate) struct PgRowCursor<I = ArrowBatches> {
+pub(crate) struct SlotCursor<I = ArrowBatches> {
     source: I,
     decoder: ArrowColumnDecoder,
     current: Option<BoundBatch>,
     row_index: usize,
 }
 
-impl<I> PgRowCursor<I>
+impl<I> SlotCursor<I>
 where
     I: Iterator<Item = IcebergResult<RecordBatch>>,
 {

@@ -3,7 +3,7 @@
 use core::ffi::c_void;
 
 use crate::scan::parallel::PostgresParallelExecution;
-use crate::scan::{PgRowCursor, PreparedRowScan, ReaderPredicate};
+use crate::scan::{PreparedScan, ReaderPredicate, SlotCursor};
 use lagodb_core::customscan::provider::{
     CustomScanError, NextSlotAttempt, NextSlotEmitter, NextSlotResult,
 };
@@ -12,21 +12,21 @@ use pgrx::pg_sys;
 
 /// Serial PostgreSQL CustomScan execution.
 pub(super) struct SerialScan {
-    cursor: PgRowCursor,
-    prepared: PreparedRowScan,
+    cursor: SlotCursor,
+    prepared: PreparedScan,
 }
 
 impl SerialScan {
     pub(super) fn task_metrics(&self) -> Option<TableScanTaskMetrics> {
-        self.prepared.query_task_metrics()
+        self.prepared.task_metrics()
     }
 
     pub(super) fn new(
-        mut prepared: PreparedRowScan,
+        mut prepared: PreparedScan,
         predicate: ReaderPredicate,
     ) -> Result<Self, CustomScanError> {
         prepared.rebind_reader_filter(predicate);
-        let cursor = prepared.open_row_cursor()?;
+        let cursor = prepared.open_cursor()?;
         Ok(Self { cursor, prepared })
     }
 
@@ -50,7 +50,7 @@ impl SerialScan {
         if let Some(predicate) = replacement {
             self.prepared.rebind_reader_filter(predicate);
         }
-        self.cursor = self.prepared.open_row_cursor()?;
+        self.cursor = self.prepared.open_cursor()?;
         Ok(())
     }
 }
@@ -58,17 +58,15 @@ impl SerialScan {
 /// PostgreSQL native-parallel CustomScan execution under `Gather`.
 pub(super) struct PostgresParallelScan {
     execution: PostgresParallelExecution,
-    prepared: PreparedRowScan,
+    prepared: PreparedScan,
 }
 
 impl PostgresParallelScan {
     pub(super) fn task_metrics(&self) -> Option<TableScanTaskMetrics> {
-        self.prepared.query_task_metrics()
+        self.prepared.task_metrics()
     }
 
-    pub(super) fn new(
-        mut prepared: PreparedRowScan,
-    ) -> Result<Self, CustomScanError> {
+    pub(super) fn new(mut prepared: PreparedScan) -> Result<Self, CustomScanError> {
         let mut execution = PostgresParallelExecution::new();
         if unsafe { pg_sys::ParallelWorkerNumber } < 0 {
             execution.prepare(&mut prepared)?;
@@ -131,15 +129,8 @@ impl PostgresParallelScan {
             .map_err(Into::into)
     }
 
-    pub(super) unsafe fn reinitialize_dsm(
-        &mut self,
-        coordinate: *mut c_void,
-    ) -> Result<(), CustomScanError> {
-        unsafe {
-            self.execution
-                .reinitialize_shared(coordinate, &self.prepared)
-        }
-        .map_err(Into::into)
+    pub(super) fn reinitialize_dsm(&mut self) -> Result<(), CustomScanError> {
+        self.execution.reinitialize_shared().map_err(Into::into)
     }
 
     pub(super) unsafe fn initialize_worker(

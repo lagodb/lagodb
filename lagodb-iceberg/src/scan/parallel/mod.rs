@@ -1,126 +1,74 @@
-//! Worker-local Iceberg reader over a leader-planned task inventory.
+//! Immutable shared Iceberg task inventory and native parallel scan coordination.
 
 mod execution;
 mod grouping;
 mod payload;
 
-use std::sync::{Arc, Mutex};
-
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
-use iceberg_lite::arrow::ArrowReaderBuilder;
-use iceberg_lite::io::FileIO;
-use iceberg_lite::scan::{ArrowRecordBatchIterator, FileScanTask};
-use lagodb_arrow::scan::TableScanStream;
-use lagodb_core::runtime_api::SourceWorkId;
+use iceberg_lite::scan::FileScanTask;
+use iceberg_lite::spec::SchemaRef as IcebergSchemaRef;
 
 use super::ScanError;
 pub(crate) use execution::PostgresParallelExecution;
-pub(crate) use grouping::{TaskGrouping, TaskGroupingConfig, TaskGroupingError};
-use payload::WorkerSourcePayload;
+pub(crate) use grouping::{
+    GroupedTaskRanges, TaskGrouping, TaskGroupingConfig, TaskGroupingError,
+};
+use payload::{DecodedTaskInventory, TaskInventoryPayload};
 
-pub(crate) struct WorkerSource {
-    file_io: FileIO,
-    schema: SchemaRef,
-    inventory: Mutex<payload::DecodedTaskInventory>,
+/// Immutable zero-copy task inventory over a DSM-backed payload.
+///
+/// Claim uniqueness belongs to the execution coordinator (PostgreSQL's atomic
+/// DSM counter for native parallel scans, or static stage partitioning for
+/// query-offload workers), never to this read-only inventory.
+pub(crate) struct TaskInventory {
+    inner: DecodedTaskInventory,
 }
 
-impl WorkerSource {
-    pub(crate) fn encode(
-        schema: &SchemaRef,
+impl TaskInventory {
+    pub(super) fn encode(
+        schema: &IcebergSchemaRef,
+        project_field_ids: &[i32],
         tasks: &[FileScanTask],
-        grouped: grouping::GroupedTaskRanges,
+        grouped: GroupedTaskRanges,
     ) -> Result<Box<[u8]>, ScanError> {
-        Self::encode_prefixed(&[], schema, tasks, grouped)
+        Self::encode_prefixed(&[], schema, project_field_ids, tasks, grouped)
     }
 
     pub(crate) fn encode_prefixed(
         prefix: &[u8],
-        schema: &SchemaRef,
+        schema: &IcebergSchemaRef,
+        project_field_ids: &[i32],
         tasks: &[FileScanTask],
-        grouped: grouping::GroupedTaskRanges,
+        grouped: GroupedTaskRanges,
     ) -> Result<Box<[u8]>, ScanError> {
-        WorkerSourcePayload::encode(prefix, schema, tasks, grouped)
+        TaskInventoryPayload::encode(
+            prefix,
+            schema,
+            project_field_ids,
+            tasks,
+            grouped,
+        )
     }
 
     /// # Safety
     ///
-    /// `data` must remain mapped and immutable until this source and every
-    /// stream opened from it have been released.
-    pub(crate) unsafe fn decode_shared(
-        data: &[u8],
-        file_io: FileIO,
-    ) -> Result<Self, ScanError> {
-        let inventory = unsafe { WorkerSourcePayload::decode_shared(data) }?;
-        Ok(Self::from_inventory(file_io, inventory))
+    /// `data` must remain mapped and immutable until this inventory is dropped.
+    pub(crate) unsafe fn decode_shared(data: &[u8]) -> Result<Self, ScanError> {
+        let inner = unsafe { TaskInventoryPayload::decode_shared(data) }?;
+        Ok(Self { inner })
     }
 
-    fn from_inventory(
-        file_io: FileIO,
-        inventory: payload::DecodedTaskInventory,
-    ) -> Self {
-        Self {
-            file_io,
-            schema: Arc::clone(&inventory.schema),
-            inventory: Mutex::new(inventory),
-        }
+    pub(super) fn schema(&self) -> &IcebergSchemaRef {
+        self.inner.schema()
     }
 
-    pub(crate) fn schema(&self) -> &SchemaRef {
-        &self.schema
+    pub(super) fn project_field_ids(&self) -> &[i32] {
+        self.inner.project_field_ids()
     }
 
-    pub(crate) fn open(
+    pub(crate) fn group_tasks(
         &self,
-        work_ids: &[SourceWorkId],
-        batch_size: usize,
-    ) -> Result<WorkerStream, ScanError> {
-        let mut tasks = Vec::new();
-        for work_id in work_ids {
-            tasks.extend(self.take_tasks(*work_id)?);
-        }
-        let batches = ArrowReaderBuilder::new(self.file_io.clone())
-            .with_batch_size(batch_size)
-            .build()
-            .read(tasks)?;
-        Ok(WorkerStream {
-            schema: Arc::clone(&self.schema),
-            batches,
-        })
-    }
-
-    pub(crate) fn take_tasks(
-        &self,
-        work_id: SourceWorkId,
+        work_id: u32,
     ) -> Result<Vec<FileScanTask>, ScanError> {
-        self.inventory
-            .lock()
-            .map_err(|_| {
-                ScanError::WorkerPayload(
-                    "parallel task inventory lock was poisoned".to_owned(),
-                )
-            })?
-            .take_tasks(work_id)
-    }
-}
-
-pub(crate) struct WorkerStream {
-    schema: SchemaRef,
-    batches: ArrowRecordBatchIterator,
-}
-
-impl TableScanStream for WorkerStream {
-    type Error = ScanError;
-
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn next_batch(&mut self) -> Result<Option<RecordBatch>, Self::Error> {
-        // Match the parallel engine's cooperative batch boundary. Its stream
-        // wrapper checks STOP/PG interrupts before this call and immediately
-        // after synchronous provider I/O returns; no cancellation check belongs
-        // on the per-row/per-datum path.
-        self.batches.next().transpose().map_err(ScanError::from)
+        self.inner.group_tasks(work_id)
     }
 }

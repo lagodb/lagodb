@@ -1,39 +1,185 @@
-//! Provider error-boundary wrappers around the catalog-independent streams.
+//! Run-local serial and worker Arrow streams for query-offload scans.
+
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use lagodb_arrow::scan::TableScanStream;
+use iceberg_lite::expr::Predicate;
+use iceberg_lite::scan::{
+    ArrowRecordBatchIterator, FileScanTask, SharedTaskArrowReader,
+};
+use lagodb_arrow::scan::{
+    RuntimePredicateUpdate, ScanStreamOptions, TableScanStream,
+};
 
-use crate::scan::columnar::ArrowStream;
-use crate::scan::parallel::WorkerStream as ScanWorkerStream;
+use crate::scan::ScanError;
 
 use super::error::Error;
+use super::scan::{ColumnarScan, PlannedTasks, StatementScan};
 
-pub(super) struct Stream(ArrowStream);
+enum BatchCursor {
+    Pending,
+    OpenAll(ArrowRecordBatchIterator),
+    OpenTask(ArrowRecordBatchIterator),
+    Finished,
+}
 
-impl Stream {
-    pub(super) fn new(stream: ArrowStream) -> Self {
-        Self(stream)
+enum ReaderMode {
+    Static {
+        tasks: Arc<[FileScanTask]>,
+        row_filter: Option<Predicate>,
+    },
+    Evolving(SharedTaskArrowReader),
+}
+
+pub(super) struct ScanStream {
+    schema: SchemaRef,
+    bound: Arc<StatementScan>,
+    options: ScanStreamOptions,
+    batch_size: usize,
+    reader: ReaderMode,
+    predicate_generation: u64,
+    cursor: BatchCursor,
+}
+
+impl ScanStream {
+    pub(super) fn open(
+        scan: &ColumnarScan,
+        planned: &PlannedTasks,
+        batch_size: usize,
+        options: ScanStreamOptions,
+    ) -> Result<Self, Error> {
+        let bound = Arc::clone(scan.statement());
+        let tasks = Arc::clone(planned.tasks());
+        let row_filter = planned.row_filter().cloned();
+        let schema = Arc::clone(planned.schema());
+        let reader = if options.has_evolving_predicate() {
+            ReaderMode::Evolving(
+                bound
+                    .shared_task_reader(tasks, batch_size, row_filter)
+                    .map_err(ScanError::from)?,
+            )
+        } else {
+            ReaderMode::Static { tasks, row_filter }
+        };
+        Ok(Self {
+            schema,
+            bound,
+            options,
+            batch_size,
+            reader,
+            predicate_generation: 0,
+            cursor: BatchCursor::Pending,
+        })
+    }
+
+    fn next_scan_batch(&mut self) -> Result<Option<RecordBatch>, ScanError> {
+        loop {
+            self.open_if_needed()?;
+            let next = match &mut self.cursor {
+                BatchCursor::OpenAll(cursor) | BatchCursor::OpenTask(cursor) => {
+                    cursor.next()
+                }
+                BatchCursor::Finished => return Ok(None),
+                BatchCursor::Pending => {
+                    unreachable!("open_if_needed resolves the pending state")
+                }
+            };
+            match next {
+                Some(Ok(batch)) => return Ok(Some(batch)),
+                Some(Err(error)) => {
+                    self.cursor = BatchCursor::Finished;
+                    return Err(error.into());
+                }
+                None if matches!(&self.cursor, BatchCursor::OpenTask(_)) => {
+                    self.cursor = BatchCursor::Pending;
+                }
+                None => {
+                    self.cursor = BatchCursor::Finished;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn open_all(&mut self) -> Result<(), ScanError> {
+        let ReaderMode::Static { tasks, row_filter } = &self.reader else {
+            unreachable!("static cursor opening requires the static reader mode")
+        };
+        let cursor = self.bound.open_batches(
+            Arc::clone(tasks),
+            row_filter.clone(),
+            self.batch_size,
+        )?;
+        self.cursor = BatchCursor::OpenAll(cursor);
+        Ok(())
+    }
+
+    fn open_next_task(&mut self) -> Result<(), ScanError> {
+        let ReaderMode::Evolving(reader) = &mut self.reader else {
+            unreachable!("task cursor opening requires the evolving reader mode")
+        };
+        if let Some(update) = self
+            .options
+            .runtime_predicate_update(self.predicate_generation)?
+        {
+            let generation = update.generation();
+            let evolving = match update {
+                RuntimePredicateUpdate::Replace { predicate, .. } => {
+                    self.bound.negotiate_predicate(&predicate)?.into_predicate()
+                }
+                RuntimePredicateUpdate::Clear { .. } => None,
+            };
+            reader.replace_supplemental_filter(evolving)?;
+            self.predicate_generation = generation;
+        }
+        let cursor = match reader.read_next_task() {
+            Ok(Some(cursor)) => cursor,
+            Ok(None) => {
+                self.cursor = BatchCursor::Finished;
+                return Ok(());
+            }
+            Err(error) => {
+                self.cursor = BatchCursor::Finished;
+                return Err(error.into());
+            }
+        };
+        self.cursor = BatchCursor::OpenTask(cursor);
+        Ok(())
+    }
+
+    fn open_if_needed(&mut self) -> Result<(), ScanError> {
+        if !matches!(&self.cursor, BatchCursor::Pending) {
+            return Ok(());
+        }
+        if matches!(&self.reader, ReaderMode::Evolving(_)) {
+            self.open_next_task()
+        } else {
+            self.open_all()
+        }
     }
 }
 
-impl TableScanStream for Stream {
+impl TableScanStream for ScanStream {
     type Error = Error;
 
     fn schema(&self) -> SchemaRef {
-        self.0.schema()
+        Arc::clone(&self.schema)
     }
 
     fn next_batch(&mut self) -> Result<Option<RecordBatch>, Self::Error> {
-        Ok(self.0.next_batch()?)
+        Ok(self.next_scan_batch()?)
     }
 }
 
-pub(super) struct WorkerStream(ScanWorkerStream);
+pub(super) struct WorkerStream {
+    schema: SchemaRef,
+    batches: ArrowRecordBatchIterator,
+}
 
 impl WorkerStream {
-    pub(super) fn new(stream: ScanWorkerStream) -> Self {
-        Self(stream)
+    pub(super) fn new(schema: SchemaRef, batches: ArrowRecordBatchIterator) -> Self {
+        Self { schema, batches }
     }
 }
 
@@ -41,10 +187,17 @@ impl TableScanStream for WorkerStream {
     type Error = Error;
 
     fn schema(&self) -> SchemaRef {
-        self.0.schema()
+        Arc::clone(&self.schema)
     }
 
     fn next_batch(&mut self) -> Result<Option<RecordBatch>, Self::Error> {
-        Ok(self.0.next_batch()?)
+        // Match the parallel engine's cooperative batch boundary. Its stream
+        // wrapper checks STOP/PG interrupts before this call and immediately
+        // after synchronous provider I/O returns; no cancellation check belongs
+        // on the per-row/per-datum path.
+        self.batches
+            .next()
+            .transpose()
+            .map_err(|error| ScanError::from(error).into())
     }
 }

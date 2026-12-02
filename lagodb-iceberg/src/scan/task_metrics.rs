@@ -11,14 +11,13 @@ pub(crate) trait IcebergTaskMetrics {
 
 impl IcebergTaskMetrics for [FileScanTask] {
     fn task_metrics(&self, total_data_files: Option<u64>) -> TableScanTaskMetrics {
-        let planned_files = self
-            .iter()
-            .map(FileScanTask::data_file_path)
-            .collect::<HashSet<_>>()
-            .len() as u64;
-        let planned_bytes = self
-            .iter()
-            .fold(0_u64, |bytes, task| bytes.saturating_add(task.length));
+        let mut unique_files = HashSet::with_capacity(self.len());
+        let mut planned_bytes = 0_u64;
+        for task in self {
+            unique_files.insert(task.data_file_path());
+            planned_bytes = planned_bytes.saturating_add(task.length);
+        }
+        let planned_files = unique_files.len() as u64;
         let pruned_files =
             total_data_files.and_then(|total| total.checked_sub(planned_files));
         TableScanTaskMetrics::new(self.len() as u64, planned_files, planned_bytes)

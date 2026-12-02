@@ -78,9 +78,7 @@ impl CopyDatumSource for JsonCopySource {
             }
             Err(error) => return Err(error.into()),
         };
-        if let Err(error) =
-            self.decoder.decode(&self.binding, record, logical_line)
-        {
+        if let Err(error) = self.decoder.decode(&self.binding, record, logical_line) {
             return error
                 .into_copy_row_rejection(
                     None,
