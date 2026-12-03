@@ -77,7 +77,7 @@ impl RelationTreePlanner {
             };
         }
         let uncorrelated = unsafe { self.take_correlations(root, restrictions) }?;
-        unsafe {
+        let node = unsafe {
             self.build_scan_from_restrictions(
                 root,
                 binding,
@@ -85,7 +85,13 @@ impl RelationTreePlanner {
                 allow_mark,
                 true,
             )
-        }
+        }?;
+        self.record_decorrelated_rows(
+            root,
+            binding.relation.input_rel,
+            node.estimated_rows(),
+        )?;
+        Some(node)
     }
 
     /// Build the scan of `binding` under `restrictions`, a subset of its

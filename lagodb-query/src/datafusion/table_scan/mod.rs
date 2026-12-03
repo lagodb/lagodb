@@ -33,7 +33,10 @@ use lagodb_core::query_contract::ScanId;
 use pgrx::pg_sys;
 
 use self::metrics::ScanExecMetrics;
-use self::runtime_filters::RuntimeFilterSet;
+pub(in crate::datafusion) use self::runtime_filters::{
+    ActiveBatchRuntimeFilters, BatchFilterActivation, BatchFilterRefresh,
+    RuntimeFilterSet,
+};
 use self::static_filters::StaticFilterSet;
 use self::stream::ExternalTableScanStream;
 use super::metrics::ExecutionMetrics;

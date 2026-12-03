@@ -1,6 +1,5 @@
 //! Query participant memory and spill policy.
 
-use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -8,8 +7,7 @@ use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
-    FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool,
-    MemoryReservation, PeakRecordingPool,
+    GreedyMemoryPool, MemoryPool, PeakRecordingPool,
 };
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -19,14 +17,15 @@ use datafusion::physical_plan::joins::{
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
-use datafusion_distributed::BroadcastExec;
 
 use crate::{ExecutionProfile, HashJoinFallback};
 
 use super::error::QueryExecutionError;
 use super::join_planning::{AdaptiveHashJoinExec, JoinMemoryPolicy};
 use super::spill::PgTempFileFactory;
+use admission_pool::SpillAdmissionPool;
 
+mod admission_pool;
 mod worker;
 
 pub(in crate::datafusion) use worker::{ParticipantMemoryRecorder, TaskMemoryPool};
@@ -35,92 +34,19 @@ pub(in crate::datafusion) use worker::{ParticipantMemoryRecorder, TaskMemoryPool
 /// `work_mem`.
 const MAXIMUM_SORT_MERGE_RESERVATION: usize = 10 * 1024 * 1024;
 
-/// Shared by the `ExternalSorter[p]` and `ExternalSorterMerge[p]` consumers.
-const SORT_CONSUMER_PREFIX: &str = "ExternalSorter";
-
 pub(super) struct RuntimeResources {
     pub(super) environment: Arc<RuntimeEnv>,
     pub(super) memory: Arc<PeakRecordingPool>,
 }
 
-/// `FairSpillPool` that books a Sort's refusal up to its merge reservation.
-///
-/// `ExternalSorter` reserves twice a batch it already holds and the pool keeps
-/// only accounts, so a refusal frees nothing and would end the query. Only Sort
-/// gets the floor: other consumers also start empty, so size alone cannot
-/// bound them.
-#[derive(Debug)]
-struct SortFloorPool {
-    inner: FairSpillPool,
-    sort_floor_bytes: usize,
-}
-
-impl SortFloorPool {
-    fn admits_refused(&self, reservation: &MemoryReservation) -> bool {
-        reservation.size() <= self.sort_floor_bytes
-            && reservation
-                .consumer()
-                .name()
-                .starts_with(SORT_CONSUMER_PREFIX)
-    }
-}
-
-impl Display for SortFloorPool {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        Display::fmt(&self.inner, formatter)
-    }
-}
-
-impl MemoryPool for SortFloorPool {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn register(&self, consumer: &MemoryConsumer) {
-        self.inner.register(consumer);
-    }
-
-    fn unregister(&self, consumer: &MemoryConsumer) {
-        self.inner.unregister(consumer);
-    }
-
-    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-        self.inner.grow(reservation, additional);
-    }
-
-    fn shrink(&self, reservation: &MemoryReservation, returned: usize) {
-        self.inner.shrink(reservation, returned);
-    }
-
-    fn try_grow(
-        &self,
-        reservation: &MemoryReservation,
-        additional: usize,
-    ) -> Result<(), DataFusionError> {
-        match self.inner.try_grow(reservation, additional) {
-            Err(_) if self.admits_refused(reservation) => {
-                self.inner.grow(reservation, additional);
-                Ok(())
-            }
-            outcome => outcome,
-        }
-    }
-
-    fn reserved(&self) -> usize {
-        self.inner.reserved()
-    }
-
-    fn memory_limit(&self) -> MemoryLimit {
-        self.inner.memory_limit()
-    }
-}
-
 /// PostgreSQL operation budgets and scan batch shape for one query execution.
 ///
 /// Every executable plan or worker fragment gets its own pool. With spilling
-/// enabled it is a `FairSpillPool`: the plan-wide total is fixed, so an
-/// operator's share is not a hard per-operator limit. Without spilling the pool
-/// is a `GreedyMemoryPool` limited to `usize::MAX`, because DataFusion picks a
+/// enabled it is a [`SpillAdmissionPool`] over `FairSpillPool`: the plan-wide
+/// total is fixed, so an operator's share is not a hard per-operator limit, and
+/// verified non-spilling consumers overflow into an isolated overdraft ledger
+/// rather than starving sibling spillers. Without spilling the pool is a
+/// `GreedyMemoryPool` limited to `usize::MAX`, because DataFusion picks a
 /// different aggregate stream for a pool reporting `MemoryLimit::Infinite`.
 #[derive(Debug, Clone, Copy)]
 pub struct QueryExecutionLimits {
@@ -275,13 +201,15 @@ impl QueryExecutionLimits {
         let partitions = node.output_partitioning().partition_count();
         let (per_partition, partitions) = if node.is::<HashJoinExec>() {
             // CollectLeft builds one table every partition probes; other joins
-            // run under `AdaptiveHashJoinExec`.
+            // run under `AdaptiveHashJoinExec`, whose wrapped `HashJoinExec`
+            // child still visits here to contribute the task's `hash_mem`.
             (self.hash_memory_bytes, 1)
-        } else if let Some(join) = node.downcast_ref::<AdaptiveHashJoinExec>() {
-            // A partition whose build overflows sorts both inputs, or holds one
-            // bucket run per input beside a table within its `hash_mem` share;
-            // the plan shows neither.
-            (self.work_mem_bytes, 2 * join.build_partitions())
+        } else if node.is::<AdaptiveHashJoinExec>() {
+            // Every output partition that enters fallback sorts both inputs, or
+            // holds one bucket run per input beside a group's hash table within
+            // its `hash_mem` share; `CollectLeft` shares one build table, yet
+            // still runs `partitions` concurrent fallback joins on overflow.
+            (self.work_mem_bytes, 2 * partitions)
         } else if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
             if aggregate.group_expr().is_true_no_grouping() {
                 (self.work_mem_bytes, partitions)
@@ -290,22 +218,15 @@ impl QueryExecutionLimits {
             }
         } else if node.is::<NestedLoopJoinExec>() {
             (self.work_mem_bytes, 1)
-        } else if node.is::<BroadcastExec>() {
-            // One cached build feeds every consumer task.
-            //
-            // TODO(distributed-broadcast-backpressure): the fork's queue has
-            // no backpressure: it keeps each batch until every reader has read
-            // it and grows its reservation without asking the pool, so a build
-            // that outruns its slowest reader holds more than this. Bounding
-            // that queue is a change to the fork; recheck on every fork
-            // update.
-            (self.hash_memory_bytes, 1)
         } else if node.is::<SortExec>()
             || node.is::<SortMergeJoinExec>()
             || node.is::<RepartitionExec>()
         {
             (self.work_mem_bytes, partitions)
         } else {
+            // `BroadcastExec` and streaming merge cursors bypass `FairSpillPool`
+            // directly into lock-free overdraft in `SpillAdmissionPool`, so they
+            // neither inflate nor consume sibling spillers' fair pool budget.
             return Ok(0);
         };
         per_partition
@@ -329,10 +250,12 @@ impl QueryExecutionLimits {
     /// tasks.
     fn memory_pool(self, bytes: usize) -> Arc<dyn MemoryPool> {
         if self.spill_enabled {
-            Arc::new(SortFloorPool {
-                inner: FairSpillPool::new(bytes),
-                sort_floor_bytes: self.sort_merge_reservation_bytes(),
-            })
+            Arc::new(SpillAdmissionPool::new(
+                bytes,
+                self.work_mem_bytes,
+                self.hash_memory_bytes,
+                self.sort_merge_reservation_bytes(),
+            ))
         } else {
             Arc::new(GreedyMemoryPool::new(bytes))
         }

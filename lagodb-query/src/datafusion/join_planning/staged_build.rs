@@ -13,11 +13,20 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
-    Partitioning, PlanProperties, ReplaceChildrenOptions,
+    ExecutionPlanProperties, Partitioning, PlanProperties, ReplaceChildrenOptions,
 };
 use futures::{Stream, StreamExt, stream};
+
+/// Build input read under a `hash_mem` budget.
+pub(super) enum StagedInput {
+    /// Every batch fit; ready for an in-memory hash table.
+    Fits(SendableRecordBatchStream),
+    /// The staged prefix followed by the unread remainder of the input.
+    Overflows(SendableRecordBatchStream),
+}
 
 /// Build batches read so far, reserved as the hash table they would become.
 pub(super) struct StagedBuild {
@@ -40,6 +49,28 @@ impl StagedBuild {
             reservation,
             limit_bytes,
         }
+    }
+
+    /// Read `build` until it finishes within `limit_bytes` or overflows.
+    pub(super) async fn stage(
+        reservation: MemoryReservation,
+        limit_bytes: usize,
+        mut build: SendableRecordBatchStream,
+    ) -> Result<StagedInput> {
+        let mut staged = Self::new(reservation, limit_bytes);
+        let schema = build.schema();
+        while let Some(batch) = build.next().await.transpose()? {
+            if !staged.push(batch)? {
+                let input = staged.replay().chain(build);
+                return Ok(StagedInput::Overflows(Box::pin(
+                    RecordBatchStreamAdapter::new(schema, input),
+                )));
+            }
+        }
+        Ok(StagedInput::Fits(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            staged.replay(),
+        ))))
     }
 
     /// Keep `batch`, returning whether a hash table can still hold the input.
@@ -123,26 +154,28 @@ impl StagedBuild {
     }
 }
 
-/// Plan node that yields an already opened stream once.
+/// Indexed stream holder standing in for an input of a run-time join.
 ///
-/// `AdaptiveHashJoinExec` opens its inputs before it builds the plan that
-/// continues the join, and a network input can be opened only once. This node
-/// exists only in that run-time plan, which no optimizer rewrites, and is a
-/// leaf of it.
+/// `AdaptiveHashJoinExec` opens its inputs before handing them to the shared
+/// `HashJoinExec` or a fallback plan, and network inputs can be opened only
+/// once. Each partition deposits its stream into `slots[partition]` right
+/// before calling `execute(partition)` on the shared join.
 pub(super) struct StagedInputExec {
-    stream: Mutex<Option<SendableRecordBatchStream>>,
+    slots: Box<[Mutex<Option<SendableRecordBatchStream>>]>,
     properties: Arc<PlanProperties>,
 }
 
 impl StagedInputExec {
-    /// Stand in for `source`, whose `stream` is already open, under the join
-    /// that validated `source`'s properties.
-    pub(super) fn opened(
-        source: &Arc<dyn ExecutionPlan>,
-        stream: SendableRecordBatchStream,
-    ) -> Self {
+    /// Multi-partition slot holder matching `source`'s properties and partition
+    /// count.
+    pub(super) fn partitioned(source: &Arc<dyn ExecutionPlan>) -> Self {
+        let count = source.output_partitioning().partition_count();
+        let slots = (0..count)
+            .map(|_| Mutex::new(None))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            stream: Mutex::new(Some(stream)),
+            slots,
             properties: Arc::clone(source.properties()),
         }
     }
@@ -156,9 +189,33 @@ impl StagedInputExec {
             Boundedness::Bounded,
         );
         Self {
-            stream: Mutex::new(Some(stream)),
+            slots: Box::new([Mutex::new(Some(stream))]),
             properties: Arc::new(properties),
         }
+    }
+
+    /// Deposit `stream` into `partition`'s slot before executing the consumer.
+    pub(super) fn put(
+        &self,
+        partition: usize,
+        stream: SendableRecordBatchStream,
+    ) -> Result<()> {
+        let slot = self.slots.get(partition).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "staged join input partition {partition} is outside {} slots",
+                self.slots.len(),
+            ))
+        })?;
+        let mut guard = slot
+            .lock()
+            .expect("no code panics while holding the staged stream");
+        if guard.is_some() {
+            return Err(DataFusionError::Internal(format!(
+                "staged join input partition {partition} was populated twice",
+            )));
+        }
+        *guard = Some(stream);
+        Ok(())
     }
 }
 
@@ -220,17 +277,22 @@ impl ExecutionPlan for StagedInputExec {
 
     fn execute(
         &self,
-        _partition: usize,
+        partition: usize,
         _context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        self.stream
-            .lock()
+        let slot = self.slots.get(partition).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "staged join input partition {partition} is outside {} slots",
+                self.slots.len(),
+            ))
+        })?;
+        slot.lock()
             .expect("no code panics while holding the staged stream")
             .take()
             .ok_or_else(|| {
-                DataFusionError::Internal(
-                    "staged join input was executed twice".to_owned(),
-                )
+                DataFusionError::Internal(format!(
+                    "staged join input partition {partition} was executed without a stream",
+                ))
             })
     }
 }

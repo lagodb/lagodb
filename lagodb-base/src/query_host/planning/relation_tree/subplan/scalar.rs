@@ -156,7 +156,8 @@ impl RelationTreePlanner {
                 false,
             )
         }?;
-        let correlations = self.finish_correlations(inner_root)?;
+        let completed = self.finish_correlations(inner_root)?;
+        let correlations = completed.correlations();
         if correlations
             .iter()
             .any(|correlation| !left.emits_value(correlation.outer))
@@ -171,7 +172,7 @@ impl RelationTreePlanner {
             first_output,
         );
         let mut keys = Vec::with_capacity(correlations.len());
-        for correlation in &correlations {
+        for correlation in correlations {
             let opno = correlation.comparison.opno;
             let output = match block.group_output(correlation.inner) {
                 Some(output) => output,
@@ -213,7 +214,11 @@ impl RelationTreePlanner {
         if !Self::is_null_on_empty(&value, &block) {
             return None;
         }
-        let aggregate_rows = unsafe { block.estimate_groups(input.estimated_rows()) };
+        let aggregate_rows = unsafe {
+            completed.with_decorrelated_rows(|| {
+                block.estimate_groups(input.estimated_rows())
+            })
+        };
         let (groups, aggregates) = block.into_parts();
         self.next_output = first_output + groups.len() + aggregates.len();
         for key in &keys {

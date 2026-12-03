@@ -34,16 +34,13 @@ impl ParallelSession {
         fragment: &QueryFragment,
     ) -> Result<SessionContext> {
         let mut config = limits.session_config(worker_cap);
-        // Zero thresholds keep JoinSelection from promoting a Partitioned hash
-        // join to CollectLeft. Dynamic filters stay off: parallel scans accept
-        // none, and a Partitioned filter waits for a report from every
-        // partition, which `AdaptiveHashJoinExec` cannot give. Each of its
-        // partitions runs its own copy of the join, so each copy waits alone,
-        // and a partition that overflows leaves the join without reporting.
+        // Broadcast selection follows PostgreSQL's `hash_mem` byte budget; the
+        // row threshold stays at zero so inputs without byte-width statistics
+        // are not broadcast on a low row count alone.
         let optimizer = &mut config.options_mut().optimizer;
-        optimizer.hash_join_single_partition_threshold = 0;
+        optimizer.hash_join_single_partition_threshold = limits.hash_memory_bytes();
         optimizer.hash_join_single_partition_threshold_rows = 0;
-        optimizer.enable_join_dynamic_filter_pushdown = false;
+        optimizer.enable_join_dynamic_filter_pushdown = true;
         let state = SessionStateBuilder::new()
             .with_config(config)
             .with_runtime_env(environment)
@@ -69,13 +66,11 @@ impl ParallelSession {
             // worker-side aggregate_by_name drops, so merge per-partition
             // metrics on the leader instead.
             .with_distributed_aggregate_metrics_on_workers_before_collection(false)?
-            .with_distributed_dynamic_filter_collection(false)?
             .with_distributed_broadcast_joins(true)?
             // The rings live in this machine's memory, so compression would only
             // burn CPU on both ends.
             .with_distributed_compression(None)?
-            // A parallel scan accepts no dynamic filter.
-            .with_distributed_remote_dynamic_filters(false)?
+            .with_distributed_remote_dynamic_filters(true)?
             .with_query_planner(QuerySessionRules::query_planner())
             .with_distributed_planner()
             .build();

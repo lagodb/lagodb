@@ -95,6 +95,13 @@ SELECT a.key, length(a.payload) + length(b.payload) AS width
 FROM query_offload_spill_resplit AS a
 JOIN query_offload_spill_resplit AS b ON b.key = a.key;
 
+CREATE TEMP TABLE spill_ungrouped_pg AS
+SELECT length(joined) AS len, md5(joined) AS digest
+FROM (
+    SELECT string_agg(payload, ',' ORDER BY id) AS joined
+    FROM query_offload_spill_fact
+) AS ungrouped;
+
 SET lagodb.query_offload_mode = 'force';
 SET work_mem = '64kB';
 
@@ -116,6 +123,54 @@ FROM query_offload_spill_fact AS f
 JOIN query_offload_spill_dim AS d ON d.key = f.key
 ORDER BY f.key DESC, f.id
 OFFSET 39595;
+
+-- A bounded ORDER BY ... LIMIT runs as TopK, which cannot spill; it
+-- overdrafts work_mem without starving the spilling hash join below it.
+SELECT jsonb_path_exists(pg_temp.explain_json($$
+SELECT f.id, f.key, f.payload
+FROM query_offload_spill_fact AS f
+JOIN query_offload_spill_dim AS d ON d.key = f.key
+ORDER BY f.key DESC, f.id
+LIMIT 5 OFFSET 2995
+$$), '$.** ? (@."Node Type" == "SortExec(TopK)"
+             && @."Details" like_regex "TopK.*fetch=3000")')
+       AS topk_admitted;
+
+SELECT f.id, f.key, f.payload
+FROM query_offload_spill_fact AS f
+JOIN query_offload_spill_dim AS d ON d.key = f.key
+ORDER BY f.key DESC, f.id
+LIMIT 5 OFFSET 2995;
+
+-- A correlated scalar aggregate subquery estimates its groups from the
+-- decorrelated relation's rows (39600 -> 20000 groups) rather than the
+-- correlated per-outer-row rows (2), keeping the 10-row outer side as the
+-- build input so the join fits in memory without spilling.
+SELECT jsonb_path_exists(pg_temp.explain_json($$
+SELECT d.key
+FROM query_offload_spill_dim AS d
+WHERE d.key >= 19595 AND d.key < 19605
+  AND d.key < (
+      SELECT max(f.id)
+      FROM query_offload_spill_fact AS f
+      WHERE f.key = d.key
+  )
+ORDER BY d.key
+$$), '$.** ? (@."Node Type" == "AdaptiveHashJoinExec"
+             && @."Metric: fallback_partitions" == 0
+             && exists(@.Plans[*] ? (@."Node Type" == "HashJoinExec"
+                                     && @."Metric: build_input_rows" == 10)))')
+       AS decorrelated_small_build;
+
+SELECT d.key
+FROM query_offload_spill_dim AS d
+WHERE d.key >= 19595 AND d.key < 19605
+  AND d.key < (
+      SELECT max(f.id)
+      FROM query_offload_spill_fact AS f
+      WHERE f.key = d.key
+  )
+ORDER BY d.key;
 
 -- A hash join whose build side exceeds hash_mem continues as a hybrid hash
 -- join: both inputs are split into spilled bucket runs and joined one group of
@@ -290,7 +345,99 @@ $$) AS document(plan);
 SELECT count(*), sum(d.key)
 FROM query_offload_spill_dim AS d
 WHERE d.key NOT IN (SELECT f.key FROM query_offload_spill_fact AS f);
+
+-- A skewed Partitioned build overflows the partition holding key 7 while its
+-- other partitions fit. Their shared dynamic-filter accumulator must still
+-- complete, and the overflowing partition joins through the fallback path.
+SET hash_mem_multiplier = 1.0;
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "HashJoinExec"
+                   && @."Details" like_regex "mode=Partitioned")') AS partitioned,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec"
+                   && @."Metric: fallback_partitions" > 0)') AS overflowed
+FROM pg_temp.explain_json($$
+SELECT count(*), count(s.note), count(f.id)
+FROM query_offload_spill_skew AS s
+JOIN query_offload_spill_fact AS f ON f.key = s.key
+$$) AS document(plan);
+
+SELECT count(*) AS joined_rows,
+       count(s.note) AS note_rows,
+       count(f.id) AS fact_rows
+FROM query_offload_spill_skew AS s
+JOIN query_offload_spill_fact AS f ON f.key = s.key;
+RESET hash_mem_multiplier;
+
+-- Both inputs exceed hash_mem, so the join is Partitioned and its probe scan is
+-- across a shuffle boundary. The consumer is attached and the coordinator
+-- receives a completed filter update from the remote join stage.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "HashJoinExec"
+                   && @."Details" like_regex "mode=Partitioned")') AS partitioned,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "NetworkShuffleExec")') AS shuffled,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "DistributedLeafExec"
+                   && @."Details" like_regex "runtime_filters=1")') AS filter_attached,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Metric: dynamic_filter_updates_received" > 0)') AS update_received
+FROM pg_temp.explain_json($$
+SELECT count(*), count(d.label), sum(f.id)
+FROM query_offload_spill_fact AS f
+JOIN query_offload_spill_dim AS d ON d.key = f.key
+$$) AS document(plan);
+
+-- Once hash_mem fits dim, the same join switches to broadcast CollectLeft.
+SET work_mem = '4MB';
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "HashJoinExec"
+                   && @."Details" like_regex "mode=CollectLeft")') AS collect_left,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "NetworkBroadcastExec")') AS broadcast,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec"
+                   && @."Metric: fallback_partitions" == 0)') AS no_fallback
+FROM pg_temp.explain_json($$
+SELECT count(*), count(d.label), sum(f.id)
+FROM query_offload_spill_fact AS f
+JOIN query_offload_spill_dim AS d ON d.key = f.key
+$$) AS document(plan);
+
+SET work_mem = '64kB';
+-- When an underestimated build side chooses broadcast CollectLeft and outgrows
+-- hash_mem at run time, AdaptiveHashJoinExec spills it once and completes
+-- without starving sibling spillers.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "HashJoinExec"
+                   && @."Details" like_regex "mode=CollectLeft")') AS collect_left,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "NetworkBroadcastExec")') AS broadcast,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec"
+                   && @."Metric: fallback_partitions" > 0
+                   && @."Metric: spill_count" > 0)') AS broadcast_spilled
+FROM pg_temp.explain_json($$
+SELECT count(*), count(d.label), sum(f.id)
+FROM query_offload_spill_fact AS f
+JOIN query_offload_spill_dim AS d ON d.key = f.key
+WHERE d.key % 1 = 0
+$$) AS document(plan);
+
+SELECT count(*), count(d.label), sum(f.id)
+FROM query_offload_spill_fact AS f
+JOIN query_offload_spill_dim AS d ON d.key = f.key
+WHERE d.key % 1 = 0;
 RESET lagodb.query_offload_parallel_min_scan_rows;
+
+-- An ungrouped aggregate has no spill path in DataFusion; AggregateStream
+-- overdrafts work_mem without failing while reading all 39600 rows.
+CREATE TEMP TABLE spill_ungrouped_offload AS
+SELECT length(joined) AS len, md5(joined) AS digest
+FROM (
+    SELECT string_agg(payload, ',' ORDER BY id) AS joined
+    FROM query_offload_spill_fact
+) AS ungrouped;
 
 -- Each spill run of this aggregate holds fewer groups than one batch of rows,
 -- so its batches are bounded by bytes, and reading them back stays within
@@ -373,6 +520,10 @@ RESET lagodb.query_offload_mode;
 (SELECT * FROM spill_resplit_offload EXCEPT SELECT * FROM spill_resplit_pg)
   UNION ALL
 (SELECT * FROM spill_resplit_pg EXCEPT SELECT * FROM spill_resplit_offload);
+
+(SELECT * FROM spill_ungrouped_offload EXCEPT SELECT * FROM spill_ungrouped_pg)
+  UNION ALL
+(SELECT * FROM spill_ungrouped_pg EXCEPT SELECT * FROM spill_ungrouped_offload);
 
 DROP FUNCTION pg_temp.explain_json(text);
 DROP TABLE query_offload_spill_dim;

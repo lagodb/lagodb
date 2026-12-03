@@ -10,7 +10,8 @@ use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::DistributedConfig;
 use datafusion_proto::physical_plan::{
-    PhysicalExtensionCodec, PhysicalProtoConverterExtension,
+    PhysicalExtensionCodec, PhysicalPlanDecodeContext,
+    PhysicalProtoConverterExtension,
 };
 use datafusion_proto::protobuf::{self, proto_error};
 use prost::Message;
@@ -25,6 +26,7 @@ use crate::datafusion::join_planning::{
 use crate::datafusion::pg_arithmetic::{
     PgArithmeticOperator, PgIntegerArithmeticUdf,
 };
+use crate::datafusion::table_scan::RuntimeFilterSet;
 use crate::datafusion::{real_sum, udaf_by_name};
 use crate::plan::NullSensitiveAntiMode;
 use lagodb_core::query_contract::ScanId;
@@ -59,6 +61,8 @@ struct ParallelScanProto {
     assignments: Vec<WorkAssignmentProto>,
     #[prost(uint64, tag = "4")]
     maximum_batch_rows: u64,
+    #[prost(message, repeated, tag = "5")]
+    runtime_filters: Vec<protobuf::PhysicalExprNode>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -101,11 +105,23 @@ impl fmt::Debug for LagoPhysicalCodec {
 }
 
 impl ParallelScanProto {
-    fn encode_plan(scan: &ParallelTableScanExec) -> Result<Self> {
+    fn encode_plan(
+        scan: &ParallelTableScanExec,
+        codec: &dyn PhysicalExtensionCodec,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Self> {
         let schema =
             protobuf::Schema::try_from(scan.schema().as_ref()).map_err(|error| {
                 proto_error(format!("failed to encode parallel scan schema: {error}"))
             })?;
+        let runtime_filters = scan
+            .runtime_filters()
+            .expressions()
+            .iter()
+            .map(|expression| {
+                proto_converter.physical_expr_to_proto(expression, codec)
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             scan: scan.scan().index() as u64,
             schema: Some(schema),
@@ -117,6 +133,7 @@ impl ParallelScanProto {
                 })
                 .collect(),
             maximum_batch_rows: scan.maximum_batch_rows(),
+            runtime_filters,
         })
     }
 }
@@ -181,6 +198,7 @@ impl LagoPhysicalCodec {
         &self,
         proto: ParallelScanProto,
         ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let scan = ScanId::from_index(proto.scan as usize);
         let schema = proto
@@ -192,26 +210,51 @@ impl LagoPhysicalCodec {
                     proto_error(format!("invalid parallel scan schema: {error}"))
                 })
             })?;
+        let decode_ctx = PhysicalPlanDecodeContext::new(ctx, self);
+        let runtime_filters = proto
+            .runtime_filters
+            .iter()
+            .map(|expression| {
+                proto_converter.proto_to_physical_expr(
+                    expression,
+                    schema.as_ref(),
+                    &decode_ctx,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let assignments: Arc<[Arc<[u32]>]> = proto
             .assignments
             .into_iter()
             .map(|assignment| Arc::from(assignment.work_ids))
             .collect::<Vec<_>>()
             .into();
-        let sources = self.sources.as_ref().ok_or_else(|| {
-            proto_error("parallel table scan decode requires worker-local sources")
-        })?;
-        ParallelTableScanExec::worker(
-            scan,
-            schema,
-            assignments,
-            proto.maximum_batch_rows,
-            sources.get(scan)?,
-            sources.host(),
-            DistributedConfig::from_config_options(ctx.session_config().options())?
+        let plan = match self.sources.as_ref() {
+            Some(sources) => ParallelTableScanExec::worker(
+                scan,
+                schema,
+                assignments,
+                proto.maximum_batch_rows,
+                sources.get(scan)?,
+                sources.host(),
+                DistributedConfig::from_config_options(
+                    ctx.session_config().options(),
+                )?
                 .collect_metrics,
-        )
-        .map(|plan| Arc::new(plan) as Arc<dyn ExecutionPlan>)
+            ),
+            None => ParallelTableScanExec::dispatched(
+                scan,
+                schema,
+                assignments,
+                proto.maximum_batch_rows,
+            ),
+        }?;
+        Ok({
+            Arc::new(
+                plan.with_runtime_filters(RuntimeFilterSet::from_expressions(
+                    runtime_filters,
+                )),
+            ) as Arc<dyn ExecutionPlan>
+        })
     }
 }
 
@@ -221,14 +264,14 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
         buf: &[u8],
         inputs: &[Arc<dyn ExecutionPlan>],
         ctx: &TaskContext,
-        _proto_converter: &dyn PhysicalProtoConverterExtension,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let proto = LagoPlanProto::decode(buf).map_err(|error| {
             proto_error(format!("failed to decode LagoDB plan node: {error}"))
         })?;
         match (proto.node, inputs) {
             (Some(lago_plan::Node::ParallelScan(scan)), []) => {
-                self.decode_scan(scan, ctx)
+                self.decode_scan(scan, ctx, proto_converter)
             }
             (Some(lago_plan::Node::AdaptiveHashJoin(join)), [input]) => {
                 join.decode_plan(input)
@@ -248,7 +291,7 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
         &self,
         node: Arc<dyn ExecutionPlan>,
         buf: &mut Vec<u8>,
-        _proto_converter: &dyn PhysicalProtoConverterExtension,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<()> {
         let node = if let Some(join) = node.downcast_ref::<AdaptiveHashJoinExec>() {
             lago_plan::Node::AdaptiveHashJoin(AdaptiveHashJoinProto::encode_plan(
@@ -259,7 +302,11 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
                 NullSensitiveAntiJoinProto::encode_plan(join),
             )
         } else if let Some(scan) = node.downcast_ref::<ParallelTableScanExec>() {
-            lago_plan::Node::ParallelScan(ParallelScanProto::encode_plan(scan)?)
+            lago_plan::Node::ParallelScan(ParallelScanProto::encode_plan(
+                scan,
+                self,
+                proto_converter,
+            )?)
         } else {
             return Err(DataFusionError::NotImplemented(format!(
                 "LagoDB physical codec does not encode {}",

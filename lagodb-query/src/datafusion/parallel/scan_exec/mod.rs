@@ -3,16 +3,20 @@
 mod stream;
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use arrow_array::RecordBatchReader;
 use arrow_schema::SchemaRef;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
+};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
@@ -25,13 +29,13 @@ use datafusion_distributed::{
 use lagodb_core::query_contract::ScanId;
 use lagodb_core::runtime_api::SourceWorkId;
 
-use std::num::NonZeroUsize;
-
 use super::host::ParallelWorkerHost;
 use super::scan_metrics::ParallelScanMetrics;
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
+use crate::datafusion::table_scan::RuntimeFilterSet;
 use stream::ParallelTableScanStream;
 
+#[derive(Clone)]
 pub(in crate::datafusion) struct ParallelTableScanExec {
     scan: ScanId,
     schema: SchemaRef,
@@ -41,6 +45,7 @@ pub(in crate::datafusion) struct ParallelTableScanExec {
     source: Option<Arc<WorkerTableScanSource>>,
     host: Option<Arc<dyn ParallelWorkerHost>>,
     supported: bool,
+    runtime_filters: RuntimeFilterSet,
     properties: Arc<PlanProperties>,
     scan_metrics: Option<ParallelScanMetrics>,
 }
@@ -71,6 +76,7 @@ impl ParallelTableScanExec {
             source: None,
             host: None,
             supported: true,
+            runtime_filters: RuntimeFilterSet::default(),
             scan_metrics: None,
         }
     }
@@ -90,6 +96,7 @@ impl ParallelTableScanExec {
             source: None,
             host: None,
             supported: false,
+            runtime_filters: RuntimeFilterSet::default(),
             scan_metrics: None,
         }
     }
@@ -102,6 +109,24 @@ impl ParallelTableScanExec {
         source: Arc<WorkerTableScanSource>,
         host: Arc<dyn ParallelWorkerHost>,
         collect_metrics: bool,
+    ) -> Result<Self> {
+        let mut plan =
+            Self::dispatched(scan, schema, assignments, maximum_batch_rows)?;
+        plan.source = Some(source);
+        plan.host = Some(host);
+        plan.scan_metrics = collect_metrics.then(|| ParallelScanMetrics::new(scan));
+        Ok(plan)
+    }
+
+    /// Rebuilds a task-specialized scan before worker-local resources are
+    /// attached. Distributed dynamic-filter isolation round-trips these plans
+    /// on the leader; the same assignments are encoded again when dispatched
+    /// to a worker, where [`Self::worker`] binds the source and host.
+    pub(super) fn dispatched(
+        scan: ScanId,
+        schema: SchemaRef,
+        assignments: Arc<[Arc<[SourceWorkId]>]>,
+        maximum_batch_rows: u64,
     ) -> Result<Self> {
         if assignments.is_empty()
             || assignments.iter().any(|assignment| assignment.is_empty())
@@ -119,10 +144,11 @@ impl ParallelTableScanExec {
             assignments,
             work_count: 0,
             maximum_batch_rows,
-            source: Some(source),
-            host: Some(host),
+            source: None,
+            host: None,
             supported: true,
-            scan_metrics: collect_metrics.then(|| ParallelScanMetrics::new(scan)),
+            runtime_filters: RuntimeFilterSet::default(),
+            scan_metrics: None,
         })
     }
 
@@ -136,6 +162,18 @@ impl ParallelTableScanExec {
 
     pub(super) const fn maximum_batch_rows(&self) -> u64 {
         self.maximum_batch_rows
+    }
+
+    pub(super) const fn runtime_filters(&self) -> &RuntimeFilterSet {
+        &self.runtime_filters
+    }
+
+    pub(super) fn with_runtime_filters(
+        mut self,
+        runtime_filters: RuntimeFilterSet,
+    ) -> Self {
+        self.runtime_filters = runtime_filters;
+        self
     }
 
     fn task_plan(
@@ -161,6 +199,7 @@ impl ParallelTableScanExec {
             source: self.source.as_ref().map(Arc::clone),
             host: self.host.as_ref().map(Arc::clone),
             supported: self.supported,
+            runtime_filters: self.runtime_filters.clone(),
             scan_metrics: self.scan_metrics.clone(),
         }))
     }
@@ -175,6 +214,7 @@ impl fmt::Debug for ParallelTableScanExec {
             .field("work_count", &self.work_count)
             .field("maximum_batch_rows", &self.maximum_batch_rows)
             .field("supported", &self.supported)
+            .field("runtime_filters", &self.runtime_filters.len())
             .finish_non_exhaustive()
     }
 }
@@ -227,7 +267,7 @@ impl DisplayAs for ParallelTableScanExec {
         match display {
             DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
                 formatter,
-                "ParallelTableScanExec: scan={}, work_units={}",
+                "ParallelTableScanExec: scan={}, work_units={}, runtime_filters={}",
                 self.scan.index(),
                 self.work_count as usize
                     + self
@@ -235,6 +275,7 @@ impl DisplayAs for ParallelTableScanExec {
                         .iter()
                         .map(|assignment| assignment.len())
                         .sum::<usize>(),
+                self.runtime_filters.len(),
             ),
             DisplayFormatType::TreeRender => formatter.write_str("ParallelTableScan"),
         }
@@ -256,9 +297,9 @@ impl ExecutionPlan for ParallelTableScanExec {
 
     fn apply_expressions(
         &self,
-        _visitor: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        visitor: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        self.runtime_filters.visit(visitor)
     }
 
     fn replace_children(
@@ -286,6 +327,29 @@ impl ExecutionPlan for ParallelTableScanExec {
         )
     }
 
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        if !matches!(phase, FilterPushdownPhase::Post) {
+            return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
+        }
+        let (runtime_filters, results, changed) = self
+            .runtime_filters
+            .merge(&child_pushdown_result.parent_filters);
+        let propagation =
+            FilterPushdownPropagation::with_parent_pushdown_result(results);
+        Ok(if changed {
+            propagation.with_updated_node(Arc::new(
+                self.clone().with_runtime_filters(runtime_filters),
+            ))
+        } else {
+            propagation
+        })
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -309,25 +373,13 @@ impl ExecutionPlan for ParallelTableScanExec {
                 "worker parallel table scan has no cancellation host".to_owned(),
             )
         })?;
-        let mut reader = source
-            .open_stream(work_ids, self.maximum_batch_rows)
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        if reader.schema() != self.schema {
-            let primary = DataFusionError::Execution(
-                "parallel table-scan Arrow C Stream schema differs from its planned schema"
-                    .to_owned(),
-            );
-            return Err(match reader.close() {
-                Ok(()) => primary,
-                Err(cleanup) => primary.context(format!(
-                    "parallel source stream release also failed: {cleanup}",
-                )),
-            });
-        }
         Ok(Box::pin(ParallelTableScanStream::new(
             Arc::clone(&self.schema),
-            reader,
+            Arc::clone(work_ids),
+            self.maximum_batch_rows,
+            Arc::clone(source),
             Arc::clone(host),
+            self.runtime_filters.clone(),
             self.scan_metrics.clone(),
         )))
     }

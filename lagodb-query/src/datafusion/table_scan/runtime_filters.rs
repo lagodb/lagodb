@@ -7,8 +7,11 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result};
-use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, DynamicFilterPhysicalExpr, Literal,
+};
 use datafusion::physical_expr::{
     DynamicFilterTracker, DynamicFilterTracking, PhysicalExpr, conjunction_opt,
 };
@@ -29,17 +32,31 @@ use crate::datafusion::scan_callbacks::{
 /// expression identity so repeated physical optimizer passes do not duplicate
 /// work.
 #[derive(Debug, Clone, Default)]
-pub(super) struct RuntimeFilterSet {
+pub(in crate::datafusion) struct RuntimeFilterSet {
     filters: Box<[Arc<dyn PhysicalExpr>]>,
     predicate: Option<Arc<dyn PhysicalExpr>>,
 }
 
 impl RuntimeFilterSet {
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::datafusion) fn from_expressions(
+        expressions: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Self {
+        let predicate = conjunction_opt(expressions.iter().cloned());
+        Self {
+            filters: expressions.into_boxed_slice(),
+            predicate,
+        }
+    }
+
+    pub(in crate::datafusion) fn expressions(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.filters
+    }
+
+    pub(in crate::datafusion) fn len(&self) -> usize {
         self.filters.len()
     }
 
-    pub(super) fn merge(
+    pub(in crate::datafusion) fn merge(
         &self,
         incoming: &[ChildFilterPushdownResult],
     ) -> (Self, Vec<PushedDown>, bool) {
@@ -69,18 +86,10 @@ impl RuntimeFilterSet {
                 results.push(filter.any());
             }
         }
-        let predicate = conjunction_opt(filters.iter().cloned());
-        (
-            Self {
-                filters: filters.into_boxed_slice(),
-                predicate,
-            },
-            results,
-            changed,
-        )
+        (Self::from_expressions(filters), results, changed)
     }
 
-    pub(super) fn visit(
+    pub(in crate::datafusion) fn visit(
         &self,
         visitor: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
@@ -92,17 +101,59 @@ impl RuntimeFilterSet {
         Ok(TreeNodeRecursion::Continue)
     }
 
-    /// Classify each filter at the first scan poll. A complete filter becomes
-    /// an immutable snapshot, as a HashJoin filter is once its join has read
-    /// its build. Any other filter remains watched and is refreshed only after
-    /// a generation change: a TopK filter, or the filter of a hash join whose
-    /// partition overflowed to another algorithm and never publishes it.
+    /// Activate pure Arrow `RecordBatch` evaluation at the first scan poll,
+    /// used by worker-local parallel scans that hold no statement-bound
+    /// provider handle.
+    pub(in crate::datafusion) fn activate_batch(
+        &self,
+    ) -> Result<BatchFilterActivation> {
+        let ClassifiedFilters { fixed, evolving } = self.classify()?;
+        let mut active_fixed = Vec::with_capacity(fixed.len());
+        for filter in fixed {
+            match PredicateTruth::of(&filter) {
+                PredicateTruth::AlwaysFalse => {
+                    return Ok(BatchFilterActivation::Empty);
+                }
+                PredicateTruth::AlwaysTrue => {}
+                PredicateTruth::Dynamic => active_fixed.push(filter),
+            }
+        }
+        if active_fixed.is_empty() && evolving.is_empty() {
+            return Ok(BatchFilterActivation::PassThrough);
+        }
+        let mut active = ActiveBatchRuntimeFilters {
+            fixed_residual: conjunction_opt(active_fixed),
+            evolving,
+            current_evolving: None,
+            batch_predicate: None,
+        };
+        match active.refresh_internal(true)? {
+            BatchFilterRefresh::Empty => Ok(BatchFilterActivation::Empty),
+            BatchFilterRefresh::Retain => {
+                Ok(BatchFilterActivation::Filtering(active))
+            }
+        }
+    }
+
+    /// Classify each filter at the first scan poll and negotiate provider
+    /// pruning predicates alongside Arrow batch evaluation.
     pub(super) fn activate(
         &self,
         source_position_by_output: &[usize],
         output_schema: SchemaRef,
         bound: &BoundTableScanHandle,
     ) -> Result<ActiveRuntimeFilters> {
+        let ClassifiedFilters { fixed, evolving } = self.classify()?;
+        ActiveRuntimeFilters::new(
+            fixed,
+            evolving,
+            source_position_by_output,
+            output_schema,
+            bound,
+        )
+    }
+
+    fn classify(&self) -> Result<ClassifiedFilters> {
         let mut fixed = Vec::new();
         let mut evolving = Vec::new();
         for filter in &self.filters {
@@ -121,19 +172,194 @@ impl RuntimeFilterSet {
                 DynamicFilterTracking::Static => fixed.push(Arc::clone(filter)),
             }
         }
-        ActiveRuntimeFilters::new(
-            fixed,
-            evolving,
-            source_position_by_output,
-            output_schema,
-            bound,
-        )
+        Ok(ClassifiedFilters { fixed, evolving })
+    }
+}
+
+struct ClassifiedFilters {
+    fixed: Vec<Arc<dyn PhysicalExpr>>,
+    evolving: Vec<EvolvingFilter>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PredicateTruth {
+    AlwaysTrue,
+    AlwaysFalse,
+    Dynamic,
+}
+
+impl PredicateTruth {
+    fn of(expression: &Arc<dyn PhysicalExpr>) -> Self {
+        if let Some(literal) = expression.downcast_ref::<Literal>() {
+            return match literal.value() {
+                ScalarValue::Boolean(Some(true)) => Self::AlwaysTrue,
+                ScalarValue::Boolean(Some(false) | None) | ScalarValue::Null => {
+                    Self::AlwaysFalse
+                }
+                _ => Self::Dynamic,
+            };
+        }
+        if let Some(binary) = expression.downcast_ref::<BinaryExpr>()
+            && binary.op() == &Operator::And
+        {
+            return match (Self::of(binary.left()), Self::of(binary.right())) {
+                (Self::AlwaysFalse, _) | (_, Self::AlwaysFalse) => Self::AlwaysFalse,
+                (Self::AlwaysTrue, Self::AlwaysTrue) => Self::AlwaysTrue,
+                _ => Self::Dynamic,
+            };
+        }
+        Self::Dynamic
     }
 }
 
 struct EvolvingFilter {
     expression: Arc<dyn PhysicalExpr>,
     tracker: DynamicFilterTracker,
+}
+
+/// First-poll activation state for pure Arrow `RecordBatch` dynamic filtering.
+pub(in crate::datafusion) enum BatchFilterActivation {
+    /// A completed filter is already constant `false`/`null`: the scan produces
+    /// zero rows without opening any data-file stream.
+    Empty,
+    /// No runtime filters are attached, or every filter completed as `true`.
+    PassThrough,
+    /// One or more fixed or evolving dynamic filters are active.
+    Filtering(ActiveBatchRuntimeFilters),
+}
+
+/// Outcome of refreshing watched dynamic filters before reading the next batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::datafusion) enum BatchFilterRefresh {
+    /// Continue reading and filtering batches.
+    Retain,
+    /// An evolving filter resolved to constant `false`/`null`: stop the scan.
+    Empty,
+}
+
+/// Arrow `RecordBatch` evaluator for active scan runtime filters.
+///
+/// Completed filters are snapshotted once; incomplete filters refresh their
+/// snapshot only when their generation advances.
+pub(in crate::datafusion) struct ActiveBatchRuntimeFilters {
+    fixed_residual: Option<Arc<dyn PhysicalExpr>>,
+    evolving: Vec<EvolvingFilter>,
+    current_evolving: Option<Arc<dyn PhysicalExpr>>,
+    batch_predicate: Option<Arc<dyn PhysicalExpr>>,
+}
+
+impl ActiveBatchRuntimeFilters {
+    fn new(
+        fixed_residual: Option<Arc<dyn PhysicalExpr>>,
+        evolving: Vec<EvolvingFilter>,
+    ) -> Result<Self> {
+        let fixed_residual = fixed_residual.filter(|predicate| {
+            PredicateTruth::of(predicate) != PredicateTruth::AlwaysTrue
+        });
+        let mut active = Self {
+            fixed_residual,
+            evolving,
+            current_evolving: None,
+            batch_predicate: None,
+        };
+        let _ = active.refresh_internal(true)?;
+        Ok(active)
+    }
+
+    /// Refresh watched dynamic filters, reporting whether the scan remains live
+    /// or became unsatisfiable (`Empty`).
+    pub(in crate::datafusion) fn refresh(&mut self) -> Result<BatchFilterRefresh> {
+        self.refresh_internal(false)
+    }
+
+    fn refresh_changed(&mut self) -> Result<bool> {
+        let (changed, empty) = self.refresh_evolving(false)?;
+        if changed {
+            self.rebuild_batch_predicate(empty);
+        }
+        Ok(changed)
+    }
+
+    fn refresh_internal(&mut self, force: bool) -> Result<BatchFilterRefresh> {
+        let (changed, empty) = self.refresh_evolving(force)?;
+        if empty {
+            self.rebuild_batch_predicate(true);
+            return Ok(BatchFilterRefresh::Empty);
+        }
+        if changed || force {
+            self.rebuild_batch_predicate(false);
+        }
+        Ok(BatchFilterRefresh::Retain)
+    }
+
+    pub(in crate::datafusion) fn apply(
+        &self,
+        batch: RecordBatch,
+    ) -> Result<RecordBatch> {
+        match &self.batch_predicate {
+            Some(predicate) => batch_filter(&batch, predicate),
+            None => Ok(batch),
+        }
+    }
+
+    pub(in crate::datafusion) fn is_empty(&self) -> bool {
+        self.batch_predicate.is_none()
+    }
+
+    fn current_evolving(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+        self.current_evolving.as_ref()
+    }
+
+    fn has_evolving(&self) -> bool {
+        !self.evolving.is_empty()
+    }
+
+    fn refresh_evolving(&mut self, force: bool) -> Result<(bool, bool)> {
+        if self.evolving.is_empty() {
+            return Ok((false, false));
+        }
+        let changed = self
+            .evolving
+            .iter_mut()
+            .fold(force, |changed, filter| filter.tracker.changed() || changed);
+        if !changed {
+            let empty = self.current_evolving.as_ref().is_some_and(|expr| {
+                PredicateTruth::of(expr) == PredicateTruth::AlwaysFalse
+            });
+            return Ok((false, empty));
+        }
+        let mut active_snapshots = Vec::with_capacity(self.evolving.len());
+        for filter in &self.evolving {
+            let snapshot = filter
+                .expression
+                .snapshot()?
+                .unwrap_or_else(|| Arc::clone(&filter.expression));
+            match PredicateTruth::of(&snapshot) {
+                PredicateTruth::AlwaysFalse => {
+                    self.current_evolving = Some(snapshot);
+                    return Ok((true, true));
+                }
+                PredicateTruth::AlwaysTrue => {}
+                PredicateTruth::Dynamic => active_snapshots.push(snapshot),
+            }
+        }
+        self.current_evolving = conjunction_opt(active_snapshots);
+        Ok((true, false))
+    }
+
+    fn rebuild_batch_predicate(&mut self, force_false: bool) {
+        if force_false {
+            self.batch_predicate =
+                Some(Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))));
+            return;
+        }
+        self.batch_predicate = conjunction_opt(
+            self.fixed_residual
+                .iter()
+                .chain(self.current_evolving.iter())
+                .cloned(),
+        );
+    }
 }
 
 struct EncodedPredicateSlot {
@@ -170,10 +396,7 @@ impl EncodedPredicateSlot {
 }
 
 pub(super) struct ActiveRuntimeFilters {
-    fixed_batch_residual: Option<Arc<dyn PhysicalExpr>>,
-    evolving: Vec<EvolvingFilter>,
-    current_evolving: Option<Arc<dyn PhysicalExpr>>,
-    batch_predicate: Option<Arc<dyn PhysicalExpr>>,
+    batch: ActiveBatchRuntimeFilters,
     provider_fixed: Option<NegotiatedTableScanPredicate>,
     provider_evolving: Option<Box<EncodedPredicateSlot>>,
     source_position_by_output: Box<[usize]>,
@@ -216,11 +439,9 @@ impl ActiveRuntimeFilters {
         let fixed_batch_residual =
             Self::fixed_residual(fixed.as_ref(), exact_residual, support);
         let has_evolving = !evolving.is_empty();
+        let batch = ActiveBatchRuntimeFilters::new(fixed_batch_residual, evolving)?;
         let mut active = Self {
-            fixed_batch_residual,
-            evolving,
-            current_evolving: None,
-            batch_predicate: None,
+            batch,
             provider_fixed,
             provider_evolving: has_evolving
                 .then(|| Box::new(EncodedPredicateSlot::empty())),
@@ -228,8 +449,9 @@ impl ActiveRuntimeFilters {
             output_schema,
             provider_generation: 0,
         };
-        active.refresh_evolving(true)?;
-        active.rebuild_batch_predicate();
+        if active.batch.has_evolving() {
+            active.sync_provider_evolving();
+        }
         Ok(active)
     }
 
@@ -248,64 +470,36 @@ impl ActiveRuntimeFilters {
     }
 
     pub(super) fn refresh(&mut self) -> Result<()> {
-        if self.refresh_evolving(false)? {
-            self.rebuild_batch_predicate();
+        if self.batch.refresh_changed()? {
+            self.sync_provider_evolving();
         }
         Ok(())
     }
 
     pub(super) fn apply(&self, batch: RecordBatch) -> Result<RecordBatch> {
-        match &self.batch_predicate {
-            Some(predicate) => batch_filter(&batch, predicate),
-            None => Ok(batch),
-        }
+        self.batch.apply(batch)
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.batch_predicate.is_none()
+        self.batch.is_empty()
     }
 
-    fn refresh_evolving(&mut self, force: bool) -> Result<bool> {
-        if self.evolving.is_empty() {
-            return Ok(false);
-        }
-        let changed = self
-            .evolving
-            .iter_mut()
-            .fold(force, |changed, filter| filter.tracker.changed() || changed);
-        if !changed {
-            return Ok(false);
-        }
-        let snapshots = self
-            .evolving
-            .iter()
-            .map(|filter| {
-                filter.expression.snapshot().map(|snapshot| {
-                    snapshot.unwrap_or_else(|| Arc::clone(&filter.expression))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.current_evolving = conjunction_opt(snapshots.iter().cloned());
+    fn sync_provider_evolving(&mut self) {
         let compiler = PhysicalPredicateAdapter::new(
             &self.source_position_by_output,
             self.output_schema.as_ref(),
         );
-        let provider_expression = conjunction_opt(snapshots.iter().cloned());
-        let Some(provider_expression) = provider_expression.as_ref() else {
-            return Ok(true);
-        };
         // A producer can temporarily publish no representable leaf. Clear the
         // provider predicate rather than retaining an older threshold, which
         // could exclude valid rows. Provider capability negotiation happens
         // again when the stream consumes a replacement generation.
-        let provider =
-            compiler
-                .plan(provider_expression)
-                .into_parts()
-                .0
-                .filter(|predicate| {
-                    !matches!(predicate, RuntimePruningPredicate::AlwaysTrue)
-                });
+        let provider = self
+            .batch
+            .current_evolving()
+            .and_then(|expression| compiler.plan(expression).into_parts().0)
+            .filter(|predicate| {
+                !matches!(predicate, RuntimePruningPredicate::AlwaysTrue)
+            });
         self.provider_generation += 1;
         let slot = self
             .provider_evolving
@@ -315,16 +509,6 @@ impl ActiveRuntimeFilters {
             Some(predicate) => slot.replace(self.provider_generation, predicate),
             None => slot.clear(self.provider_generation),
         }
-        Ok(true)
-    }
-
-    fn rebuild_batch_predicate(&mut self) {
-        self.batch_predicate = conjunction_opt(
-            self.fixed_batch_residual
-                .iter()
-                .chain(self.current_evolving.iter())
-                .cloned(),
-        );
     }
 
     fn fixed_residual(

@@ -1,23 +1,37 @@
-//! Worker-local stream for one parallel table-scan partition.
+//! Lazy worker-local stream for one parallel table-scan partition.
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::physical_plan::RecordBatchStream;
 use futures::Stream;
+use lagodb_core::runtime_api::SourceWorkId;
 
 use super::super::host::{ParallelInterrupt, ParallelWorkerHost};
 use super::super::scan_metrics::ParallelScanMetrics;
 use crate::datafusion::error::QueryExecutionError;
-use crate::datafusion::scan_callbacks::WorkerProviderStreamReader;
+use crate::datafusion::scan_callbacks::{
+    WorkerProviderStreamReader, WorkerTableScanSource,
+};
+use crate::datafusion::table_scan::{
+    ActiveBatchRuntimeFilters, BatchFilterActivation, BatchFilterRefresh,
+    RuntimeFilterSet,
+};
 
 pub(super) struct ParallelTableScanStream {
     schema: SchemaRef,
-    reader: WorkerProviderStreamReader,
+    work_ids: Arc<[SourceWorkId]>,
+    maximum_batch_rows: u64,
+    // Field order drops the provider reader before runtime filter owners and
+    // the worker source handle.
+    reader: Option<WorkerProviderStreamReader>,
+    runtime_filters: Option<ActiveBatchRuntimeFilters>,
+    pending_filters: Option<RuntimeFilterSet>,
+    source: Arc<WorkerTableScanSource>,
     host: Arc<dyn ParallelWorkerHost>,
     finished: bool,
     metrics: Option<ParallelScanMetrics>,
@@ -26,16 +40,76 @@ pub(super) struct ParallelTableScanStream {
 impl ParallelTableScanStream {
     pub(super) fn new(
         schema: SchemaRef,
-        reader: WorkerProviderStreamReader,
+        work_ids: Arc<[SourceWorkId]>,
+        maximum_batch_rows: u64,
+        source: Arc<WorkerTableScanSource>,
         host: Arc<dyn ParallelWorkerHost>,
+        runtime_filters: RuntimeFilterSet,
         metrics: Option<ParallelScanMetrics>,
     ) -> Self {
         Self {
             schema,
-            reader,
+            work_ids,
+            maximum_batch_rows,
+            reader: None,
+            runtime_filters: None,
+            pending_filters: Some(runtime_filters),
+            source,
             host,
             finished: false,
             metrics,
+        }
+    }
+
+    /// Opens the provider stream on the first poll unless a completed dynamic
+    /// filter already resolved to constant `false`/`null` (`Ok(false)`).
+    fn open_if_needed(&mut self) -> Result<bool> {
+        if self.reader.is_some() {
+            return Ok(true);
+        }
+        let filters = match self
+            .pending_filters
+            .take()
+            .expect("a lazy parallel table scan opens exactly once")
+            .activate_batch()?
+        {
+            BatchFilterActivation::Empty => {
+                self.finished = true;
+                return Ok(false);
+            }
+            BatchFilterActivation::PassThrough => None,
+            BatchFilterActivation::Filtering(filters) => Some(filters),
+        };
+        let mut reader = self
+            .source
+            .open_stream(&self.work_ids, self.maximum_batch_rows)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if reader.schema() != self.schema {
+            let primary = DataFusionError::Execution(
+                "parallel table-scan Arrow C Stream schema differs from its planned schema"
+                    .to_owned(),
+            );
+            return Err(match reader.close() {
+                Ok(()) => primary,
+                Err(cleanup) => primary.context(format!(
+                    "parallel source stream release also failed: {cleanup}",
+                )),
+            });
+        }
+        self.reader = Some(reader);
+        self.runtime_filters = filters;
+        Ok(true)
+    }
+
+    fn close_reader_with_error(
+        &mut self,
+        primary: DataFusionError,
+    ) -> DataFusionError {
+        match self.reader.as_mut().map(WorkerProviderStreamReader::close) {
+            None | Some(Ok(())) => primary,
+            Some(Err(cleanup)) => primary.context(format!(
+                "parallel source stream release also failed: {cleanup}",
+            )),
         }
     }
 
@@ -45,13 +119,8 @@ impl ParallelTableScanStream {
     fn poll_cancellation(&mut self) -> Option<Poll<Option<Result<RecordBatch>>>> {
         if self.host.interrupt() == ParallelInterrupt::Abort {
             self.finished = true;
-            let primary = QueryExecutionError::interrupted();
-            let error = match self.reader.close() {
-                Ok(()) => primary,
-                Err(cleanup) => primary.context(format!(
-                    "parallel source stream release also failed: {cleanup}",
-                )),
-            };
+            let error =
+                self.close_reader_with_error(QueryExecutionError::interrupted());
             return Some(Poll::Ready(Some(Err(error))));
         }
         None
@@ -71,20 +140,46 @@ impl Stream for ParallelTableScanStream {
         if let Some(cancelled) = self.poll_cancellation() {
             return cancelled;
         }
-        let next = match self.reader.next() {
-            Some(Err(error)) => {
+        match self.open_if_needed() {
+            Ok(true) => {}
+            Ok(false) => return Poll::Ready(None),
+            Err(error) => {
                 self.finished = true;
-                let primary = DataFusionError::ArrowError(Box::new(error), None);
-                let error = match self.reader.close() {
-                    Ok(()) => primary,
-                    Err(cleanup) => primary.context(format!(
-                        "parallel source stream release also failed: {cleanup}",
-                    )),
-                };
                 return Poll::Ready(Some(Err(error)));
             }
-            next => next,
-        };
+        }
+        if let Some(filters) = &mut self.runtime_filters {
+            match filters.refresh() {
+                Ok(BatchFilterRefresh::Retain) => {}
+                Ok(BatchFilterRefresh::Empty) => {
+                    self.finished = true;
+                    if let Some(Err(cleanup)) =
+                        self.reader.as_mut().map(WorkerProviderStreamReader::close)
+                    {
+                        return Poll::Ready(Some(Err(DataFusionError::External(
+                            Box::new(cleanup),
+                        ))));
+                    }
+                    return Poll::Ready(None);
+                }
+                Err(error) => {
+                    self.finished = true;
+                    let error = self.close_reader_with_error(error);
+                    return Poll::Ready(Some(Err(error)));
+                }
+            }
+        }
+        let next = self
+            .reader
+            .as_mut()
+            .expect("an open parallel table scan has a provider reader")
+            .next();
+        if let Some(Err(error)) = next {
+            self.finished = true;
+            let primary = DataFusionError::ArrowError(Box::new(error), None);
+            let error = self.close_reader_with_error(primary);
+            return Poll::Ready(Some(Err(error)));
+        }
         if let Some(cancelled) = self.poll_cancellation() {
             return cancelled;
         }
@@ -93,7 +188,28 @@ impl Stream for ParallelTableScanStream {
                 if let Some(metrics) = &self.metrics {
                     metrics.record(&batch);
                 }
-                Poll::Ready(Some(Ok(batch)))
+                let Some(filters) = &self.runtime_filters else {
+                    return Poll::Ready(Some(Ok(batch)));
+                };
+                let input_rows = batch.num_rows();
+                match filters.apply(batch) {
+                    Ok(filtered) => {
+                        if !filters.is_empty()
+                            && let Some(metrics) = &self.metrics
+                        {
+                            metrics.record_dynamic_filter(
+                                input_rows,
+                                filtered.num_rows(),
+                            );
+                        }
+                        Poll::Ready(Some(Ok(filtered)))
+                    }
+                    Err(error) => {
+                        self.finished = true;
+                        let error = self.close_reader_with_error(error);
+                        Poll::Ready(Some(Err(error)))
+                    }
+                }
             }
             Some(Err(_)) => unreachable!("reader errors return above"),
             None => {

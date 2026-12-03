@@ -1,4 +1,14 @@
 //! Scan batch counters carried by normal distributed task reports.
+//!
+//! Metrics here serve two distinct reporting tiers:
+//! - Provider input counters (`input_batches`, `input_rows`, `arrow_batch_bytes`)
+//!   carry [`SCAN_LABEL`] so [`ParallelScanMetrics::merge_worker_report`] folds
+//!   them into statement-level [`ExecutionMetrics`] (`Table Scan` in `EXPLAIN
+//!   ANALYZE`), matching serial `ExternalTableScanStream`.
+//! - Operator dynamic-filter counters (`dynamic_filter_input_rows`,
+//!   `dynamic_filter_output_rows`) stay unlabelled DataFusion node metrics,
+//!   aggregated across tasks onto `DistributedLeafExec` in `Engine Plan`
+//!   (`EXPLAIN (ANALYZE, VERBOSE)`), matching serial `ScanExecMetrics`.
 
 use arrow_array::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
@@ -17,6 +27,8 @@ pub(super) struct ParallelScanMetrics {
     batches: Count,
     rows: Count,
     bytes: Count,
+    dynamic_filter_input_rows: Count,
+    dynamic_filter_output_rows: Count,
 }
 
 impl ParallelScanMetrics {
@@ -32,11 +44,17 @@ impl ParallelScanMetrics {
         let bytes = MetricBuilder::new(&set)
             .with_label(label)
             .counter("arrow_batch_bytes", 0);
+        let dynamic_filter_input_rows =
+            MetricBuilder::new(&set).counter("dynamic_filter_input_rows", 0);
+        let dynamic_filter_output_rows =
+            MetricBuilder::new(&set).counter("dynamic_filter_output_rows", 0);
         Self {
             set,
             batches,
             rows,
             bytes,
+            dynamic_filter_input_rows,
+            dynamic_filter_output_rows,
         }
     }
 
@@ -44,6 +62,15 @@ impl ParallelScanMetrics {
         self.batches.add(1);
         self.rows.add(batch.num_rows());
         self.bytes.add(batch.get_array_memory_size());
+    }
+
+    pub(super) fn record_dynamic_filter(
+        &self,
+        input_rows: usize,
+        output_rows: usize,
+    ) {
+        self.dynamic_filter_input_rows.add(input_rows);
+        self.dynamic_filter_output_rows.add(output_rows);
     }
 
     pub(super) fn snapshot(&self) -> MetricsSet {

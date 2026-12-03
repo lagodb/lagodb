@@ -89,13 +89,13 @@ SELECT pg_temp.explain_analyze_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_small
 GROUP BY key
-$$);
+$$, mask_local_memory => true);
                     explain_analyze_text                    
 ------------------------------------------------------------
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion
    Execution Mode: Serial
-   Local Engine Peak Memory Bytes: 5052
+   Local Engine Peak Memory Bytes: N
    ->  Aggregate
          Group Key: key
          Aggregates: COUNT(*)
@@ -115,13 +115,13 @@ SELECT pg_temp.explain_analyze_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_left
 GROUP BY key
-$$);
+$$, mask_local_memory => true);
                     explain_analyze_text                    
 ------------------------------------------------------------
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion
    Execution Mode: Serial
-   Local Engine Peak Memory Bytes: 5064
+   Local Engine Peak Memory Bytes: N
    ->  Aggregate
          Group Key: key
          Aggregates: COUNT(*)
@@ -142,13 +142,13 @@ SELECT pg_temp.explain_analyze_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_left
 GROUP BY key
-$$);
+$$, mask_local_memory => true);
                     explain_analyze_text                    
 ------------------------------------------------------------
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion
    Execution Mode: Serial
-   Local Engine Peak Memory Bytes: 5064
+   Local Engine Peak Memory Bytes: N
    ->  Aggregate
          Group Key: key
          Aggregates: COUNT(*)
@@ -623,6 +623,89 @@ GROUP BY key;
  key | rows | total 
 -----+------+-------
    1 |    1 |    10
+(1 row)
+
+-- Dynamic filters from a hash join's build side prune probe files in serial
+-- execution, filter probe batches in parallel execution, and skip opening
+-- probe data files altogether when the runtime build input is empty.
+ANALYZE query_offload_parallel_left;
+ANALYZE query_offload_parallel_small;
+SET max_parallel_workers_per_gather = 0;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_analyze_text($$
+SELECT count(*), sum(l.id)
+FROM query_offload_parallel_left AS l
+JOIN query_offload_parallel_small AS s USING (key)
+$$, verbose_plan => true, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ExternalTableScanExec:';
+                         plan_line                         
+-----------------------------------------------------------
+ Execution Mode: Serial
+ ->  Table Scan on public.query_offload_parallel_left l
+ Actual Input Rows: 9
+ Data Files Pruned: 24
+ ->  Table Scan on public.query_offload_parallel_small s
+ Actual Input Rows: 1
+ Data Files Pruned: 0
+ Details: ExternalTableScanExec: scan=1, runtime_filters=0
+ Details: ExternalTableScanExec: scan=0, runtime_filters=1
+(9 rows)
+
+SET max_parallel_workers_per_gather = 2;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_analyze_text($$
+SELECT count(*), sum(l.id)
+FROM query_offload_parallel_left AS l
+JOIN query_offload_parallel_small AS s USING (key)
+$$, verbose_plan => true, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|ParallelTableScanExec:|dynamic_filter_(input|output)_rows:';
+                                          plan_line                                           
+----------------------------------------------------------------------------------------------
+ Execution Mode: Parallel
+ Details: DistributedLeafExec: ParallelTableScanExec: scan=1, work_units=3, runtime_filters=0
+ Metric: dynamic_filter_input_rows: 0
+ Metric: dynamic_filter_output_rows: 0
+ Details: DistributedLeafExec: ParallelTableScanExec: scan=0, work_units=2, runtime_filters=1
+ Metric: dynamic_filter_input_rows: 33
+ Metric: dynamic_filter_output_rows: 9
+(7 rows)
+
+SELECT count(*) AS rows, sum(l.id) AS id_sum
+FROM query_offload_parallel_left AS l
+JOIN query_offload_parallel_small AS s USING (key);
+ rows | id_sum 
+------+--------
+    9 |    153
+(1 row)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_analyze_text($$
+SELECT count(*), sum(l.id)
+FROM query_offload_parallel_left AS l
+JOIN query_offload_parallel_small AS s ON l.key = s.key
+WHERE s.id % 2 = 0
+$$, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input (Batches|Rows):|Scan Tasks:';
+                    plan_line                     
+--------------------------------------------------
+ Execution Mode: Parallel
+ ->  Table Scan on query_offload_parallel_left l
+ Actual Input Batches: 0
+ Actual Input Rows: 0
+ Scan Tasks: 33
+ ->  Table Scan on query_offload_parallel_small s
+ Actual Input Batches: 1
+ Actual Input Rows: 1
+ Scan Tasks: 3
+(9 rows)
+
+SELECT count(*) AS rows
+FROM query_offload_parallel_left AS l
+JOIN query_offload_parallel_small AS s ON l.key = s.key
+WHERE s.id % 2 = 0;
+ rows 
+------
+    0
 (1 row)
 
 DROP TABLE query_offload_parallel_small;

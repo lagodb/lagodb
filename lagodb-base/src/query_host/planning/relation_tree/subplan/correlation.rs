@@ -23,6 +23,34 @@ pub(in crate::query_host::planning::relation_tree) struct ScopeCorrelation {
     outer_root: *mut pg_sys::PlannerInfo,
     subplan: *mut pg_sys::SubPlan,
     correlations: Vec<Correlation>,
+    decorrelated_relations: Vec<DecorrelatedRelation>,
+}
+
+/// Completed correlation extraction and decorrelated base-relation row counts
+/// for one scalar subquery scope.
+pub(super) struct CompletedCorrelationScope {
+    correlations: Vec<Correlation>,
+    decorrelated_relations: Box<[DecorrelatedRelation]>,
+}
+
+#[derive(Clone, Copy)]
+struct DecorrelatedRelation {
+    relation: *mut pg_sys::RelOptInfo,
+    rows: f64,
+}
+
+struct DecorrelatedRowsGuard {
+    saved: Box<[DecorrelatedRelation]>,
+}
+
+impl Drop for DecorrelatedRowsGuard {
+    fn drop(&mut self) {
+        for entry in self.saved.iter().rev() {
+            unsafe {
+                (*entry.relation).rows = entry.rows;
+            }
+        }
+    }
 }
 
 /// One inner equality `inner = Param` and the outer value setting Param.
@@ -42,6 +70,7 @@ impl ScopeCorrelation {
             outer_root,
             subplan,
             correlations: Vec::new(),
+            decorrelated_relations: Vec::new(),
         }
     }
 
@@ -50,6 +79,41 @@ impl ScopeCorrelation {
         &self,
     ) -> *mut pg_sys::List {
         unsafe { (*self.subplan).parParam }
+    }
+}
+
+impl CompletedCorrelationScope {
+    pub(super) fn correlations(&self) -> &[Correlation] {
+        &self.correlations
+    }
+
+    /// Evaluate `estimate` while each decorrelated base relation's
+    /// `RelOptInfo.rows` reflects its uncorrelated row count rather than
+    /// PostgreSQL's Param-filtered SubPlan estimate.
+    ///
+    /// # Safety
+    ///
+    /// Every recorded `RelOptInfo` must belong to a live `PlannerInfo` on the
+    /// current backend planning thread.
+    pub(super) unsafe fn with_decorrelated_rows<R>(
+        &self,
+        estimate: impl FnOnce() -> R,
+    ) -> R {
+        let mut saved = Vec::with_capacity(self.decorrelated_relations.len());
+        for entry in &self.decorrelated_relations {
+            let previous = unsafe { (*entry.relation).rows };
+            unsafe {
+                (*entry.relation).rows = entry.rows;
+            }
+            saved.push(DecorrelatedRelation {
+                relation: entry.relation,
+                rows: previous,
+            });
+        }
+        let _guard = DecorrelatedRowsGuard {
+            saved: saved.into_boxed_slice(),
+        };
+        estimate()
     }
 }
 
@@ -102,12 +166,27 @@ impl RelationTreePlanner {
         Some(uncorrelated)
     }
 
-    /// The correlation equalities of `root`'s decorrelated scope, once its
-    /// relation tree is built and every correlated Param has one.
+    /// Record the decorrelated row estimate of one base relation in `root`.
+    pub(super) fn record_decorrelated_rows(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        relation: *mut pg_sys::RelOptInfo,
+        rows: f64,
+    ) -> Option<()> {
+        self.scope_mut(root)?
+            .correlation
+            .as_mut()?
+            .decorrelated_relations
+            .push(DecorrelatedRelation { relation, rows });
+        Some(())
+    }
+
+    /// The completed correlation state of `root`'s decorrelated scope, once its
+    /// relation tree is built and every correlated Param has an equality.
     pub(super) fn finish_correlations(
         &mut self,
         root: *mut pg_sys::PlannerInfo,
-    ) -> Option<Vec<Correlation>> {
+    ) -> Option<CompletedCorrelationScope> {
         let correlation = self.scope_mut(root)?.correlation.as_mut()?;
         let parameters = correlation.parameters();
         let covered =
@@ -118,7 +197,13 @@ impl RelationTreePlanner {
                     .iter()
                     .any(|correlation| correlation.parameter == parameter)
             });
-        covered.then(|| mem::take(&mut correlation.correlations))
+        covered.then(|| CompletedCorrelationScope {
+            correlations: mem::take(&mut correlation.correlations),
+            decorrelated_relations: mem::take(
+                &mut correlation.decorrelated_relations,
+            )
+            .into_boxed_slice(),
+        })
     }
 
     /// `inner_column = Param` in either argument order: the inner column

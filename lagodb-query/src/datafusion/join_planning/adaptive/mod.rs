@@ -1,7 +1,10 @@
 //! Hash join that chooses its algorithm from the build input it actually reads.
 
+mod runtime;
+
 use std::fmt::{self, Formatter};
-use std::sync::{Arc, Mutex};
+use std::result::Result as StdResult;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{
@@ -24,13 +27,19 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
     PlanProperties, ReplaceChildrenOptions,
 };
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{TryStreamExt, stream};
 
+use self::runtime::{
+    BuildReportGuard, CollectLeftBuild, CollectLeftFuture, SharedJoinRuntime,
+};
 use super::JoinMemoryPolicy;
 use super::hybrid_hash::HybridHashJoin;
 use super::sort_merge::sort_merge_join;
+pub(super) use super::staged_build::StagedInput;
 use super::staged_build::{StagedBuild, StagedInputExec};
 use crate::HashJoinFallback;
+
+type SharedRuntimeInit = StdResult<Arc<SharedJoinRuntime>, Arc<DataFusionError>>;
 
 /// Per-partition plans that replaced the hash join, kept for their metrics.
 /// A partition adds one sort-merge join, or with the hybrid join one per
@@ -38,38 +47,36 @@ use crate::HashJoinFallback;
 /// input stream is taken when the plan runs.
 type FallbackPlans = Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>;
 
-/// Runs one fixed `HashJoinExec`, deciding per partition whether it can hash.
+/// Runs one fixed `HashJoinExec`, deciding at run time whether its build fits
+/// in `hash_mem`.
 ///
-/// DataFusion's hash join builds in memory and cannot spill. PostgreSQL decides
-/// batching at run time for the same reason an estimate cannot: the build size
-/// is only known once read. This node reads the build partition first, under
-/// its even share of the task's `hash_mem`. When it fits, the hash join runs on
-/// those batches. When it does not, the policy's [`HashJoinFallback`] decides:
-/// both inputs go through spillable sorts into a sort-merge join, or through
-/// bucket runs into hash joins over groups of buckets ([`HybridHashJoin`]). The
-/// probe side is still unread at that point, so each input is read exactly once
-/// and the plan never changes.
+/// Every partition of one execution shares a single [`SharedJoinRuntime`] and
+/// its `HashJoinExec` instance:
+/// - In `Partitioned` mode, each partition stages its own build under
+///   `hash_mem / P`. Partitions that fit feed the shared `HashJoinExec` so its
+///   `SharedBuildAccumulator` collects reports across partitions; partitions
+///   that overflow, fail during staging, or drop before probing cancel their
+///   slot on the shared join (`CanceledUnknown`, permissive) and run the
+///   configured [`HashJoinFallback`] independently.
+/// - In `CollectLeft` mode, all `P` probe partitions share one staged build
+///   under the full `hash_mem`. When it fits, all `P` partitions probe the
+///   single shared hash table while preserving output partitioning; when it
+///   overflows, dynamic filters mark complete as `true`, multi-partition builds
+///   spill once through `SpillManager`, and each probe partition runs its own
+///   fallback join over an independent spill reader.
 ///
-/// The join stays a child so that planners keep recognizing it, and so that
-/// the protobuf codec carries it. This node never executes that child's own
-/// inputs twice: it opens them itself and hands over the opened streams. Both
-/// open in `execute`, as `HashJoinExec` opens them, because this stream may
-/// never be polled and a worker finishes only once every upstream stream exists.
+/// The planned `HashJoinExec` stays a child so DataFusion and distributed
+/// planners inspect and rewrite it directly, and so the protobuf codec carries
+/// it without duplicating join fields.
 ///
-/// Only a join whose partitions are independent can take this path. A
-/// CollectLeft join with several probe partitions shares one build and stays a
-/// plain hash join, unless a `NullSensitiveAntiJoinExec` runs it as one
-/// partition over all of its probe.
-///
-/// Recheck three `HashJoinExec` behaviors on every DataFusion upgrade, because
-/// a change to them need not fail loudly here: `builder()` keeps the dynamic
-/// filter when it replaces the children, a join that holds a dynamic filter
-/// publishes it whatever its probe input is, so a join over other inputs is
-/// built without one, and an empty build finishes without polling the probe.
-/// `HybridHashJoin` rebuilds each group's join field by field through
-/// `HashJoinExecBuilder`, so also check every builder field it does not copy
-/// still defaults to the planned join's behavior.
-/// Delete this node once DataFusion ships a hash join that spills.
+/// Recheck on every DataFusion upgrade:
+/// - `HashJoinExec::builder()` preserves `dynamic_filter` and `metrics` when
+///   replacing children, and `reset_state()` resets both `OnceAsync` and
+///   `dynamic_filter`;
+/// - dropping an unpolled `HashJoinStream` reports `CanceledUnknown` (permissive)
+///   on `SharedBuildAccumulator`, whereas an empty build short-circuits probe;
+/// - `HybridHashJoin` rebuilds per-group joins through `HashJoinExecBuilder::new`
+///   without a dynamic filter so group builds never overwrite the outer filter.
 #[derive(Debug)]
 pub(in crate::datafusion) struct AdaptiveHashJoinExec {
     join: Arc<dyn ExecutionPlan>,
@@ -77,6 +84,7 @@ pub(in crate::datafusion) struct AdaptiveHashJoinExec {
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     fallback_plans: FallbackPlans,
+    runtime: OnceLock<SharedRuntimeInit>,
 }
 
 impl AdaptiveHashJoinExec {
@@ -134,6 +142,7 @@ impl AdaptiveHashJoinExec {
             properties: Arc::new(properties),
             metrics,
             fallback_plans,
+            runtime: OnceLock::new(),
         }
     }
 
@@ -145,20 +154,18 @@ impl AdaptiveHashJoinExec {
         Self::hash_join(&self.join)
     }
 
-    /// Partitions that each read a build of their own, and split `hash_mem`
-    /// between them. A CollectLeft join builds once: the serial join has one
-    /// partition, and `NullSensitiveAntiJoinExec` runs its join as one
-    /// partition over every probe partition.
-    pub(in crate::datafusion) fn build_partitions(&self) -> usize {
-        match self.join().partition_mode() {
-            PartitionMode::CollectLeft => 1,
-            _ => self.properties.partitioning.partition_count(),
-        }
-    }
-
     fn hash_join(join: &Arc<dyn ExecutionPlan>) -> &HashJoinExec {
         join.downcast_ref()
             .expect("try_new admits only HashJoinExec")
+    }
+
+    fn shared_runtime(&self) -> Result<Arc<SharedJoinRuntime>> {
+        self.runtime
+            .get_or_init(|| {
+                SharedJoinRuntime::try_new(Arc::clone(&self.join)).map_err(Arc::new)
+            })
+            .clone()
+            .map_err(DataFusionError::Shared)
     }
 
     /// Spill metrics of a fallback plan. Its operators are built at run time
@@ -239,6 +246,14 @@ impl ExecutionPlan for AdaptiveHashJoinExec {
         )
     }
 
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        let join = Self::hash_join(&self.join)
+            .builder()
+            .reset_state()
+            .build_exec()?;
+        Ok(Arc::new(Self::try_new(join, self.policy)?))
+    }
+
     fn gather_filters_for_pushdown(
         &self,
         _phase: FilterPushdownPhase,
@@ -280,25 +295,58 @@ impl ExecutionPlan for AdaptiveHashJoinExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let join = Self::hash_join(&self.join);
-        let build = join.left().execute(partition, Arc::clone(&context))?;
-        let probe = join.right().execute(partition, Arc::clone(&context))?;
+        let runtime = self.shared_runtime()?;
+        let output_partitions = self.properties.partitioning.partition_count();
         let fallback_partitions = MetricBuilder::new(&self.metrics)
             .counter("fallback_partitions", partition);
+        // Every fallback partition shares the task's `hash_mem` across all
+        // output partitions, whether initial staging was Partitioned or
+        // CollectLeft.
         let run = PartitionRun {
             join: Arc::clone(&self.join),
             partition,
-            context,
+            context: Arc::clone(&context),
             policy: self.policy,
-            build_limit_bytes: self.policy.hash_memory_bytes
-                / self.build_partitions(),
+            build_limit_bytes: self.policy.hash_memory_bytes / output_partitions,
             metrics: self.metrics.clone(),
             fallback_partitions,
             fallback_plans: Arc::clone(&self.fallback_plans),
         };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream::once(run.execute(build, probe)).try_flatten(),
-        )))
+        match join.partition_mode() {
+            PartitionMode::CollectLeft => {
+                let shared_build = runtime.prepare_collect_left(
+                    &context,
+                    &self.metrics,
+                    self.policy.hash_memory_bytes,
+                    output_partitions,
+                )?;
+                let probe = join.right().execute(partition, context)?;
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema(),
+                    stream::once(run.execute_collect_left(
+                        runtime,
+                        shared_build,
+                        probe,
+                    ))
+                    .try_flatten(),
+                )))
+            }
+            PartitionMode::Partitioned => {
+                let build = join.left().execute(partition, Arc::clone(&context))?;
+                let probe = join.right().execute(partition, Arc::clone(&context))?;
+                let guard = runtime.partition_guard(partition, context);
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema(),
+                    stream::once(
+                        run.execute_partitioned(runtime, guard, build, probe),
+                    )
+                    .try_flatten(),
+                )))
+            }
+            PartitionMode::Auto => Err(DataFusionError::Internal(
+                "AdaptiveHashJoinExec cannot execute PartitionMode::Auto".to_owned(),
+            )),
+        }
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -314,7 +362,7 @@ impl ExecutionPlan for AdaptiveHashJoinExec {
     }
 }
 
-/// One partition of an [`AdaptiveHashJoinExec`] from its first build batch.
+/// One output partition of an [`AdaptiveHashJoinExec`].
 pub(super) struct PartitionRun {
     join: Arc<dyn ExecutionPlan>,
     partition: usize,
@@ -326,25 +374,62 @@ pub(super) struct PartitionRun {
     fallback_plans: FallbackPlans,
 }
 
-/// Build input read under the partition's `hash_mem` share.
-pub(super) enum StagedInput {
-    /// Every batch, for a hash table.
-    Fits(SendableRecordBatchStream),
-    /// The staged batches followed by the unread rest.
-    Overflows(SendableRecordBatchStream),
-}
-
 impl PartitionRun {
-    async fn execute(
+    async fn execute_partitioned(
+        self,
+        runtime: Arc<SharedJoinRuntime>,
+        guard: BuildReportGuard,
+        build: SendableRecordBatchStream,
+        probe: SendableRecordBatchStream,
+    ) -> Result<SendableRecordBatchStream> {
+        let staged = match self.stage(build).await {
+            Ok(staged) => staged,
+            Err(error) => {
+                let _ = guard.cancel();
+                return Err(error);
+            }
+        };
+        let build = match staged {
+            StagedInput::Fits(build) => {
+                return runtime.execute_partitioned(
+                    self.partition,
+                    build,
+                    probe,
+                    &self.context,
+                    guard,
+                );
+            }
+            StagedInput::Overflows(build) => build,
+        };
+        guard.cancel()?;
+        self.fallback_partitions.add(1);
+        self.run_fallback(build, probe).await
+    }
+
+    async fn execute_collect_left(
+        self,
+        runtime: Arc<SharedJoinRuntime>,
+        shared_build: CollectLeftFuture,
+        probe: SendableRecordBatchStream,
+    ) -> Result<SendableRecordBatchStream> {
+        let outcome = shared_build.await.map_err(DataFusionError::Shared)?;
+        if matches!(outcome.as_ref(), CollectLeftBuild::Fits) {
+            return runtime.execute_collect_left_probe(
+                self.partition,
+                probe,
+                &self.context,
+            );
+        }
+        let build = outcome.open_fallback_stream()?;
+        self.fallback_partitions.add(1);
+        self.run_fallback(build, probe).await
+    }
+
+    async fn run_fallback(
         self,
         build: SendableRecordBatchStream,
         probe: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        let build = match self.stage(build).await? {
-            StagedInput::Fits(build) => return self.hash(build, probe),
-            StagedInput::Overflows(build) => build,
-        };
-        self.fallback_partitions.add(1);
         match self.policy.fallback {
             HashJoinFallback::SortMerge => self.sort_merge(build, probe),
             HashJoinFallback::HybridHash => {
@@ -380,48 +465,15 @@ impl PartitionRun {
     /// Read `build` until it ends or outgrows the partition's share.
     pub(super) async fn stage(
         &self,
-        mut build: SendableRecordBatchStream,
+        build: SendableRecordBatchStream,
     ) -> Result<StagedInput> {
         let reservation =
             MemoryConsumer::new(format!("AdaptiveHashJoinBuild[{}]", self.partition))
                 .register(self.context.memory_pool());
-        let mut stage = StagedBuild::new(reservation, self.build_limit_bytes);
-        let schema = build.schema();
-        while let Some(batch) = build.next().await.transpose()? {
-            if !stage.push(batch)? {
-                let input = stage.replay().chain(build);
-                return Ok(StagedInput::Overflows(Box::pin(
-                    RecordBatchStreamAdapter::new(schema, input),
-                )));
-            }
-        }
-        Ok(StagedInput::Fits(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stage.replay(),
-        ))))
+        StagedBuild::stage(reservation, self.build_limit_bytes, build).await
     }
 
-    /// Continue the planned join on the staged batches. Its properties, metrics
-    /// and dynamic filter all carry over.
-    fn hash(
-        &self,
-        build: SendableRecordBatchStream,
-        probe: SendableRecordBatchStream,
-    ) -> Result<SendableRecordBatchStream> {
-        let join = self.join();
-        let build = StagedInputExec::opened(join.left(), build);
-        let probe = StagedInputExec::opened(join.right(), probe);
-        join.builder()
-            .with_new_children(vec![
-                Arc::new(build) as Arc<dyn ExecutionPlan>,
-                Arc::new(probe),
-            ])?
-            .build()?
-            .execute(self.partition, Arc::clone(&self.context))
-    }
-
-    /// Join `build` and `probe` by sort-merge instead. A serial dynamic filter
-    /// simply stays unset, so the probe scan reads everything.
+    /// Join `build` and `probe` by sort-merge instead.
     pub(super) fn sort_merge(
         &self,
         build: SendableRecordBatchStream,
