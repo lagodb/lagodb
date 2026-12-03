@@ -50,8 +50,10 @@ impl ParquetCopySource {
                 let source = schema
                     .index_of(name)
                     .expect("read binding bound every COPY column");
-                let source_typmod =
-                    ParquetTypeMapping::decoded_typmod(schema.field(source));
+                let source_typmod = ParquetTypeMapping::copy_decoded_typmod(
+                    schema.field(source),
+                    column.type_mod(),
+                );
                 coercions.push(CopyDatumCoercion::bind(
                     column.type_oid(),
                     source_typmod,

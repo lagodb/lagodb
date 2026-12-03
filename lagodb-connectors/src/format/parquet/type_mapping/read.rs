@@ -163,7 +163,7 @@ impl ParquetTypeMapping {
         if requires_schema_typmod
             && target.typmod >= 0
             && !(target.oid == pg_sys::NUMERICOID
-                && target.typmod == Self::decoded_typmod(field))
+                && target.typmod == Self::schema_typmod(field))
         {
             return Err(ConnectorError::invalid_object_schema(
                 FormatKind::Parquet,
@@ -176,13 +176,27 @@ impl ParquetTypeMapping {
         Ok(())
     }
 
-    /// Typmod enforced by the decoder, before COPY's target assignment.
-    pub(crate) fn decoded_typmod(field: &Field) -> i32 {
+    /// The NUMERIC typmod a field's Parquet decimal type declares, or -1.
+    fn schema_typmod(field: &Field) -> i32 {
         match field.data_type() {
             DataType::Decimal128(precision, scale) => {
                 numeric_typmod(u32::from(*precision), i32::from(*scale))
             }
-            DataType::List(element) => Self::decoded_typmod(element),
+            DataType::List(element) => Self::schema_typmod(element),
+            _ => -1,
+        }
+    }
+
+    /// Typmod the decoder already enforced on a COPY column of
+    /// `target_typmod`, before COPY's target assignment. A decimal, or an
+    /// array of them, decodes into the target typmod itself, so assignment
+    /// must not apply it again.
+    pub(crate) fn copy_decoded_typmod(field: &Field, target_typmod: i32) -> i32 {
+        match field.data_type() {
+            DataType::Decimal128(..) => target_typmod,
+            DataType::List(element) => {
+                Self::copy_decoded_typmod(element, target_typmod)
+            }
             _ => -1,
         }
     }

@@ -6,13 +6,11 @@
 //! either by its declared precision or by a signed integer width, the values
 //! an engine column of that width can hold whatever precision it declares.
 
-use pgrx::{pg_sys, varlena_to_byte_slice};
+use pgrx::pg_sys;
 
 use super::coefficient::{I256_BYTES, Unsigned256};
-use super::{
-    DEC_DIGITS, DecimalCodecError, NBASE, NUMERIC_NAN, NUMERIC_NEG, NUMERIC_NINF,
-    NUMERIC_PINF, NUMERIC_POS, numeric_precision_scale, pg_numeric_send,
-};
+use super::layout::{FiniteNumeric, NumericValue};
+use super::{DEC_DIGITS, NBASE, numeric_precision_scale};
 
 /// A finite `NUMERIC(precision, scale)` domain whose coefficients fit a
 /// signed 256-bit integer.
@@ -74,37 +72,18 @@ enum ScaledMagnitude {
     TooLarge,
 }
 
-struct NumericSendValue<'a> {
-    weight: i32,
-    sign: u16,
-    dscale: u16,
-    digits: &'a [u8],
-}
-
-impl<'a> NumericSendValue<'a> {
-    /// Parse `numeric_send` output: four big-endian u16/i16 header fields and
-    /// `ndigits` base-10000 digits.
-    fn parse(bytes: &'a [u8]) -> Self {
-        let field = |offset: usize| [bytes[offset], bytes[offset + 1]];
-        let ndigits = usize::from(u16::from_be_bytes(field(0)));
-        Self {
-            weight: i32::from(i16::from_be_bytes(field(2))),
-            sign: u16::from_be_bytes(field(4)),
-            dscale: u16::from_be_bytes(field(6)),
-            digits: &bytes[8..8 + ndigits * 2],
-        }
-    }
-
+impl FiniteNumeric<'_> {
     /// Scale the absolute value by `10^scale`, truncating toward zero.
     fn scaled_magnitude(&self, scale: u8, limit: Unsigned256) -> ScaledMagnitude {
         let mut magnitude = Unsigned256::ZERO;
         let mut exact = true;
         // Decimal exponent of the last retained group in the coefficient.
         let mut trailing = 0i32;
-        for (index, &group) in self.digits.as_chunks::<2>().0.iter().enumerate() {
-            let group = u64::from(u16::from_be_bytes(group));
-            let exponent = (self.weight - index as i32) * i32::from(DEC_DIGITS)
-                + i32::from(scale);
+        let weight = i32::from(self.weight());
+        for (index, group) in self.digits().enumerate() {
+            let group = u64::from(group);
+            let exponent =
+                (weight - index as i32) * i32::from(DEC_DIGITS) + i32::from(scale);
             if exponent <= -i32::from(DEC_DIGITS) {
                 exact &= group == 0;
                 continue;
@@ -207,11 +186,11 @@ impl NumericScaledDomain {
     pub unsafe fn of_datum(datum: pg_sys::Datum) -> Option<Self> {
         // SAFETY: forwarded caller contract.
         unsafe {
-            Self::with_send_value(datum, |value| {
-                if !matches!(value.sign, NUMERIC_POS | NUMERIC_NEG) {
+            NumericValue::read(datum, |value| {
+                let NumericValue::Finite(value) = value else {
                     return None;
-                }
-                let scale = u8::try_from(value.dscale)
+                };
+                let scale = u8::try_from(value.dscale())
                     .ok()
                     .filter(|scale| *scale <= Self::MAX_PRECISION)?;
                 let ScaledMagnitude::Fits { magnitude, exact } = value
@@ -245,29 +224,24 @@ impl NumericScaledDomain {
         self,
         datum: pg_sys::Datum,
         rounding: NumericRounding,
-    ) -> Result<NumericScaledValue, DecimalCodecError> {
+    ) -> NumericScaledValue {
         // SAFETY: forwarded caller contract.
-        unsafe { Self::with_send_value(datum, |value| self.bind(&value, rounding)) }
+        unsafe { NumericValue::read(datum, |value| self.bind(value, rounding)) }
     }
 
     fn bind(
         self,
-        value: &NumericSendValue<'_>,
+        value: NumericValue<'_>,
         rounding: NumericRounding,
-    ) -> Result<NumericScaledValue, DecimalCodecError> {
-        let negative = match value.sign {
-            NUMERIC_POS => false,
-            NUMERIC_NEG => true,
-            NUMERIC_PINF | NUMERIC_NAN => return Ok(NumericScaledValue::Above),
-            NUMERIC_NINF => return Ok(NumericScaledValue::Below),
-            _ => {
-                return Err(DecimalCodecError::InvalidBinaryRepresentation {
-                    message:
-                        "PostgreSQL numeric value has an unknown binary sign code"
-                            .to_owned(),
-                });
+    ) -> NumericScaledValue {
+        let value = match value {
+            NumericValue::Finite(value) => value,
+            NumericValue::PositiveInfinity | NumericValue::NaN => {
+                return NumericScaledValue::Above;
             }
+            NumericValue::NegativeInfinity => return NumericScaledValue::Below,
         };
+        let negative = value.negative();
         let outside = if negative {
             NumericScaledValue::Below
         } else {
@@ -279,7 +253,7 @@ impl NumericScaledDomain {
             exact,
         } = value.scaled_magnitude(self.scale, limit)
         else {
-            return Ok(outside);
+            return outside;
         };
         let away_from_zero = match rounding {
             NumericRounding::Floor => negative,
@@ -288,13 +262,13 @@ impl NumericScaledDomain {
         if !exact && away_from_zero {
             match magnitude.checked_mul_add(1, 1) {
                 Some(next) if next < limit => magnitude = next,
-                _ => return Ok(outside),
+                _ => return outside,
             }
         }
-        Ok(NumericScaledValue::Finite {
+        NumericScaledValue::Finite {
             coefficient: magnitude.to_signed_be_bytes(negative),
             exact,
-        })
+        }
     }
 
     /// The exclusive bound of a coefficient magnitude with this sign: a
@@ -311,30 +285,5 @@ impl NumericScaledDomain {
         } else {
             limit
         }
-    }
-
-    /// # Safety
-    ///
-    /// Must run on a PostgreSQL backend thread with a valid, non-NULL NUMERIC
-    /// datum that remains live for this call.
-    unsafe fn with_send_value<R>(
-        datum: pg_sys::Datum,
-        read: impl FnOnce(NumericSendValue<'_>) -> R,
-    ) -> R {
-        // SAFETY: the caller supplies the bound NUMERIC datum required by
-        // `numeric_send`, which returns a palloc'd bytea.
-        let output = unsafe {
-            pg_sys::DirectFunctionCall1Coll(
-                Some(pg_numeric_send),
-                pg_sys::InvalidOid,
-                datum,
-            )
-        };
-        // SAFETY: numeric_send always returns a non-NULL bytea Datum.
-        let bytes = unsafe { varlena_to_byte_slice(output.cast_mut_ptr()) };
-        let result = read(NumericSendValue::parse(bytes));
-        // SAFETY: DirectFunctionCall1Coll returned a fresh palloc'd bytea.
-        unsafe { pg_sys::pfree(output.cast_mut_ptr()) };
-        result
     }
 }

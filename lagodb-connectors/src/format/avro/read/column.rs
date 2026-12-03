@@ -147,9 +147,6 @@ impl AvroReadColumn {
                 AvroValueKind::LocalTimestampMicros,
                 AvroDatum::LocalTimestampMicros(value),
             ) => self.local_timestamp(value),
-            (AvroValueKind::Decimal(codec), AvroDatum::Decimal(value)) => {
-                Ok(Some(Cell::Numeric(codec.decode_signed_be_bytes(value)?)))
-            }
             _ => Err(ConnectorError::invalid_object_schema(
                 FormatKind::Avro,
                 "a decoded Avro datum does not match its writer-schema field",
@@ -210,7 +207,15 @@ impl AvroReadColumn {
         self,
         row: &AvroRow<'_>,
     ) -> Result<Option<pg_sys::Datum>, ConnectorError> {
-        let Some(cell) = self.decode(row.datum(self.source)?)? else {
+        let value = row.datum(self.source)?;
+        // A decimal builds its NUMERIC directly rather than through a Cell.
+        if let (AvroValueKind::Decimal(codec), AvroDatum::Decimal(bytes)) =
+            (self.kind, &value)
+        {
+            // SAFETY: the caller selected the memory context for this datum.
+            return Ok(Some(unsafe { codec.decode_signed_be_bytes(bytes) }?));
+        }
+        let Some(cell) = self.decode(value)? else {
             return Ok(None);
         };
         // SAFETY: the caller selected the memory context for this datum, and

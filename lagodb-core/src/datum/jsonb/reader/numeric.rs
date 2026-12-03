@@ -33,8 +33,8 @@ impl JsonbNumeric<'_> {
         self,
         codec: &Decimal128NumericCodec,
     ) -> Result<i128, DecimalCodecError> {
-        // SAFETY: the Numeric borrows the live JSONB document. The enclosing
-        // provider/FFI boundary handles errors, including from numeric_send.
+        // SAFETY: the Numeric borrows the live JSONB document and is read in
+        // place.
         unsafe { codec.encode_bound_datum(pg_sys::Datum::from(self.pointer)) }
     }
 

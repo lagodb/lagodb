@@ -202,7 +202,6 @@ impl ConnectorError {
                 | ArrowConversionError::DataException(_)
                 | ArrowConversionError::FixedBinaryLength { .. }
                 | ArrowConversionError::DatetimeValueOutOfRange(_)
-                | ArrowConversionError::NumericError(_)
                 | ArrowConversionError::UuidConversionError(_)
                 | ArrowConversionError::DecimalCodec(
                     DecimalCodecError::ValueOutOfRange { .. },
@@ -449,9 +448,6 @@ impl SqlStateError for ConnectorError {
             Self::DecimalCodec(error) => match error {
                 DecimalCodecError::ValueOutOfRange { .. } => {
                     PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
-                }
-                DecimalCodecError::InvalidBinaryRepresentation { .. } => {
-                    PgSqlErrorCode::ERRCODE_INTERNAL_ERROR
                 }
                 DecimalCodecError::PrecisionOutOfRange { .. }
                 | DecimalCodecError::ScaleOutOfRange { .. } => {

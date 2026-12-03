@@ -47,10 +47,10 @@ impl DataFusionExpressionCompiler<'_> {
                     .domain()
                     .bind_datum(value.datum(), NumericRounding::Floor)
             } {
-                Ok(NumericScaledValue::Finite {
+                NumericScaledValue::Finite {
                     coefficient,
                     exact: true,
-                }) => Some(i256::from_be_bytes(coefficient)),
+                } => Some(i256::from_be_bytes(coefficient)),
                 _ => return Err(invalid()),
             }
         };
@@ -198,8 +198,7 @@ impl DataFusionExpressionCompiler<'_> {
             operand_type
                 .value_domain()
                 .bind_datum(value.datum(), rounding)
-        }
-        .map_err(|_| invalid())?;
+        };
         let matches = match bound {
             NumericScaledValue::Finite { coefficient, exact }
                 if exact

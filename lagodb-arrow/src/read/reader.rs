@@ -22,18 +22,25 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use lagodb_core::datum::{
     ArrayDatumBuffer, ArrayDatumLayout, BoundColumnDatumCodec, ColumnDatumTarget,
-    CompositeDatumCodec, Decimal128NumericCodec, Decimal256NumericCodec, PgTextIo,
+    CompositeDatumCodec, Decimal128NumericDecoder, Decimal256NumericCodec, PgTextIo,
     PgType,
 };
-use pgrx::{AnyNumeric, IntoDatum, pg_sys};
+use pgrx::pg_sys;
 
 use super::binding::{ReadBinding, ReadNodeKind, ScalarReadKind};
+
+unsafe extern "C-unwind" {
+    // DirectFunctionCall needs the native C entry point; pg_sys exposes a
+    // guarded Rust wrapper.
+    #[link_name = "float8_numeric"]
+    fn pg_float8_numeric(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum;
+}
 use super::list::{NativeListRead, NativeListReader};
 use super::scalar::{
     ValidatedJsonInput, bytea_datum_from_slice, copy_prevalidated_json_text,
     is_null_unchecked,
 };
-use crate::error::{ArrowConversionError, ArrowConversionResult};
+use crate::error::ArrowConversionResult;
 use crate::jsonb::{JsonbArrayReader, JsonbReadBinding};
 use crate::temporal::{
     pg_date_from_arrow_days, pg_time_micros_from_arrow,
@@ -63,16 +70,10 @@ pub(super) enum ColumnRead {
     PrevalidatedJsonCopy,
     PgTextInput(Rc<PgTextIo>),
     Bytea(pg_sys::Oid),
-    Decimal128 {
-        codec: Decimal128NumericCodec,
-        typmod: i32,
-    },
+    Decimal128(Decimal128NumericDecoder),
     NumericFromFloat64,
-    NumericFromInt32,
-    NumericFromDecimal256 {
-        codec: Decimal256NumericCodec,
-        typmod: i32,
-    },
+    NumericFromInt32(Decimal128NumericDecoder),
+    NumericFromDecimal256(Decimal256NumericCodec),
     NativeList(NativeListRead),
     NestedJsonb(Box<JsonbReadBinding>),
     List {
@@ -127,17 +128,13 @@ impl ColumnRead {
                     Self::PgTextInput(Rc::new(PgTextIo::bind(binding.base_type)))
                 }
                 ScalarReadKind::Bytea => Self::Bytea(oid),
-                ScalarReadKind::Decimal128 { codec, typmod } => Self::Decimal128 {
-                    codec: *codec,
-                    typmod: *typmod,
-                },
+                ScalarReadKind::Decimal128(decoder) => Self::Decimal128(*decoder),
                 ScalarReadKind::NumericFromFloat64 => Self::NumericFromFloat64,
-                ScalarReadKind::NumericFromInt32 => Self::NumericFromInt32,
-                ScalarReadKind::NumericFromDecimal256 { codec, typmod } => {
-                    Self::NumericFromDecimal256 {
-                        codec: *codec,
-                        typmod: *typmod,
-                    }
+                ScalarReadKind::NumericFromInt32(decoder) => {
+                    Self::NumericFromInt32(*decoder)
+                }
+                ScalarReadKind::NumericFromDecimal256(codec) => {
+                    Self::NumericFromDecimal256(*codec)
                 }
             },
             ReadNodeKind::NativeList {
@@ -243,24 +240,21 @@ impl ColumnRead {
                 }
                 _ => R::FixedBinary(array.as_fixed_size_binary().clone(), *oid),
             },
-            Self::Decimal128 { codec, typmod } => R::Decimal128 {
-                arr: array.as_primitive::<Decimal128Type>().clone(),
-                codec: *codec,
-                typmod: *typmod,
-            },
+            Self::Decimal128(decoder) => R::Decimal128(
+                array.as_primitive::<Decimal128Type>().clone(),
+                *decoder,
+            ),
             Self::NumericFromFloat64 => {
                 R::NumericFromFloat64(array.as_primitive::<Float64Type>().clone())
             }
-            Self::NumericFromInt32 => {
-                R::NumericFromInt32(array.as_primitive::<Int32Type>().clone())
-            }
-            Self::NumericFromDecimal256 { codec, typmod } => {
-                R::NumericFromDecimal256 {
-                    arr: array.as_primitive::<Decimal256Type>().clone(),
-                    codec: *codec,
-                    typmod: *typmod,
-                }
-            }
+            Self::NumericFromInt32(decoder) => R::NumericFromInt32(
+                array.as_primitive::<Int32Type>().clone(),
+                *decoder,
+            ),
+            Self::NumericFromDecimal256(codec) => R::NumericFromDecimal256(
+                array.as_primitive::<Decimal256Type>().clone(),
+                *codec,
+            ),
             Self::NativeList(list) => {
                 R::NativeList(Box::new(unsafe { list.bind(array) }))
             }
@@ -339,18 +333,10 @@ pub(super) enum ArrayReader {
     Binary(BinaryArray, pg_sys::Oid),
     LargeBinary(LargeBinaryArray, pg_sys::Oid),
     FixedBinary(FixedSizeBinaryArray, pg_sys::Oid),
-    Decimal128 {
-        arr: Decimal128Array,
-        codec: Decimal128NumericCodec,
-        typmod: i32,
-    },
+    Decimal128(Decimal128Array, Decimal128NumericDecoder),
     NumericFromFloat64(Float64Array),
-    NumericFromInt32(Int32Array),
-    NumericFromDecimal256 {
-        arr: Decimal256Array,
-        codec: Decimal256NumericCodec,
-        typmod: i32,
-    },
+    NumericFromInt32(Int32Array, Decimal128NumericDecoder),
+    NumericFromDecimal256(Decimal256Array, Decimal256NumericCodec),
     NativeList(Box<NativeListReader>),
     NestedJsonb(Box<JsonbArrayReader>),
     List {
@@ -459,21 +445,22 @@ impl ArrayReader {
             Self::FixedBinary(a, oid) => {
                 present!(a, |v| unsafe { bytea_datum_from_slice(v, *oid) }?)
             }
-            Self::Decimal128 { arr, codec, typmod } => {
-                present!(arr, |v| unsafe {
-                    codec.decode_datum_with_typmod(v, *typmod)
-                })
+            Self::Decimal128(a, decoder) => {
+                present!(a, |v| unsafe { decoder.decode(v) })
             }
-            Self::NumericFromFloat64(a) => {
-                present!(a, |v| numeric_datum(AnyNumeric::try_from(v)?)?)
+            // PostgreSQL's float8 -> numeric cast, rounding to DBL_DIG digits.
+            Self::NumericFromFloat64(a) => present!(a, |v| unsafe {
+                pg_sys::DirectFunctionCall1Coll(
+                    Some(pg_float8_numeric),
+                    pg_sys::InvalidOid,
+                    pg_sys::Datum::from(v.to_bits()),
+                )
+            }),
+            Self::NumericFromInt32(a, decoder) => {
+                present!(a, |v| unsafe { decoder.decode(i128::from(v)) })
             }
-            Self::NumericFromInt32(a) => {
-                present!(a, |v| numeric_datum(AnyNumeric::from(v))?)
-            }
-            Self::NumericFromDecimal256 { arr, codec, typmod } => {
-                present!(arr, |v| unsafe {
-                    codec.decode_datum_with_typmod(v.to_be_bytes(), *typmod)
-                })
+            Self::NumericFromDecimal256(a, codec) => {
+                present!(a, |v| unsafe { codec.decode_datum(v.to_be_bytes()) })
             }
             Self::List {
                 array,
@@ -530,13 +517,4 @@ impl ArrayReader {
         };
         Ok(Some(datum))
     }
-}
-
-#[inline]
-fn numeric_datum(value: AnyNumeric) -> ArrowConversionResult<pg_sys::Datum> {
-    value
-        .into_datum()
-        .ok_or(ArrowConversionError::InvariantViolated(
-            "conversion to NUMERIC returned SQL NULL",
-        ))
 }

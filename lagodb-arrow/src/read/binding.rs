@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, FieldRef, TimeUnit};
 use lagodb_core::datum::{
-    ColumnDatumTarget, Decimal128NumericCodec, Decimal256NumericCodec, PgType,
+    ColumnDatumTarget, Decimal128NumericCodec, Decimal128NumericDecoder,
+    Decimal256NumericCodec, PgType,
 };
 use pgrx::pg_sys;
 
@@ -92,9 +93,7 @@ pub(super) enum ScalarReadKind {
     Float64,
     Date32,
     Time64Micros,
-    Timestamp {
-        nanos: bool,
-    },
+    Timestamp { nanos: bool },
     Uuid,
     Text,
     Name,
@@ -102,16 +101,10 @@ pub(super) enum ScalarReadKind {
     PrevalidatedJsonText,
     PgTextInput,
     Bytea,
-    Decimal128 {
-        codec: Decimal128NumericCodec,
-        typmod: i32,
-    },
+    Decimal128(Decimal128NumericDecoder),
     NumericFromFloat64,
-    NumericFromInt32,
-    NumericFromDecimal256 {
-        codec: Decimal256NumericCodec,
-        typmod: i32,
-    },
+    NumericFromInt32(Decimal128NumericDecoder),
+    NumericFromDecimal256(Decimal256NumericCodec),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -299,11 +292,16 @@ impl ReadBinding {
                 {
                     return Err(Self::incompatible(&field, pg_type));
                 }
+                // Ten integer digits hold every int4 value.
+                let decoder =
+                    Decimal128NumericCodec::new(10, 0)?.decoder(base.typmod);
                 Ok(Self {
                     pg_type,
                     base_type: base,
                     field,
-                    node: ReadNodeKind::Scalar(ScalarReadKind::NumericFromInt32),
+                    node: ReadNodeKind::Scalar(ScalarReadKind::NumericFromInt32(
+                        decoder,
+                    )),
                 })
             }
             ReadRepresentation::NumericFromDecimal256 => {
@@ -314,17 +312,18 @@ impl ReadBinding {
                 if base.oid != pg_sys::NUMERICOID {
                     return Err(Self::incompatible(&field, pg_type));
                 }
-                let codec = Decimal256NumericCodec::new(precision, scale)
-                    .ok_or_else(|| {
-                        ArrowConversionError::incompatible_column(
-                            format!("Decimal256({precision}, {scale})"),
-                            "require 1 <= precision <= 76 and 0 <= scale <= precision",
-                        )
-                    })?;
-                let kind = ScalarReadKind::NumericFromDecimal256 {
-                    codec,
-                    typmod: base.typmod,
-                };
+                let codec = Decimal256NumericCodec::new(
+                    precision,
+                    scale,
+                    base.typmod,
+                )
+                .ok_or_else(|| {
+                    ArrowConversionError::incompatible_column(
+                        format!("Decimal256({precision}, {scale})"),
+                        "require 1 <= precision <= 76 and 0 <= scale <= precision",
+                    )
+                })?;
+                let kind = ScalarReadKind::NumericFromDecimal256(codec);
                 Ok(Self {
                     pg_type,
                     base_type: base,
@@ -592,10 +591,7 @@ impl ReadBinding {
                     u32::from(*precision),
                     *scale as u32,
                 )?;
-                Ok(ScalarReadKind::Decimal128 {
-                    codec,
-                    typmod: base.typmod,
-                })
+                Ok(ScalarReadKind::Decimal128(codec.decoder(base.typmod)))
             }
             DataType::Date32 if oid == pg_sys::DATEOID => Ok(ScalarReadKind::Date32),
             DataType::Date32 => Err(Self::incompatible(field, declared)),

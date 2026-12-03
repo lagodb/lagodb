@@ -35,9 +35,10 @@ pub use jsonb::{
     JsonbRef, JsonbTemporalParser, JsonbValue,
 };
 pub use numeric::{
-    Decimal128ComparisonValue, Decimal128NumericCodec, Decimal256NumericCodec,
-    DecimalCodecError, NumericCoefficientWidth, NumericRounding, NumericScaledDomain,
-    NumericScaledValue, NumericTypmod, numeric_precision_scale, numeric_typmod,
+    Decimal128ComparisonValue, Decimal128NumericCodec, Decimal128NumericDecoder,
+    Decimal256NumericCodec, DecimalCodecError, NumericCoefficientWidth,
+    NumericRounding, NumericScaledDomain, NumericScaledValue, NumericTypmod,
+    numeric_precision_scale, numeric_typmod,
 };
 pub use pg_type::{PgCompositeField, PgType};
 pub use temporal::{

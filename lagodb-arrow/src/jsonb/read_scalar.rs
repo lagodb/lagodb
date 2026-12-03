@@ -13,7 +13,7 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 use arrow_schema::DataType;
-use lagodb_core::datum::{Decimal128NumericCodec, JsonbBuilder, JsonbPosition};
+use lagodb_core::datum::{Decimal128NumericDecoder, JsonbBuilder, JsonbPosition};
 use pgrx::pg_sys;
 use uuid::Uuid;
 
@@ -65,9 +65,10 @@ impl JsonbScalarKind {
                 array.as_primitive::<TimestampNanosecondType>().clone(),
                 *tz,
             ),
+            // A JSONB numeric carries the Arrow column's own typmod.
             Self::Decimal(codec) => ScalarReader::Decimal(
                 array.as_primitive::<Decimal128Type>().clone(),
-                *codec,
+                codec.decoder(codec.typmod()),
             ),
         }
     }
@@ -89,7 +90,7 @@ pub(super) enum ScalarReader {
     Time(Time64MicrosecondArray),
     TimestampMicros(TimestampMicrosecondArray, bool),
     TimestampNanos(TimestampNanosecondArray, bool),
-    Decimal(Decimal128Array, Decimal128NumericCodec),
+    Decimal(Decimal128Array, Decimal128NumericDecoder),
 }
 
 impl ScalarReader {
@@ -136,8 +137,8 @@ impl ScalarReader {
                         format_args!("{}", Uuid::from_bytes(bytes)),
                     )?;
                 }
-                Self::Decimal(a, codec) => {
-                    let datum = codec.decode_datum(a.value_unchecked(row));
+                Self::Decimal(a, decoder) => {
+                    let datum = decoder.decode(a.value_unchecked(row));
                     out.numeric(position, datum);
                 }
                 Self::Date(a) => {

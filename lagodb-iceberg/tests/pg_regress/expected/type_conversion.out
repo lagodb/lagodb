@@ -170,7 +170,7 @@ DROP TABLE iceberg_numeric_edge;
 -- ============================================================================
 -- 3.1. Decimal128 read codec: negative and precision-boundary values
 -- ============================================================================
--- These values exercise the read-side `numeric_recv` codec branches that
+-- These values exercise the read-side NUMERIC construction branches that
 -- section 3 does not cover:
 --   * negative magnitude with non-zero `scale_padding`
 --   * largest in-range negative integer at scale=0
@@ -232,6 +232,30 @@ FROM iceberg_numeric_codec_groups;
 (1 row)
 
 DROP TABLE iceberg_numeric_codec_groups;
+-- A directly built NUMERIC must be canonical like PostgreSQL's own: no
+-- trailing zero NBASE digit, so 1.00 has one digit and each value has the
+-- size numeric_in gives it.
+CREATE TABLE iceberg_numeric_codec_canonical (
+    label text,
+    n     numeric(15, 2)
+) USING iceberg;
+INSERT INTO iceberg_numeric_codec_canonical VALUES
+    ('integral', 1.00),
+    ('negative', -12.50),
+    ('trailing_zero', 100.00),
+    ('zero', 0.00);
+SELECT label, pg_column_size(n) = pg_column_size(n::text::numeric) AS canonical
+FROM iceberg_numeric_codec_canonical
+ORDER BY label;
+     label     | canonical 
+---------------+-----------
+ integral      | t
+ negative      | t
+ trailing_zero | t
+ zero          | t
+(4 rows)
+
+DROP TABLE iceberg_numeric_codec_canonical;
 -- ============================================================================
 -- 4. Numeric Precision > 38 Uses Double
 -- ============================================================================

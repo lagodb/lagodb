@@ -7,7 +7,6 @@ use lagodb_core::datum::{
     DatumConversionError, DecimalCodecError, JsonValueError, Utf8ServerEncodingError,
 };
 use lagodb_core::diag::{PgReportError, SqlStateError};
-use pgrx::datum::numeric_support::error::Error as PgNumericError;
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 use uuid::Error as UuidError;
@@ -80,10 +79,6 @@ pub enum ArrowConversionError {
     #[error("datetime value out of range: {0}")]
     DatetimeValueOutOfRange(Cow<'static, str>),
 
-    /// A NUMERIC value could not be parsed or constructed.
-    #[error(transparent)]
-    NumericError(#[from] PgNumericError),
-
     /// A UUID value could not be constructed from its bytes.
     #[error(transparent)]
     UuidConversionError(#[from] UuidError),
@@ -141,9 +136,9 @@ impl SqlStateError for ArrowConversionError {
             Self::InvalidInput(_) => {
                 PgSqlErrorCode::ERRCODE_INVALID_TEXT_REPRESENTATION
             }
-            Self::DataException(_)
-            | Self::NumericError(_)
-            | Self::UuidConversionError(_) => PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+            Self::DataException(_) | Self::UuidConversionError(_) => {
+                PgSqlErrorCode::ERRCODE_DATA_EXCEPTION
+            }
             Self::FixedBinaryLength { .. } => {
                 PgSqlErrorCode::ERRCODE_STRING_DATA_LENGTH_MISMATCH
             }
@@ -159,9 +154,6 @@ impl SqlStateError for ArrowConversionError {
                 DecimalCodecError::ValueOutOfRange { .. } => {
                     PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
                 }
-                DecimalCodecError::InvalidBinaryRepresentation { .. } => {
-                    PgSqlErrorCode::ERRCODE_INTERNAL_ERROR
-                }
                 DecimalCodecError::PrecisionOutOfRange { .. }
                 | DecimalCodecError::ScaleOutOfRange { .. } => {
                     PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH
@@ -176,7 +168,6 @@ impl SqlStateError for ArrowConversionError {
             Self::DatumConversion(error) => error.pg_report_message(),
             Self::ArrowError(error) => Cow::Owned(error.to_string()),
             Self::DecimalCodec(error) => Cow::Owned(error.to_string()),
-            Self::NumericError(error) => Cow::Owned(error.to_string()),
             Self::UuidConversionError(error) => Cow::Owned(error.to_string()),
             error => Cow::Owned(error.to_string()),
         }
@@ -188,7 +179,6 @@ impl SqlStateError for ArrowConversionError {
             Self::DatumConversion(error) => error.append_pg_report_details(details),
             Self::ArrowError(_)
             | Self::DecimalCodec(_)
-            | Self::NumericError(_)
             | Self::UuidConversionError(_) => {}
             error => error.append_untyped_pg_report_details(details),
         }
@@ -235,8 +225,7 @@ impl From<DecimalCodecError> for ArrowConversionError {
                     error.to_string(),
                 )
             }
-            error @ (DecimalCodecError::ValueOutOfRange { .. }
-            | DecimalCodecError::InvalidBinaryRepresentation { .. }) => {
+            error @ DecimalCodecError::ValueOutOfRange { .. } => {
                 Self::DecimalCodec(error)
             }
         }

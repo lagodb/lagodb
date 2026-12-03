@@ -58,7 +58,7 @@ impl QueryExpressionPlanner {
                             NumericRounding::Floor,
                         )
                     },
-                    Ok(NumericScaledValue::Finite { exact: true, .. })
+                    NumericScaledValue::Finite { exact: true, .. }
                 )
             {
                 return Err(ExpressionDecline::UnsupportedSemantics);

@@ -91,7 +91,7 @@ impl<'a> PgConst<'a> {
         let NumericScaledValue::Finite {
             coefficient,
             exact: true,
-        } = unsafe { domain.bind_datum(datum, NumericRounding::Floor) }.ok()?
+        } = (unsafe { domain.bind_datum(datum, NumericRounding::Floor) })
         else {
             return None;
         };

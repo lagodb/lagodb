@@ -1,30 +1,22 @@
-//! NUMERIC typmod encoding/decoding, a fast `Decimal128 -> AnyNumeric`
-//! codec used by columnar read paths, and the decoder of Decimal256 query
-//! results.
+//! NUMERIC typmod encoding/decoding and the codecs between fixed-point
+//! coefficients and PostgreSQL NUMERIC values, which `layout` builds and
+//! reads directly.
 
 mod coefficient;
 mod comparison;
+mod decimal128;
 mod decimal256;
-mod read;
+mod layout;
 mod scaled;
 
 use pgrx::pg_sys;
-use pgrx::{AnyNumeric, IntoDatum, varlena_to_byte_slice};
-
-use coefficient::Unsigned256;
 
 pub use comparison::Decimal128ComparisonValue;
+pub use decimal128::{Decimal128NumericCodec, Decimal128NumericDecoder};
 pub use decimal256::Decimal256NumericCodec;
 pub use scaled::{
     NumericCoefficientWidth, NumericRounding, NumericScaledDomain, NumericScaledValue,
 };
-
-unsafe extern "C-unwind" {
-    #[link_name = "numeric_send"]
-    fn pg_numeric_send(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum;
-    #[link_name = "numeric_recv"]
-    fn pg_numeric_recv(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum;
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NumericTypmod {
@@ -55,43 +47,15 @@ pub fn numeric_precision_scale(typmod: i32) -> Option<NumericTypmod> {
     Some(NumericTypmod { precision, scale })
 }
 
-// ============================================================================
-//  Fixed-point -> AnyNumeric codecs
-// ============================================================================
-
 /// `numeric.c` packs four decimal digits per base-10000 digit.
 const DEC_DIGITS: u16 = 4;
 const NBASE: u16 = 10_000;
 
 /// Decimal128 columns can hold up to 38 decimal digits.
 const MAX_DEC_DIGITS: usize = 38;
-/// Decimal digits of the largest `i256` magnitude, 2^255. Arrow never
-/// validates a decimal precision, so an engine result may use all of them.
-const I256_DEC_DIGITS: usize = 77;
-/// NBASE digits of any `i128` or `i256` coefficient. Groups align to the
-/// decimal point, so both the integer and the fractional part may end in a
-/// partial group: 38 digits at scale 1 need 10 integer groups and 1
-/// fractional group.
-const MAX_NDIGITS: usize = I256_DEC_DIGITS / DEC_DIGITS as usize + 2;
-/// Bytes of the `numeric_send` form of any `i128` or `i256` coefficient.
-const MAX_WIRE_BYTES: usize = 8 + MAX_NDIGITS * 2;
-
-/// Wire-format constants from `numeric.h`.
-///
-/// `numeric_recv` consumes the same on-the-wire representation that
-/// `numeric_send` produces (see `numeric.c`), so these match the binary COPY
-/// and protocol format and are stable across supported PostgreSQL versions.
-const NUMERIC_POS: u16 = 0x0000;
-const NUMERIC_NEG: u16 = 0x4000;
-const NUMERIC_NAN: u16 = 0xC000;
-const NUMERIC_PINF: u16 = 0xD000;
-const NUMERIC_NINF: u16 = 0xF000;
-
-/// Maximum `dscale` accepted by `numeric_recv` (`numeric.c`: NUMERIC_DSCALE_MASK).
-const NUMERIC_DSCALE_MASK: u16 = 0x3FFF;
 
 /// Errors raised by [`Decimal128NumericCodec`].
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DecimalCodecError {
     #[error(
         "decimal precision {precision} is not valid for Decimal128: must be 1..={MAX_DEC_DIGITS}"
@@ -112,652 +76,60 @@ pub enum DecimalCodecError {
     ValueOutOfRange {
         precision: u32,
         scale: u32,
-        message: String,
+        message: &'static str,
     },
-
-    /// A PostgreSQL NUMERIC binary representation is malformed. This
-    /// indicates a codec bug rather than a data error and is surfaced as its
-    /// own variant so the caller can react accordingly (typically: abort).
-    #[error(
-        "Decimal128 codec produced an invalid NUMERIC binary representation: {message}"
-    )]
-    InvalidBinaryRepresentation { message: String },
 }
 
-/// The unsigned magnitude of a fixed-point coefficient, which
-/// [`NumericExternal`] splits into base-NBASE digits.
-trait NumericMagnitude {
-    fn is_zero(&self) -> bool;
-
-    /// Divide in place by `divisor`, at most `NBASE`, returning the remainder.
-    fn div_rem(&mut self, divisor: u16) -> u16;
-}
-
-impl NumericMagnitude for u128 {
-    fn is_zero(&self) -> bool {
-        *self == 0
-    }
-
-    fn div_rem(&mut self, divisor: u16) -> u16 {
-        let divisor = u128::from(divisor);
-        let quotient = *self / divisor;
-        let remainder = *self - quotient * divisor;
-        *self = quotient;
-        // The remainder is below the u16 divisor.
-        remainder as u16
-    }
-}
-
-impl NumericMagnitude for Unsigned256 {
-    fn is_zero(&self) -> bool {
-        Self::is_zero(*self)
-    }
-
-    fn div_rem(&mut self, divisor: u16) -> u16 {
-        // The remainder is below the u16 divisor.
-        Self::div_rem(self, u64::from(divisor)) as u16
-    }
-}
-
-/// PostgreSQL NUMERIC binary external representation, as produced by
-/// `numeric_send` and consumed by `numeric_recv`.
-///
-/// Holding this struct by value (no heap allocation) lets the encoder
-/// build the value on the stack and hand it to PostgreSQL in one shot.
+/// How a fixed-scale coefficient becomes a NUMERIC of a target typmod,
+/// decided once per column as PostgreSQL's `numeric()` decides per value
+/// (`numeric.c`): a typmod whose scale keeps every source digit needs no
+/// rounding, only `apply_typmod`'s range check, while a smaller scale
+/// rounds.
 #[derive(Debug, Clone, Copy)]
-struct NumericExternal {
-    /// Number of base-10000 digits.
-    ndigits: u16,
-    /// Signed digit weight: the first digit represents `NBASE^weight`.
-    weight: i16,
-    /// `NUMERIC_POS` or `NUMERIC_NEG`: fixed-point values are finite.
-    sign: u16,
-    /// Display scale (number of fractional decimal digits).
-    dscale: u16,
-    /// The last `ndigits` slots hold the base-10000 digits, most significant
-    /// first.
-    digits: [u16; MAX_NDIGITS],
-}
-
-impl NumericExternal {
-    /// Builds the external form of `unscaled * 10^(-scale)`.
-    ///
-    /// Callers must ensure `scale <= NUMERIC_DSCALE_MASK`; the public codec
-    /// performs that check at construction time so this routine cannot fail.
-    fn from_decimal128(unscaled: i128, scale: u32) -> Self {
-        debug_assert!(scale <= u32::from(NUMERIC_DSCALE_MASK));
-        let sign = if unscaled < 0 {
-            NUMERIC_NEG
-        } else {
-            NUMERIC_POS
-        };
-        // `unsigned_abs` also covers i128::MIN.
-        Self::from_magnitude(unscaled.unsigned_abs(), sign, scale as u16)
-    }
-
-    /// Builds the external form of `±magnitude * 10^(-dscale)`.
-    ///
-    /// Like `numeric.c`'s `int64_to_numericvar`, one pass of divisions by
-    /// NBASE yields the digits, and their count gives the weight. The groups
-    /// align to the decimal point, so when `dscale` is not a multiple of
-    /// DEC_DIGITS the last group holds the leftover fractional digits,
-    /// padded with zeros on the right.
-    fn from_magnitude(
-        mut magnitude: impl NumericMagnitude,
-        sign: u16,
+enum NumericTarget {
+    /// Unconstrained NUMERIC keeps the source display scale.
+    Unconstrained { dscale: u16 },
+    /// The typmod's scale is at least the source scale: a value keeps its
+    /// digits, displayed at that scale, and fits when its coefficient
+    /// magnitude is at most `limit`. PostgreSQL reports a value beyond it.
+    Bounded {
         dscale: u16,
-    ) -> Self {
-        let mut digits = [0; MAX_NDIGITS];
-        if magnitude.is_zero() {
-            return Self {
-                ndigits: 0,
-                weight: 0,
-                sign: NUMERIC_POS,
-                dscale,
-                digits,
-            };
-        }
-
-        let mut ndigits = 0;
-        let padding = dscale % DEC_DIGITS;
-        if padding != 0 {
-            let low = magnitude.div_rem(10_u16.pow(u32::from(padding)));
-            ndigits = 1;
-            digits[MAX_NDIGITS - 1] =
-                low * 10_u16.pow(u32::from(DEC_DIGITS - padding));
-        }
-        while !magnitude.is_zero() {
-            ndigits += 1;
-            digits[MAX_NDIGITS - usize::from(ndigits)] = magnitude.div_rem(NBASE);
-        }
-
-        let weight = i32::from(ndigits) - 1 - i32::from(dscale.div_ceil(DEC_DIGITS));
-        Self {
-            ndigits,
-            weight: i16::try_from(weight)
-                .expect("a fixed-point coefficient and its dscale fit an i16 weight"),
-            sign,
-            dscale,
-            digits,
-        }
-    }
-
-    /// The base-10000 digits, most significant first.
-    fn digits(&self) -> &[u16] {
-        &self.digits[MAX_NDIGITS - usize::from(self.ndigits)..]
-    }
-
-    /// Length, in bytes, of the wire representation that `numeric_recv` reads.
-    fn wire_byte_len(&self) -> usize {
-        // ndigits + weight + sign + dscale + digits.
-        4 * size_of::<u16>() + usize::from(self.ndigits) * 2
-    }
-
-    /// Writes the wire representation in network byte order, matching
-    /// `numeric_send` in `numeric.c`.
-    fn write_be_bytes(&self, out: &mut [u8]) {
-        debug_assert_eq!(out.len(), self.wire_byte_len());
-        out[0..2].copy_from_slice(&self.ndigits.to_be_bytes());
-        out[2..4].copy_from_slice(&self.weight.to_be_bytes());
-        out[4..6].copy_from_slice(&self.sign.to_be_bytes());
-        out[6..8].copy_from_slice(&self.dscale.to_be_bytes());
-        for (i, digit) in self.digits().iter().enumerate() {
-            let off = 8 + i * 2;
-            out[off..off + 2].copy_from_slice(&digit.to_be_bytes());
-        }
-    }
+        limit: u128,
+        typmod: i32,
+    },
+    /// The typmod's scale is below the source scale: PostgreSQL rounds.
+    Rounded { typmod: i32 },
 }
 
-/// Schema-bound encoder/decoder between fixed-scale signed `i128` values and
-/// PostgreSQL `NUMERIC`.
-///
-/// `decode` avoids the Rust-string and `numeric_in` text parser path that
-/// pgrx's `AnyNumeric::try_from(&str)` and `From<i128>` fall back to for
-/// out-of-`i64` values.
-///
-/// The struct is `Copy` and the constructor is two integer comparisons plus
-/// one bounded power of ten, so reconstructing it per cell from a `PrimitiveType::Decimal { precision,
-/// scale }` is effectively free. Hoisting it to a per-column extractor plan
-/// in `IcebergScan::scan_begin` is the cleaner architectural shape (build a
-/// `Vec<ColumnExtractor>` once, then dispatch per-cell without re-reading
-/// the schema), but that touches the `ArrowToCell` trait surface and is
-/// tracked as a separate refactor.
-#[derive(Debug, Clone, Copy)]
-pub struct Decimal128NumericCodec {
-    precision: u32,
-    scale: u32,
-    /// Largest unscaled magnitude with `precision` digits, `10^precision - 1`.
-    max_unscaled: i128,
-}
-
-impl Decimal128NumericCodec {
-    /// Builds a codec for `DECIMAL(precision, scale)` as understood by both
-    /// Arrow `Decimal128` and PostgreSQL `NUMERIC`.
-    ///
-    /// Validation rules:
-    /// - `1 <= precision <= 38` (Arrow `Decimal128` and PostgreSQL `NUMERIC`
-    ///   share this upper bound for lossless `i128` representation).
-    /// - `0 <= scale <= precision` (Arrow `Decimal128`'s validity rule;
-    ///   `Decimal128Builder::with_precision_and_scale` enforces the same).
-    ///
-    /// Negative scales are not accepted: Iceberg decimals require
-    /// `0 <= scale <= precision`, and `numeric_recv`'s wire format encodes
-    /// `dscale` as an unsigned 14-bit value.
-    pub fn new(precision: u32, scale: u32) -> Result<Self, DecimalCodecError> {
-        if precision == 0 || precision as usize > MAX_DEC_DIGITS {
-            return Err(DecimalCodecError::PrecisionOutOfRange { precision });
-        }
-        if scale > precision {
-            return Err(DecimalCodecError::ScaleOutOfRange { precision, scale });
-        }
-        // `scale <= precision <= MAX_DEC_DIGITS` already implies the
-        // `numeric_recv` dscale bound, but assert it explicitly so future
-        // changes cannot silently widen the constructor.
-        debug_assert!(scale <= NUMERIC_DSCALE_MASK as u32);
-        Ok(Self {
-            precision,
-            scale,
-            max_unscaled: 10_i128.pow(precision) - 1,
-        })
-    }
-
-    pub fn precision(&self) -> u32 {
-        self.precision
-    }
-
-    pub fn scale(&self) -> u32 {
-        self.scale
-    }
-
-    /// PostgreSQL NUMERIC typmod (`numeric_typmod(precision, scale)`)
-    /// suitable for `numeric_recv` and `ALTER TABLE ... TYPE NUMERIC(p, s)`.
-    pub fn typmod(&self) -> i32 {
-        numeric_typmod(self.precision, self.scale as i32)
-    }
-
-    /// Decodes an Avro decimal's signed big-endian two's-complement integer.
-    ///
-    /// Avro decimals permit arbitrary-width byte arrays. This codec admits
-    /// only values representable by this Decimal128 contract, so redundant
-    /// sign-extension is accepted while a wider magnitude is rejected before
-    /// reaching PostgreSQL.
-    pub fn decode_signed_be_bytes(
-        &self,
-        bytes: &[u8],
-    ) -> Result<AnyNumeric, DecimalCodecError> {
-        self.decode(self.signed_be_bytes_to_i128(bytes)?)
-    }
-
-    /// Encodes a relation-bound PostgreSQL `NUMERIC` datum as the unscaled
-    /// integer of this fixed-scale Decimal128 contract.
-    ///
-    /// # Safety
-    ///
-    /// The caller must run on the current PostgreSQL backend thread and pass a
-    /// valid, non-NULL `NUMERIC` datum that remains live for this call.
-    pub unsafe fn encode_bound_datum(
-        &self,
-        datum: pg_sys::Datum,
-    ) -> Result<i128, DecimalCodecError> {
-        // SAFETY: the caller supplies the bound NUMERIC datum required by
-        // `numeric_send`. PostgreSQL builds the FunctionCallInfo on its stack
-        // and returns a palloc'd bytea in the current memory context.
-        let output = unsafe {
-            pg_sys::DirectFunctionCall1Coll(
-                Some(pg_numeric_send),
-                pg_sys::InvalidOid,
-                datum,
-            )
+impl NumericTarget {
+    /// The target `typmod` (-1 for unconstrained NUMERIC) of coefficients
+    /// at `scale`.
+    fn bind(scale: u16, typmod: i32) -> Self {
+        let Some(target) = numeric_precision_scale(typmod) else {
+            return Self::Unconstrained { dscale: scale };
         };
-        // SAFETY: numeric_send always returns a non-NULL bytea Datum.
-        let bytes = unsafe { varlena_to_byte_slice(output.cast_mut_ptr()) };
-        let result = self.numeric_send_to_i128(bytes);
-        // SAFETY: DirectFunctionCall1Coll returned a fresh palloc'd bytea.
-        unsafe { pg_sys::pfree(output.cast_mut_ptr()) };
-        result
-    }
-
-    /// Encodes an owned pgrx numeric value.
-    ///
-    /// This cold row-world interface copies the owned value into PostgreSQL
-    /// memory. Relation-bound writers should call [`Self::encode_bound_datum`]
-    /// directly to avoid that allocation and copy.
-    pub fn encode(&self, value: &AnyNumeric) -> Result<i128, DecimalCodecError> {
-        // SAFETY: into_datum produces a valid, non-NULL NUMERIC datum in the
-        // current backend memory context. It remains live through the delegated
-        // call and is freed before returning.
-        unsafe {
-            let input = value
-                .clone()
-                .into_datum()
-                .expect("AnyNumeric always converts to a non-NULL datum");
-            let result = self.encode_bound_datum(input);
-            pg_sys::pfree(input.cast_mut_ptr());
-            result
-        }
-    }
-
-    fn signed_be_bytes_to_i128(
-        &self,
-        bytes: &[u8],
-    ) -> Result<i128, DecimalCodecError> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-
-        let sign = bytes[0] & 0x80 != 0;
-        let sign_extension = if sign { 0xFF } else { 0x00 };
-        let retained = bytes.len().saturating_sub(std::mem::size_of::<i128>());
-        if retained > 0
-            && (!bytes[..retained].iter().all(|byte| *byte == sign_extension)
-                || (bytes[retained] & 0x80 != 0) != sign)
-        {
-            return Err(self.value_out_of_range(
-                "Avro decimal value cannot be represented as Decimal128",
-            ));
-        }
-
-        let mut output = [sign_extension; std::mem::size_of::<i128>()];
-        let source = &bytes[retained..];
-        let output_start = output.len() - source.len();
-        output[output_start..].copy_from_slice(source);
-        Ok(i128::from_be_bytes(output))
-    }
-
-    fn numeric_send_to_i128(&self, bytes: &[u8]) -> Result<i128, DecimalCodecError> {
-        let ndigits = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
-        debug_assert_eq!(bytes.len(), 8 + ndigits * 2);
-        let weight = i16::from_be_bytes([bytes[2], bytes[3]]) as i32;
-        let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
-
-        if sign != NUMERIC_POS && sign != NUMERIC_NEG {
-            return Err(self.value_out_of_range(
-                "PostgreSQL numeric value is not finite and cannot be represented as Decimal128",
-            ));
-        }
-
+        let Some(dscale) = u16::try_from(target.scale)
+            .ok()
+            .filter(|dscale| *dscale >= scale)
+        else {
+            return Self::Rounded { typmod };
+        };
+        // `apply_typmod` admits |value| < 10^(precision - target scale), so
+        // a coefficient at the source scale fits below
+        // 10^(precision - target scale + source scale). Every i128
+        // magnitude is below 10^39.
         let exponent =
-            (weight + 1 - ndigits as i32) * i32::from(DEC_DIGITS) + self.scale as i32;
-        let unscaled = if exponent >= 0 {
-            let coefficient = self.accumulate_numeric_digits(&bytes[8..])?;
-            let factor = 10_i128.checked_pow(exponent as u32).ok_or_else(|| {
-                self.value_out_of_range("numeric value exceeds Decimal128")
-            })?;
-            coefficient.checked_mul(factor).ok_or_else(|| {
-                self.value_out_of_range("numeric value exceeds Decimal128")
-            })?
-        } else {
-            self.accumulate_scaled_numeric_digits(&bytes[8..], -exponent as u32)?
+            i64::from(target.precision) - i64::from(dscale) + i64::from(scale);
+        let limit = match u32::try_from(exponent) {
+            Ok(exponent) if exponent > 0 => 10_u128
+                .checked_pow(exponent)
+                .map_or(u128::MAX, |bound| bound - 1),
+            _ => 0,
         };
-
-        let unscaled = if sign == NUMERIC_NEG {
-            unscaled.checked_neg().ok_or_else(|| {
-                self.value_out_of_range("numeric value exceeds Decimal128")
-            })?
-        } else {
-            unscaled
-        };
-        self.check_precision(unscaled)?;
-        Ok(unscaled)
-    }
-
-    /// Rejects an unscaled coefficient with more than `precision` digits,
-    /// which is exactly the value `numeric_recv`'s `apply_typmod` would reject
-    /// for this codec's `dscale == scale` wire value.
-    fn check_precision(&self, unscaled: i128) -> Result<(), DecimalCodecError> {
-        if (-self.max_unscaled..=self.max_unscaled).contains(&unscaled) {
-            Ok(())
-        } else {
-            Err(self.value_out_of_range("numeric value exceeds decimal precision"))
+        Self::Bounded {
+            dscale,
+            limit,
+            typmod,
         }
-    }
-
-    fn accumulate_numeric_digits(
-        &self,
-        bytes: &[u8],
-    ) -> Result<i128, DecimalCodecError> {
-        bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .try_fold(0i128, |coefficient, &digit| {
-                let digit = i128::from(u16::from_be_bytes(digit));
-                coefficient
-                    .checked_mul(i128::from(NBASE))
-                    .and_then(|value| value.checked_add(digit))
-                    .ok_or_else(|| {
-                        self.value_out_of_range("numeric value exceeds Decimal128")
-                    })
-            })
-    }
-
-    /// Accumulates `digits / 10^decimal_places` without first materializing
-    /// the wider base-10000 coefficient. PostgreSQL preserves trailing
-    /// fractional groups according to dscale, so that intermediate
-    /// coefficient can exceed i128 even when the schema-scaled result fits.
-    fn accumulate_scaled_numeric_digits(
-        &self,
-        bytes: &[u8],
-        decimal_places: u32,
-    ) -> Result<i128, DecimalCodecError> {
-        let (digits, _) = bytes.as_chunks::<2>();
-        let group_places = decimal_places / u32::from(DEC_DIGITS);
-        let digit_places = decimal_places % u32::from(DEC_DIGITS);
-        let retained = digits
-            .len()
-            .checked_sub(group_places as usize)
-            .filter(|retained| *retained != 0)
-            .ok_or_else(|| {
-                self.value_out_of_range(
-                    "numeric value has more fractional digits than the decimal scale",
-                )
-            })?;
-
-        let mut coefficient = 0i128;
-        for (index, &digit) in digits.iter().enumerate() {
-            let digit = i128::from(u16::from_be_bytes(digit));
-            if index >= retained {
-                if digit != 0 {
-                    return Err(self.value_out_of_range(
-                        "numeric value has more fractional digits than the decimal scale",
-                    ));
-                }
-                continue;
-            }
-
-            let (radix, digit) = if index + 1 == retained && digit_places != 0 {
-                let divisor = 10_i128.pow(digit_places);
-                if digit % divisor != 0 {
-                    return Err(self.value_out_of_range(
-                        "numeric value has more fractional digits than the decimal scale",
-                    ));
-                }
-                (i128::from(NBASE) / divisor, digit / divisor)
-            } else {
-                (i128::from(NBASE), digit)
-            };
-            coefficient = coefficient
-                .checked_mul(radix)
-                .and_then(|value| value.checked_add(digit))
-                .ok_or_else(|| {
-                    self.value_out_of_range("numeric value exceeds Decimal128")
-                })?;
-        }
-        Ok(coefficient)
-    }
-
-    fn value_out_of_range(&self, message: impl Into<String>) -> DecimalCodecError {
-        DecimalCodecError::ValueOutOfRange {
-            precision: self.precision,
-            scale: self.scale,
-            message: message.into(),
-        }
-    }
-}
-
-/// Invoke PostgreSQL's binary NUMERIC receiver for one complete external wire
-/// value. PG errors unwind to the caller's enclosing provider/FFI boundary.
-///
-/// # Safety
-///
-/// Must run on a PostgreSQL backend thread. `wire` must contain one valid
-/// `numeric_recv` external representation and remains borrowed for the call.
-pub(super) unsafe fn receive_numeric_wire(
-    wire: &mut [u8],
-    typmod: i32,
-) -> AnyNumeric {
-    use pgrx::FromDatum;
-
-    let datum = unsafe { receive_numeric_wire_datum(wire, typmod) };
-    let numeric = unsafe { AnyNumeric::from_datum(datum, false) }
-        .expect("numeric_recv produced a non-NULL datum");
-    // SAFETY: numeric_recv returned a fresh palloc'd value and AnyNumeric has
-    // copied it into its owned representation.
-    unsafe { pg_sys::pfree(datum.cast_mut_ptr()) };
-    numeric
-}
-
-/// Invoke `numeric_recv` without first copying its result into `AnyNumeric`.
-/// The caller owns the returned palloc'd datum and must release it.
-///
-/// # Safety
-///
-/// Has the same backend-thread and wire-format requirements as
-/// [`receive_numeric_wire`].
-unsafe fn receive_numeric_wire_datum(wire: &mut [u8], typmod: i32) -> pg_sys::Datum {
-    let mut string_info = pg_sys::StringInfoData {
-        data: wire.as_mut_ptr().cast(),
-        len: wire.len() as i32,
-        maxlen: wire.len() as i32,
-        cursor: 0,
-    };
-    // SAFETY: numeric_recv accepts this live StringInfo and typmod, needs no
-    // FmgrInfo, and returns a non-NULL Numeric. Like numeric_send above, PG
-    // builds its call frame on the stack. Error capture stays with the caller.
-    unsafe {
-        pg_sys::DirectFunctionCall3Coll(
-            Some(pg_numeric_recv),
-            pg_sys::InvalidOid,
-            pg_sys::Datum::from(&mut string_info as *mut _),
-            pg_sys::Datum::from(pg_sys::InvalidOid),
-            pg_sys::Datum::from(typmod),
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn external(unscaled: i128, scale: u32) -> NumericExternal {
-        NumericExternal::from_decimal128(unscaled, scale)
-    }
-
-    /// Reconstructs the unscaled magnitude implied by a `NumericExternal`,
-    /// independent of the encoder, so failures isolate which side is wrong.
-    fn reconstruct_unscaled(ext: &NumericExternal) -> i128 {
-        if ext.ndigits == 0 {
-            return 0;
-        }
-        let mut value: i128 = 0;
-        for &digit in ext.digits() {
-            value = value * i128::from(NBASE) + i128::from(digit);
-        }
-        // value now represents the integer described by the digits with the
-        // implicit decimal point at position (ndigits - weight - 1) groups.
-        let trailing_groups = (ext.ndigits as i32 - 1) - ext.weight as i32;
-        let trailing_decimal_digits = trailing_groups * i32::from(DEC_DIGITS);
-        // Adjust so the value matches `unscaled = magnitude * 10^(scale - trailing)`.
-        let exponent = ext.dscale as i32 - trailing_decimal_digits;
-        if exponent >= 0 {
-            value *= 10i128.pow(exponent as u32);
-        } else {
-            value /= 10i128.pow((-exponent) as u32);
-        }
-        if ext.sign == NUMERIC_NEG {
-            -value
-        } else {
-            value
-        }
-    }
-
-    #[test]
-    fn zero_is_canonical() {
-        let ext = external(0, 4);
-        assert_eq!(ext.ndigits, 0);
-        assert_eq!(ext.weight, 0);
-        assert_eq!(ext.sign, NUMERIC_POS);
-        assert_eq!(ext.dscale, 4);
-    }
-
-    #[test]
-    fn positive_with_fraction_round_trips() {
-        // 12345.6789 with scale=4 -> unscaled 123456789
-        let ext = external(123_456_789, 4);
-        assert_eq!(ext.sign, NUMERIC_POS);
-        assert_eq!(ext.dscale, 4);
-        assert_eq!(reconstruct_unscaled(&ext), 123_456_789);
-    }
-
-    #[test]
-    fn negative_round_trips() {
-        let ext = external(-123_456_789, 4);
-        assert_eq!(ext.sign, NUMERIC_NEG);
-        assert_eq!(reconstruct_unscaled(&ext), -123_456_789);
-    }
-
-    #[test]
-    fn integer_value_round_trips() {
-        // 100, scale 0 -> unscaled 100
-        let ext = external(100, 0);
-        assert_eq!(ext.dscale, 0);
-        assert_eq!(reconstruct_unscaled(&ext), 100);
-    }
-
-    #[test]
-    fn small_fraction_round_trips() {
-        // 0.0001 with scale=4 -> unscaled 1
-        let ext = external(1, 4);
-        assert_eq!(ext.sign, NUMERIC_POS);
-        assert_eq!(ext.dscale, 4);
-        assert_eq!(reconstruct_unscaled(&ext), 1);
-    }
-
-    #[test]
-    fn i128_min_does_not_panic() {
-        // i128::MIN is the classic abs() overflow trap; codec uses
-        // unsigned magnitude so this must succeed.
-        let ext = external(i128::MIN, 0);
-        assert_eq!(ext.sign, NUMERIC_NEG);
-    }
-
-    #[test]
-    fn codec_rejects_invalid_decimal128_scale() {
-        // Public codec API: scale must satisfy `scale <= precision`, which is
-        // tighter than the bare `numeric_recv` dscale bound and matches Arrow
-        // `Decimal128Builder::with_precision_and_scale`.
-        assert!(matches!(
-            Decimal128NumericCodec::new(5, 6),
-            Err(DecimalCodecError::ScaleOutOfRange {
-                precision: 5,
-                scale: 6
-            })
-        ));
-        // scale > MAX_DEC_DIGITS implies scale > precision; covered.
-        assert!(matches!(
-            Decimal128NumericCodec::new(38, 39),
-            Err(DecimalCodecError::ScaleOutOfRange {
-                precision: 38,
-                scale: 39
-            })
-        ));
-    }
-
-    #[test]
-    fn codec_validates_precision() {
-        assert!(Decimal128NumericCodec::new(38, 9).is_ok());
-        assert!(Decimal128NumericCodec::new(38, 38).is_ok());
-        assert!(Decimal128NumericCodec::new(1, 0).is_ok());
-        assert!(matches!(
-            Decimal128NumericCodec::new(0, 0),
-            Err(DecimalCodecError::PrecisionOutOfRange { precision: 0 })
-        ));
-        assert!(matches!(
-            Decimal128NumericCodec::new(40, 0),
-            Err(DecimalCodecError::PrecisionOutOfRange { precision: 40 })
-        ));
-    }
-
-    #[test]
-    fn wire_byte_layout_matches_numeric_send() {
-        let ext = external(123_456_789, 4);
-        let mut buf = vec![0u8; ext.wire_byte_len()];
-        ext.write_be_bytes(&mut buf);
-        // Header: 4 big-endian u16 fields.
-        assert_eq!(&buf[0..2], &ext.ndigits.to_be_bytes());
-        assert_eq!(&buf[2..4], &(ext.weight as u16).to_be_bytes());
-        assert_eq!(&buf[4..6], &ext.sign.to_be_bytes());
-        assert_eq!(&buf[6..8], &ext.dscale.to_be_bytes());
-    }
-
-    #[test]
-    fn numeric_send_scaling_avoids_wider_intermediate_coefficient() {
-        let codec = Decimal128NumericCodec::new(38, 18).unwrap();
-        let digits = [
-            1234u16, 5678, 9012, 3456, 7890, 1234, 5678, 9012, 3456, 7800,
-        ];
-        let mut wire = Vec::with_capacity(8 + digits.len() * 2);
-        wire.extend_from_slice(&(digits.len() as u16).to_be_bytes());
-        wire.extend_from_slice(&4i16.to_be_bytes());
-        wire.extend_from_slice(&NUMERIC_POS.to_be_bytes());
-        wire.extend_from_slice(&18u16.to_be_bytes());
-        for digit in digits {
-            wire.extend_from_slice(&digit.to_be_bytes());
-        }
-
-        assert_eq!(
-            codec.numeric_send_to_i128(&wire).unwrap(),
-            12_345_678_901_234_567_890_123_456_789_012_345_678i128
-        );
     }
 }
