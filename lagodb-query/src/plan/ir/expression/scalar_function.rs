@@ -41,6 +41,14 @@ pub enum ScalarFunctionKind {
     /// Arrow's LIKE kernel reads `%`, `_` and backslash escapes as PostgreSQL
     /// does under a deterministic collation.
     Like,
+    /// `octet_length(text)` and `octet_length(bpchar)`: both count the
+    /// uncompressed varlena payload bytes, including character(n) padding, as
+    /// Arrow's byte length does.
+    OctetLength,
+    /// `strpos(text, text)` and `position(text IN text)`, PostgreSQL's
+    /// `textpos`: a byte search under a deterministic collation, reported as
+    /// a 1-based character position.
+    Strpos,
 }
 
 /// How EXPLAIN writes a call of a scalar function.
@@ -81,6 +89,8 @@ impl ScalarFunctionKind {
             21 => Self::FloatCast,
             22 => Self::ExtractYear,
             23 => Self::Like,
+            24 => Self::OctetLength,
+            25 => Self::Strpos,
             _ => return None,
         })
     }
@@ -137,6 +147,20 @@ impl ScalarFunctionKind {
                     && text_result()
             }
             Self::Reverse => has_oids(&[pg_sys::TEXTOID]) && text_result(),
+            Self::OctetLength => {
+                matches!(
+                    arguments,
+                    [argument] if matches!(
+                        argument.type_oid,
+                        pg_sys::TEXTOID | pg_sys::BPCHAROID
+                    )
+                ) && scalar_result(pg_sys::INT4OID)
+            }
+            Self::Strpos => {
+                has_oids(&[pg_sys::TEXTOID, pg_sys::TEXTOID])
+                    && scalar_result(pg_sys::INT4OID)
+                    && Self::is_deterministic_collation(input_collation)
+            }
             // PostgreSQL's `text(bpchar)` cast strips trailing blanks from any
             // character(n) or unconstrained bpchar value.
             Self::Rtrim => has_oids(&[pg_sys::BPCHAROID]) && text_result(),
@@ -306,6 +330,8 @@ impl fmt::Display for ScalarFunctionKind {
             Self::FloatCast => "float_cast",
             Self::ExtractYear => "extract_year",
             Self::Like => "like",
+            Self::OctetLength => "octet_length",
+            Self::Strpos => "strpos",
         })
     }
 }

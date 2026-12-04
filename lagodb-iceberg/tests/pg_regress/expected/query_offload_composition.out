@@ -646,10 +646,11 @@ WHERE label_bpchar = 'shared-and-more';
 CREATE TABLE query_offload_comp_bpchar (
     code character(4),
     alt character(4),
-    raw bpchar
+    raw bpchar,
+    accent character(4)
 ) USING iceberg;
 INSERT INTO query_offload_comp_bpchar VALUES
-    ('ab', NULL, 'a'), (NULL, 'ab  ', 'a ');
+    ('ab', NULL, 'a', 'é'), (NULL, 'ab  ', 'a ', NULL);
 EXPLAIN (COSTS OFF)
 SELECT coalesce(code, alt) AS code_or_alt, count(*) AS rows
 FROM query_offload_comp_bpchar
@@ -740,6 +741,91 @@ FROM query_offload_comp_bpchar;
        1
 (1 row)
 
+-- octet_length counts the uncompressed payload bytes: character(4) keeps
+-- its padding, so 'ab' has 4 bytes and 'é' has 5, and unconstrained bpchar
+-- keeps the blanks it was given.
+EXPLAIN (COSTS OFF)
+SELECT octet_length(raw) AS raw_bytes, sum(octet_length(code)) AS code_bytes,
+       sum(octet_length(accent)) AS accent_bytes
+FROM query_offload_comp_bpchar
+GROUP BY 1
+ORDER BY 1;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: octet_length(raw) ASC NULLS LAST
+         ->  Aggregate
+               Group Key: octet_length(raw)
+               Aggregates: SUM(octet_length(code)), SUM(octet_length(accent))
+               ->  Table Scan on query_offload_comp_bpchar
+                     Access Method: iceberg
+(9 rows)
+
+SELECT octet_length(raw) AS raw_bytes, sum(octet_length(code)) AS code_bytes,
+       sum(octet_length(accent)) AS accent_bytes
+FROM query_offload_comp_bpchar
+GROUP BY 1
+ORDER BY 1;
+ raw_bytes | code_bytes | accent_bytes 
+-----------+------------+--------------
+         1 |          4 |            5
+         2 |            |             
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT octet_length(raw) AS raw_bytes, sum(octet_length(code)) AS code_bytes,
+       sum(octet_length(accent)) AS accent_bytes
+FROM query_offload_comp_bpchar
+GROUP BY 1
+ORDER BY 1;
+ raw_bytes | code_bytes | accent_bytes 
+-----------+------------+--------------
+         1 |          4 |            5
+         2 |            |             
+(2 rows)
+
+SET lagodb.query_offload_mode = 'force';
+-- Keys of one character(n) width hash their padded bytes, so 'ab' and
+-- 'ab  ' join as bpchareq matches them.
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows
+FROM query_offload_comp_bpchar AS l
+JOIN query_offload_comp_bpchar AS r ON l.code = r.alt;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(*)
+         ->  Hash Join
+               Join Type: Inner
+               Hash Cond: l.code = r.alt
+               ->  Table Scan on query_offload_comp_bpchar l
+                     Access Method: iceberg
+               ->  Table Scan on query_offload_comp_bpchar r
+                     Access Method: iceberg
+(11 rows)
+
+SELECT count(*) AS rows
+FROM query_offload_comp_bpchar AS l
+JOIN query_offload_comp_bpchar AS r ON l.code = r.alt;
+ rows 
+------
+    1
+(1 row)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT count(*) AS rows
+FROM query_offload_comp_bpchar AS l
+JOIN query_offload_comp_bpchar AS r ON l.code = r.alt;
+ rows 
+------
+    1
+(1 row)
+
+SET lagodb.query_offload_mode = 'force';
 DROP TABLE query_offload_comp_bpchar;
 -- NAME equality and hashing (nameeq, hashname) see the bytes before the
 -- terminating NUL. Unlike character(n), trailing blanks stay significant.

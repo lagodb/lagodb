@@ -291,6 +291,60 @@ FROM query_offload_expression_basic;
                  3 |                  3 |           40 |           4 |        2 |           2 |         2 |             3 |             4 |        800 |         80
 (1 row)
 
+-- octet_length counts bytes, while strpos and position search bytes and
+-- report the 1-based character position: 'éa' has 3 bytes and 'a' at 2.
+CREATE TABLE query_offload_expression_text (
+    id integer,
+    value text
+) USING iceberg;
+INSERT INTO query_offload_expression_text VALUES
+    (1, 'éa'), (2, 'alpha'), (3, NULL);
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT id, sum(octet_length(value)) AS bytes, sum(strpos(value, 'a')) AS strpos_a,
+       sum(position('a' IN value)) AS position_a
+FROM query_offload_expression_text
+GROUP BY id
+ORDER BY id;
+                                                        QUERY PLAN                                                        
+--------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: id ASC NULLS LAST
+         ->  Aggregate
+               Group Key: id
+               Aggregates: SUM(octet_length(value)), SUM(strpos(value, runtime value)), SUM(strpos(value, runtime value))
+               ->  Table Scan on query_offload_expression_text
+                     Access Method: iceberg
+(9 rows)
+
+SELECT id, sum(octet_length(value)) AS bytes, sum(strpos(value, 'a')) AS strpos_a,
+       sum(position('a' IN value)) AS position_a
+FROM query_offload_expression_text
+GROUP BY id
+ORDER BY id;
+ id | bytes | strpos_a | position_a 
+----+-------+----------+------------
+  1 |     3 |        2 |          2
+  2 |     5 |        1 |          1
+  3 |       |          |           
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT id, sum(octet_length(value)) AS bytes, sum(strpos(value, 'a')) AS strpos_a,
+       sum(position('a' IN value)) AS position_a
+FROM query_offload_expression_text
+GROUP BY id
+ORDER BY id;
+ id | bytes | strpos_a | position_a 
+----+-------+----------+------------
+  1 |     3 |        2 |          2
+  2 |     5 |        1 |          1
+  3 |       |          |           
+(3 rows)
+
+DROP TABLE query_offload_expression_text;
 -- `> ANY` and simple CASE are complete PostgreSQL fallback expressions.
 SET lagodb.query_offload_mode = 'force';
 EXPLAIN (COSTS OFF)

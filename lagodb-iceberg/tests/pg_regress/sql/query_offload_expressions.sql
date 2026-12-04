@@ -182,6 +182,39 @@ SELECT count(*) FILTER (WHERE value_bool IS NOT FALSE) AS boolean_test_rows,
        sum(abs(value_f8)) AS abs_f8_sum
 FROM query_offload_expression_basic;
 
+-- octet_length counts bytes, while strpos and position search bytes and
+-- report the 1-based character position: 'éa' has 3 bytes and 'a' at 2.
+CREATE TABLE query_offload_expression_text (
+    id integer,
+    value text
+) USING iceberg;
+
+INSERT INTO query_offload_expression_text VALUES
+    (1, 'éa'), (2, 'alpha'), (3, NULL);
+
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT id, sum(octet_length(value)) AS bytes, sum(strpos(value, 'a')) AS strpos_a,
+       sum(position('a' IN value)) AS position_a
+FROM query_offload_expression_text
+GROUP BY id
+ORDER BY id;
+
+SELECT id, sum(octet_length(value)) AS bytes, sum(strpos(value, 'a')) AS strpos_a,
+       sum(position('a' IN value)) AS position_a
+FROM query_offload_expression_text
+GROUP BY id
+ORDER BY id;
+
+SET lagodb.query_offload_mode = 'off';
+SELECT id, sum(octet_length(value)) AS bytes, sum(strpos(value, 'a')) AS strpos_a,
+       sum(position('a' IN value)) AS position_a
+FROM query_offload_expression_text
+GROUP BY id
+ORDER BY id;
+
+DROP TABLE query_offload_expression_text;
+
 -- `> ANY` and simple CASE are complete PostgreSQL fallback expressions.
 SET lagodb.query_offload_mode = 'force';
 EXPLAIN (COSTS OFF)

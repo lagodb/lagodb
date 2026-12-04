@@ -1,7 +1,9 @@
 //! PostgreSQL-semantic join nodes for provider-neutral query plans.
 
 use lagodb_core::expr::{ColumnRef, ExprType, PgComparisonKind, PgComparisonOp};
-use lagodb_core::expr::{PgComparisonSignature, PgTextComparisonSemantics};
+use lagodb_core::expr::{
+    PgBpcharSemantics, PgComparisonSignature, PgTextComparisonSemantics,
+};
 use lagodb_core::query_contract::OutputId;
 use pgrx::pg_sys;
 
@@ -231,6 +233,10 @@ impl JoinKey {
                     }
                     .is_some()
             }
+            // Stored character(n) values are padded to the declared width,
+            // and both keys share one type, so equal values have equal bytes;
+            // the operator proof requires a deterministic collation.
+            pg_sys::BPCHAROID => PgBpcharSemantics::for_type(value_type).is_some(),
             pg_sys::NUMERICOID => {
                 // The managed Iceberg source exposes the finite Decimal128
                 // domain and rejects NaN/Infinity at the provider boundary.
@@ -257,6 +263,12 @@ impl JoinKey {
                     )
                 }
                 .is_some();
+        }
+        if value_type.type_oid == pg_sys::BPCHAROID {
+            return operator.inputcollid == value_type.collation
+                && PgBpcharSemantics::for_type(value_type).and_then(
+                    |semantics| unsafe { semantics.comparison(operator.identity()) },
+                ) == Some(PgComparisonKind::Equal);
         }
         operator.opcollid == pg_sys::InvalidOid
             && operator.inputcollid == pg_sys::InvalidOid

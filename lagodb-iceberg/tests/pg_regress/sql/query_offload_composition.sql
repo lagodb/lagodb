@@ -369,10 +369,11 @@ WHERE label_bpchar = 'shared-and-more';
 CREATE TABLE query_offload_comp_bpchar (
     code character(4),
     alt character(4),
-    raw bpchar
+    raw bpchar,
+    accent character(4)
 ) USING iceberg;
 INSERT INTO query_offload_comp_bpchar VALUES
-    ('ab', NULL, 'a'), (NULL, 'ab  ', 'a ');
+    ('ab', NULL, 'a', 'é'), (NULL, 'ab  ', 'a ', NULL);
 
 EXPLAIN (COSTS OFF)
 SELECT coalesce(code, alt) AS code_or_alt, count(*) AS rows
@@ -409,6 +410,47 @@ FROM query_offload_comp_bpchar;
 
 SELECT count(*) FILTER (WHERE code IN ('ab', 'abcdef')) AS in_rows
 FROM query_offload_comp_bpchar;
+
+-- octet_length counts the uncompressed payload bytes: character(4) keeps
+-- its padding, so 'ab' has 4 bytes and 'é' has 5, and unconstrained bpchar
+-- keeps the blanks it was given.
+EXPLAIN (COSTS OFF)
+SELECT octet_length(raw) AS raw_bytes, sum(octet_length(code)) AS code_bytes,
+       sum(octet_length(accent)) AS accent_bytes
+FROM query_offload_comp_bpchar
+GROUP BY 1
+ORDER BY 1;
+
+SELECT octet_length(raw) AS raw_bytes, sum(octet_length(code)) AS code_bytes,
+       sum(octet_length(accent)) AS accent_bytes
+FROM query_offload_comp_bpchar
+GROUP BY 1
+ORDER BY 1;
+
+SET lagodb.query_offload_mode = 'off';
+SELECT octet_length(raw) AS raw_bytes, sum(octet_length(code)) AS code_bytes,
+       sum(octet_length(accent)) AS accent_bytes
+FROM query_offload_comp_bpchar
+GROUP BY 1
+ORDER BY 1;
+SET lagodb.query_offload_mode = 'force';
+
+-- Keys of one character(n) width hash their padded bytes, so 'ab' and
+-- 'ab  ' join as bpchareq matches them.
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows
+FROM query_offload_comp_bpchar AS l
+JOIN query_offload_comp_bpchar AS r ON l.code = r.alt;
+
+SELECT count(*) AS rows
+FROM query_offload_comp_bpchar AS l
+JOIN query_offload_comp_bpchar AS r ON l.code = r.alt;
+
+SET lagodb.query_offload_mode = 'off';
+SELECT count(*) AS rows
+FROM query_offload_comp_bpchar AS l
+JOIN query_offload_comp_bpchar AS r ON l.code = r.alt;
+SET lagodb.query_offload_mode = 'force';
 
 DROP TABLE query_offload_comp_bpchar;
 

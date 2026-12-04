@@ -264,6 +264,23 @@ impl FunctionSignature {
                 &[pg_sys::BPCHAROID][..],
                 pg_sys::TEXTOID,
             ),
+            pg_sys::F_OCTET_LENGTH_TEXT => (
+                ScalarFunctionKind::OctetLength,
+                &[pg_sys::TEXTOID][..],
+                pg_sys::INT4OID,
+            ),
+            pg_sys::F_OCTET_LENGTH_BPCHAR => (
+                ScalarFunctionKind::OctetLength,
+                &[pg_sys::BPCHAROID][..],
+                pg_sys::INT4OID,
+            ),
+            // position(A IN B) is parsed as position(B, A), the argument
+            // order of strpos(string, substring); both call textpos.
+            pg_sys::F_STRPOS | pg_sys::F_POSITION_TEXT_TEXT => (
+                ScalarFunctionKind::Strpos,
+                &[pg_sys::TEXTOID, pg_sys::TEXTOID][..],
+                pg_sys::INT4OID,
+            ),
             REVERSE_TEXT_FUNCTION_OID => (
                 ScalarFunctionKind::Reverse,
                 &[pg_sys::TEXTOID][..],

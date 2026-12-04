@@ -302,10 +302,10 @@ impl<'a> DataFusionExpressionCompiler<'a> {
         use datafusion::functions::datetime::expr_fn::date_part;
         use datafusion::functions::math::expr_fn::{abs, ceil, floor};
         use datafusion::functions::string::expr_fn::{
-            ascii, repeat, replace, rtrim, starts_with,
+            ascii, octet_length, repeat, replace, rtrim, starts_with,
         };
         use datafusion::functions::unicode::expr_fn::{
-            character_length, reverse, substr, substring,
+            character_length, reverse, strpos, substr, substring,
         };
 
         let mut arguments = arguments.into_iter();
@@ -354,6 +354,13 @@ impl<'a> DataFusionExpressionCompiler<'a> {
             ScalarFunctionKind::Reverse => {
                 reverse(arguments.next().ok_or_else(missing)?)
             }
+            ScalarFunctionKind::OctetLength => {
+                octet_length(arguments.next().ok_or_else(missing)?)
+            }
+            ScalarFunctionKind::Strpos => strpos(
+                arguments.next().ok_or_else(missing)?,
+                arguments.next().ok_or_else(missing)?,
+            ),
             ScalarFunctionKind::Abs => {
                 let argument = arguments.next().ok_or_else(missing)?;
                 match result_type.type_oid {
