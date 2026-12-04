@@ -81,7 +81,7 @@ INSERT INTO query_offload_join_right VALUES
 
 CREATE TABLE query_offload_join_aux (
     key_i4 integer,
-    label text
+    label text COLLATE "C"
 ) USING iceberg;
 
 INSERT INTO query_offload_join_aux VALUES

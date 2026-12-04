@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use lagodb_core::expr::ExprType;
+use lagodb_core::expr::{ExprType, PgTextComparisonSemantics};
 use pgrx::pg_sys;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -270,9 +270,13 @@ impl ScalarFunctionKind {
         })
     }
 
+    /// PostgreSQL's deterministic substring and LIKE searches compare bytes,
+    /// as the Arrow kernels do.
     fn is_deterministic_collation(collation: pg_sys::Oid) -> bool {
-        collation != pg_sys::InvalidOid
-            && unsafe { pg_sys::get_collation_isdeterministic(collation) }
+        // SAFETY: planning and wire reconstruction run in the PostgreSQL
+        // backend with live catalog state.
+        unsafe { PgTextComparisonSemantics::for_equality_collation(collation) }
+            .is_some()
     }
 }
 

@@ -74,7 +74,7 @@ INSERT INTO query_offload_join_right VALUES
      'NaN'::real, 'NaN'::double precision, NULL, 500, 'right-null');
 CREATE TABLE query_offload_join_aux (
     key_i4 integer,
-    label text
+    label text COLLATE "C"
 ) USING iceberg;
 INSERT INTO query_offload_join_aux VALUES
     (1, 'aux-1'),

@@ -150,7 +150,6 @@ impl NativeScalarCall {
             .eq(argument_types.iter().map(|argument| argument.type_oid))
             || signature.result_type != declared_result
             || unsafe { pg_sys::exprTypmod(expression.cast()) } != -1
-            || !signature.accepts_collation(input_collation)
             || !signature.kind.supports_signature(
                 &argument_types,
                 input_collation,
@@ -205,148 +204,112 @@ struct FunctionSignature {
     kind: ScalarFunctionKind,
     argument_types: &'static [pg_sys::Oid],
     result_type: pg_sys::Oid,
-    collation_policy: CollationPolicy,
-}
-
-#[derive(Clone, Copy)]
-enum CollationPolicy {
-    Ignored,
-    Deterministic,
 }
 
 impl FunctionSignature {
     fn for_oid(oid: pg_sys::Oid) -> Option<Self> {
-        let (kind, argument_types, result_type, collation_policy) =
-            match u32::from(oid) {
-                pg_sys::F_ASCII => (
-                    ScalarFunctionKind::Ascii,
-                    &[pg_sys::TEXTOID][..],
-                    pg_sys::INT4OID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_REPEAT => (
-                    // PostgreSQL repeat(text, int4) maps directly to DataFusion's
-                    // vectorized repeat expression. PostgreSQL rejects results
-                    // above MaxAllocSize (1 GiB - 1), while DataFusion's Utf8
-                    // kernel uses the larger i32 offset limit. This known
-                    // allocation/error-semantics difference must be addressed by
-                    // a PostgreSQL-compatible native wrapper, not by disabling
-                    // conditional lazy evaluation or adding a fallibility table.
-                    ScalarFunctionKind::Repeat,
-                    &[pg_sys::TEXTOID, pg_sys::INT4OID][..],
-                    pg_sys::TEXTOID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_STARTS_WITH => (
-                    ScalarFunctionKind::StartsWith,
-                    &[pg_sys::TEXTOID, pg_sys::TEXTOID][..],
-                    pg_sys::BOOLOID,
-                    CollationPolicy::Deterministic,
-                ),
-                pg_sys::F_REPLACE => (
-                    // As with repeat, replace remains vectorized. Its allocation
-                    // ceiling is not PostgreSQL's MaxAllocSize; a later semantic
-                    // wrapper must close that known difference without moving
-                    // the expression to the per-row PG fallback.
-                    ScalarFunctionKind::Replace,
-                    &[pg_sys::TEXTOID, pg_sys::TEXTOID, pg_sys::TEXTOID][..],
-                    pg_sys::TEXTOID,
-                    CollationPolicy::Deterministic,
-                ),
-                pg_sys::F_LENGTH_TEXT | pg_sys::F_CHAR_LENGTH_TEXT => (
-                    ScalarFunctionKind::CharacterLength,
-                    &[pg_sys::TEXTOID][..],
-                    pg_sys::INT4OID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_SUBSTR_TEXT_INT4 | pg_sys::F_SUBSTRING_TEXT_INT4 => (
-                    ScalarFunctionKind::Substring,
-                    &[pg_sys::TEXTOID, pg_sys::INT4OID][..],
-                    pg_sys::TEXTOID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_SUBSTR_TEXT_INT4_INT4
-                | pg_sys::F_SUBSTRING_TEXT_INT4_INT4 => (
-                    ScalarFunctionKind::Substring,
-                    &[pg_sys::TEXTOID, pg_sys::INT4OID, pg_sys::INT4OID][..],
-                    pg_sys::TEXTOID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_TEXT_BPCHAR => (
-                    // The bpchar-to-text cast is `rtrim1`, which strips only
-                    // trailing U+0020 bytes; DataFusion's one-argument rtrim
-                    // trims the same single ASCII byte. Its varchar-cast use
-                    // has a VARCHAR result and is rejected by the result type.
-                    ScalarFunctionKind::Rtrim,
-                    &[pg_sys::BPCHAROID][..],
-                    pg_sys::TEXTOID,
-                    CollationPolicy::Ignored,
-                ),
-                REVERSE_TEXT_FUNCTION_OID => (
-                    ScalarFunctionKind::Reverse,
-                    &[pg_sys::TEXTOID][..],
-                    pg_sys::TEXTOID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_ABS_INT2 => (
-                    ScalarFunctionKind::Abs,
-                    &[pg_sys::INT2OID][..],
-                    pg_sys::INT2OID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_ABS_INT4 => (
-                    ScalarFunctionKind::Abs,
-                    &[pg_sys::INT4OID][..],
-                    pg_sys::INT4OID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_ABS_INT8 => (
-                    ScalarFunctionKind::Abs,
-                    &[pg_sys::INT8OID][..],
-                    pg_sys::INT8OID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_ABS_FLOAT4 => (
-                    ScalarFunctionKind::Abs,
-                    &[pg_sys::FLOAT4OID][..],
-                    pg_sys::FLOAT4OID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_ABS_FLOAT8 => (
-                    ScalarFunctionKind::Abs,
-                    &[pg_sys::FLOAT8OID][..],
-                    pg_sys::FLOAT8OID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_CEIL_FLOAT8 | pg_sys::F_CEILING_FLOAT8 => (
-                    ScalarFunctionKind::Ceil,
-                    &[pg_sys::FLOAT8OID][..],
-                    pg_sys::FLOAT8OID,
-                    CollationPolicy::Ignored,
-                ),
-                pg_sys::F_FLOOR_FLOAT8 => (
-                    ScalarFunctionKind::Floor,
-                    &[pg_sys::FLOAT8OID][..],
-                    pg_sys::FLOAT8OID,
-                    CollationPolicy::Ignored,
-                ),
-                function => return Self::for_arithmetic(function),
-            };
+        let (kind, argument_types, result_type) = match u32::from(oid) {
+            pg_sys::F_ASCII => (
+                ScalarFunctionKind::Ascii,
+                &[pg_sys::TEXTOID][..],
+                pg_sys::INT4OID,
+            ),
+            pg_sys::F_REPEAT => (
+                // PostgreSQL repeat(text, int4) maps directly to DataFusion's
+                // vectorized repeat expression. PostgreSQL rejects results
+                // above MaxAllocSize (1 GiB - 1), while DataFusion's Utf8
+                // kernel uses the larger i32 offset limit. This known
+                // allocation/error-semantics difference must be addressed by
+                // a PostgreSQL-compatible native wrapper, not by disabling
+                // conditional lazy evaluation or adding a fallibility table.
+                ScalarFunctionKind::Repeat,
+                &[pg_sys::TEXTOID, pg_sys::INT4OID][..],
+                pg_sys::TEXTOID,
+            ),
+            pg_sys::F_STARTS_WITH => (
+                ScalarFunctionKind::StartsWith,
+                &[pg_sys::TEXTOID, pg_sys::TEXTOID][..],
+                pg_sys::BOOLOID,
+            ),
+            pg_sys::F_REPLACE => (
+                // As with repeat, replace remains vectorized. Its allocation
+                // ceiling is not PostgreSQL's MaxAllocSize; a later semantic
+                // wrapper must close that known difference without moving
+                // the expression to the per-row PG fallback.
+                ScalarFunctionKind::Replace,
+                &[pg_sys::TEXTOID, pg_sys::TEXTOID, pg_sys::TEXTOID][..],
+                pg_sys::TEXTOID,
+            ),
+            pg_sys::F_LENGTH_TEXT | pg_sys::F_CHAR_LENGTH_TEXT => (
+                ScalarFunctionKind::CharacterLength,
+                &[pg_sys::TEXTOID][..],
+                pg_sys::INT4OID,
+            ),
+            pg_sys::F_SUBSTR_TEXT_INT4 | pg_sys::F_SUBSTRING_TEXT_INT4 => (
+                ScalarFunctionKind::Substring,
+                &[pg_sys::TEXTOID, pg_sys::INT4OID][..],
+                pg_sys::TEXTOID,
+            ),
+            pg_sys::F_SUBSTR_TEXT_INT4_INT4 | pg_sys::F_SUBSTRING_TEXT_INT4_INT4 => (
+                ScalarFunctionKind::Substring,
+                &[pg_sys::TEXTOID, pg_sys::INT4OID, pg_sys::INT4OID][..],
+                pg_sys::TEXTOID,
+            ),
+            pg_sys::F_TEXT_BPCHAR => (
+                // The bpchar-to-text cast is `rtrim1`, which strips only
+                // trailing U+0020 bytes; DataFusion's one-argument rtrim
+                // trims the same single ASCII byte. Its varchar-cast use
+                // has a VARCHAR result and is rejected by the result type.
+                ScalarFunctionKind::Rtrim,
+                &[pg_sys::BPCHAROID][..],
+                pg_sys::TEXTOID,
+            ),
+            REVERSE_TEXT_FUNCTION_OID => (
+                ScalarFunctionKind::Reverse,
+                &[pg_sys::TEXTOID][..],
+                pg_sys::TEXTOID,
+            ),
+            pg_sys::F_ABS_INT2 => (
+                ScalarFunctionKind::Abs,
+                &[pg_sys::INT2OID][..],
+                pg_sys::INT2OID,
+            ),
+            pg_sys::F_ABS_INT4 => (
+                ScalarFunctionKind::Abs,
+                &[pg_sys::INT4OID][..],
+                pg_sys::INT4OID,
+            ),
+            pg_sys::F_ABS_INT8 => (
+                ScalarFunctionKind::Abs,
+                &[pg_sys::INT8OID][..],
+                pg_sys::INT8OID,
+            ),
+            pg_sys::F_ABS_FLOAT4 => (
+                ScalarFunctionKind::Abs,
+                &[pg_sys::FLOAT4OID][..],
+                pg_sys::FLOAT4OID,
+            ),
+            pg_sys::F_ABS_FLOAT8 => (
+                ScalarFunctionKind::Abs,
+                &[pg_sys::FLOAT8OID][..],
+                pg_sys::FLOAT8OID,
+            ),
+            pg_sys::F_CEIL_FLOAT8 | pg_sys::F_CEILING_FLOAT8 => (
+                ScalarFunctionKind::Ceil,
+                &[pg_sys::FLOAT8OID][..],
+                pg_sys::FLOAT8OID,
+            ),
+            pg_sys::F_FLOOR_FLOAT8 => (
+                ScalarFunctionKind::Floor,
+                &[pg_sys::FLOAT8OID][..],
+                pg_sys::FLOAT8OID,
+            ),
+            function => return Self::for_arithmetic(function),
+        };
         Some(Self {
             kind,
             argument_types,
             result_type,
-            collation_policy,
         })
-    }
-
-    fn accepts_collation(&self, collation: pg_sys::Oid) -> bool {
-        match self.collation_policy {
-            CollationPolicy::Ignored => true,
-            CollationPolicy::Deterministic => {
-                collation != pg_sys::InvalidOid
-                    && unsafe { pg_sys::get_collation_isdeterministic(collation) }
-            }
-        }
     }
 }

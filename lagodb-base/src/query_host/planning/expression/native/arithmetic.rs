@@ -9,7 +9,7 @@ use lagodb_query::plan::ScalarFunctionKind::{
 };
 use pgrx::pg_sys::{self, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID};
 
-use super::{CollationPolicy, FunctionSignature};
+use super::FunctionSignature;
 
 impl FunctionSignature {
     pub(super) fn for_arithmetic(function: u32) -> Option<Self> {
@@ -90,7 +90,6 @@ impl FunctionSignature {
             kind,
             argument_types,
             result_type,
-            collation_policy: CollationPolicy::Ignored,
         })
     }
 }
