@@ -8,13 +8,21 @@ use crate::plan::ir::JoinNode;
 
 /// Physical input roles selected by DataFusion's join optimizer.
 ///
-/// LagoDB leaves `optimizer.join_reordering` at DataFusion's enabled default.
+/// LagoDB removes DataFusion's `eliminate_cross_join`, so each IR join reaches
+/// JoinSelection with the inputs PostgreSQL chose, and leaves
+/// `optimizer.join_reordering` at DataFusion's enabled default.
 /// This cost-side decision mirrors JoinSelection's smaller-input policy and
 /// places that input in the first/left build role. JoinSelection compares
 /// `total_byte_size`, which `PlanStatisticsProvider` derives from these same IR
 /// sizes, so a pruning projection above a nested join is the only input it can
 /// see as narrower. A NULL-sensitive anti join always builds its subquery,
 /// the right input: LagoDB restores that side after JoinSelection.
+///
+/// Both choices rest on PostgreSQL's row estimates. For a multi-key
+/// equijoin PostgreSQL multiplies the keys' selectivities, because extended
+/// statistics do not apply to join clauses, and corrects that only through a
+/// foreign key, which Iceberg relations cannot declare. Correlated keys can
+/// therefore make a large input look small enough to build.
 #[derive(Debug, Clone, Copy)]
 struct JoinCostInputs {
     build: PlanEstimate,

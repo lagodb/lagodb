@@ -55,10 +55,20 @@ impl<'a> QuerySessionRules<'a> {
 
     pub(in crate::datafusion) fn apply(self, state: SessionState) -> SessionState {
         let estimates = PlanEstimates::for_joins(self.fragment).map(Arc::new);
+        let has_join = estimates.is_some();
         let has_having = self.fragment.has_having_filter();
-        if estimates.is_none() && !has_having {
+        if !has_join && !has_having {
             return state;
         }
+        // `eliminate_cross_join` flattens every chain of inner joins, keyed or
+        // not, and rebuilds it left-deep from its first leaf without
+        // statistics. A fragment's joins already carry PostgreSQL's cost-based
+        // join order, and the cost model prices the build and probe roles of
+        // that tree (`plan::costing::join`). The rule's own purpose, turning a
+        // comma-join cross product into joins, never arises: inner join keys
+        // are planned as join conditions, which `extract_equijoin_predicate`
+        // turns into equijoin keys before this rule runs.
+        //
         // `push_down_filter` moves a conjunct below Aggregate whenever every
         // column it reads is a grouping column, with no check for volatility
         // or for an aggregate without groups, and only after
@@ -69,20 +79,20 @@ impl<'a> QuerySessionRules<'a> {
         // recurses into itself past any wrapper, so a fragment with HAVING
         // runs without it and keeps all other DataFusion rewrites. Scan
         // restrictions reach the provider through the scan binding either way.
-        let optimizer_rules = has_having.then(|| {
-            state
-                .optimizers()
-                .iter()
-                .filter(|rule| rule.name() != "push_down_filter")
-                .cloned()
-                .collect()
-        });
-        let physical_rules = estimates.is_some().then(|| self.physical_rules(&state));
+        let optimizer_rules = state
+            .optimizers()
+            .iter()
+            .filter(|rule| match rule.name() {
+                "eliminate_cross_join" => !has_join,
+                "push_down_filter" => !has_having,
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        let physical_rules = has_join.then(|| self.physical_rules(&state));
 
-        let mut builder = SessionStateBuilder::new_from_existing(state);
-        if let Some(rules) = optimizer_rules {
-            builder = builder.with_optimizer_rules(rules);
-        }
+        let mut builder = SessionStateBuilder::new_from_existing(state)
+            .with_optimizer_rules(optimizer_rules);
         if let Some(rules) = physical_rules {
             builder = builder.with_physical_optimizer_rules(rules);
         }

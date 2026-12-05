@@ -325,6 +325,37 @@ CROSS JOIN LATERAL jsonb_path_query_first(plan,
     '$[0].Plan.** ? (@."Node Type" == "Table Scan")') AS scan;
 DROP TABLE query_offload_explain_files;
 
+-- PostgreSQL joins the two small tables first and the fact table last.
+-- DataFusion keeps that join tree rather than rebuilding it left-deep from the
+-- first table it reads.
+CREATE TABLE query_offload_explain_fact (id integer, dim_id integer) USING iceberg;
+CREATE TABLE query_offload_explain_dim (id integer, tag_id integer) USING iceberg;
+CREATE TABLE query_offload_explain_tag (id integer, name text) USING iceberg;
+INSERT INTO query_offload_explain_fact SELECT g, g % 20 FROM generate_series(1, 2000) AS g;
+INSERT INTO query_offload_explain_dim SELECT g, g % 10 FROM generate_series(1, 20) AS g;
+INSERT INTO query_offload_explain_tag SELECT g, 'tag-' || g FROM generate_series(0, 9) AS g;
+ANALYZE query_offload_explain_fact;
+ANALYZE query_offload_explain_dim;
+ANALYZE query_offload_explain_tag;
+SELECT rtrim(ln) AS plan_line
+FROM pg_temp.explain_analyze_text($$
+SELECT count(*)
+FROM query_offload_explain_fact f
+JOIN query_offload_explain_dim d ON f.dim_id = d.id
+JOIN query_offload_explain_tag t ON d.tag_id = t.id
+WHERE t.name = 'tag-3'
+$$, verbose_plan => true) AS ln
+WHERE ln ~ 'Hash Join|Table Scan on|Details: (HashJoinExec|ExternalTableScanExec)';
+
+SELECT count(*) AS rows
+FROM query_offload_explain_fact f
+JOIN query_offload_explain_dim d ON f.dim_id = d.id
+JOIN query_offload_explain_tag t ON d.tag_id = t.id
+WHERE t.name = 'tag-3';
+DROP TABLE query_offload_explain_tag;
+DROP TABLE query_offload_explain_dim;
+DROP TABLE query_offload_explain_fact;
+
 DROP FUNCTION query_offload_explain_json(text, text);
 DROP FUNCTION pg_temp.explain_analyze_text(text, boolean, boolean, boolean);
 DROP TABLE query_offload_explain_right;
