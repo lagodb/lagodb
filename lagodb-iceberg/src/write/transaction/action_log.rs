@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use iceberg_lite::overlay::SnapshotDelta;
-use iceberg_lite::spec::{SchemaRef, TableMetadata};
+use iceberg_lite::spec::{SchemaRef, TableMetadata, TableMetadataRef};
 use iceberg_lite::transaction::{
     ApplyTransactionAction, PreparedSchemaUpdate, Transaction,
 };
@@ -392,22 +392,26 @@ where
         }
     }
 
+    /// Replay staged schema and property updates onto committed metadata.
+    /// Without such updates the committed metadata is returned unchanged.
     pub(crate) fn overlay_metadata(
         &self,
-        mut metadata: TableMetadata,
-    ) -> IcebergResult<TableMetadata> {
+        mut metadata: TableMetadataRef,
+    ) -> IcebergResult<TableMetadataRef> {
         for action in &self.actions {
             match action {
                 TxTableAction::Schema(update) => {
                     update
                         .validate_base_metadata(&metadata)
                         .map_err(IcebergError::schema_evolution_conflict)?;
-                    metadata = update
-                        .apply_to_metadata(&metadata)
-                        .map_err(IcebergError::from)?;
+                    metadata = Arc::new(
+                        update
+                            .apply_to_metadata(&metadata)
+                            .map_err(IcebergError::from)?,
+                    );
                 }
                 TxTableAction::Properties(update) => {
-                    metadata = update.apply_to_metadata(&metadata)?;
+                    metadata = Arc::new(update.apply_to_metadata(&metadata)?);
                 }
                 TxTableAction::Data(_)
                 | TxTableAction::Truncate(_)
@@ -422,7 +426,7 @@ where
     /// Replay definition actions only when a local schema update exists.
     pub(crate) fn read_schema(
         &self,
-        metadata: &TableMetadata,
+        metadata: &TableMetadataRef,
     ) -> IcebergResult<SchemaRef> {
         if !self
             .actions
@@ -431,7 +435,7 @@ where
         {
             return Ok(Arc::clone(metadata.current_schema()));
         }
-        let definition = self.overlay_metadata(metadata.clone())?;
+        let definition = self.overlay_metadata(Arc::clone(metadata))?;
         Ok(Arc::clone(definition.current_schema()))
     }
 

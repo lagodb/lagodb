@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use iceberg_lite::io::FileIO;
-use iceberg_lite::spec::TableMetadata;
+use iceberg_lite::spec::{TableMetadata, TableMetadataRef};
 use lagodb_core::catalog::CatalogSnapshot;
 use lagodb_core::handles::SnapshotHandle;
 use pgrx::pg_sys;
@@ -85,7 +85,7 @@ impl ManagedTransaction {
             }
             None => (current_location.clone(), current.maintenance_due_at, false),
         };
-        let metadata = TableMetadata::read_from(file_io, &location)?;
+        let metadata = self.committed_metadata(relid, file_io, &location)?;
         let snapshot_id = if has_data_baseline {
             metadata.current_snapshot_id()
         } else {
@@ -96,7 +96,7 @@ impl ManagedTransaction {
         let current_metadata = if current_location == location {
             None
         } else {
-            Some(TableMetadata::read_from(file_io, &current_location)?)
+            Some(self.committed_metadata(relid, file_io, &current_location)?)
         };
         let definition = current_metadata.as_ref().unwrap_or(&metadata);
         let actions = TableMetadataView::actions(self, relid, file_io);
@@ -148,11 +148,56 @@ impl ManagedTransaction {
         &self,
         relid: pg_sys::Oid,
         file_io: &FileIO,
-    ) -> ManagedResult<TableMetadata> {
+    ) -> ManagedResult<TableMetadataRef> {
         self.register_table(relid);
         let view = TableMetadataView::load(self, relid, file_io)?;
         Ok(view.metadata)
     }
+
+    /// Parse the committed metadata file at `location`, reusing the file this
+    /// relation last read in the transaction when the location is the same.
+    ///
+    /// Callers still choose `location` from the catalog under their own
+    /// visibility rules on every read; only the parse of that immutable file
+    /// is shared. A failed read leaves the previous entry in place.
+    fn committed_metadata(
+        &self,
+        relid: pg_sys::Oid,
+        file_io: &FileIO,
+        location: &str,
+    ) -> ManagedResult<TableMetadataRef> {
+        let cached = self
+            .inner
+            .borrow()
+            .committed_metadata
+            .get(&relid)
+            .filter(|cached| cached.location == location)
+            .map(|cached| Arc::clone(&cached.metadata));
+        if let Some(metadata) = cached {
+            return Ok(metadata);
+        }
+        let metadata = Arc::new(TableMetadata::read_from(file_io, location)?);
+        self.inner.borrow_mut().committed_metadata.insert(
+            relid,
+            CommittedMetadata {
+                location: location.to_owned(),
+                metadata: Arc::clone(&metadata),
+            },
+        );
+        Ok(metadata)
+    }
+}
+
+/// The committed metadata file one relation last read in this transaction.
+///
+/// Every commit writes a new `<version>-<uuid>.metadata.json` location and
+/// none rewrites an existing one, so the same location always parses to the
+/// same metadata. One entry per relation: a read at another location replaces
+/// it, which bounds the cache by the relations a transaction reads.
+#[derive(Debug)]
+pub(super) struct CommittedMetadata {
+    location: String,
+    metadata: TableMetadataRef,
 }
 
 /// Catalog metadata with the schema/property overlay and the captured action
@@ -160,7 +205,7 @@ impl ManagedTransaction {
 struct TableMetadataView {
     location: String,
     maintenance_due_at: Option<pg_sys::TimestampTz>,
-    metadata: TableMetadata,
+    metadata: TableMetadataRef,
     actions: Option<Rc<ManagedTableActionLog>>,
 }
 
@@ -190,10 +235,11 @@ impl TableMetadataView {
         let location = catalog_metadata
             .metadata_location
             .ok_or(ManagedTableError::MetadataLocationNull)?;
-        let mut metadata = TableMetadata::read_from(file_io, &location)?;
-        if let Some(actions) = &actions {
-            metadata = actions.overlay_metadata(metadata)?;
-        }
+        let committed = tracker.committed_metadata(relid, file_io, &location)?;
+        let metadata = match &actions {
+            Some(actions) => actions.overlay_metadata(committed)?,
+            None => committed,
+        };
         Ok(Self {
             location,
             maintenance_due_at: catalog_metadata.maintenance_due_at,

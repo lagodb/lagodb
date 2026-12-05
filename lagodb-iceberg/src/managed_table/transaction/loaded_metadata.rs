@@ -6,7 +6,7 @@ use std::sync::Arc;
 use iceberg_lite::io::FileIO;
 use iceberg_lite::overlay::SnapshotDelta;
 use iceberg_lite::spec::{
-    DataContentType, ManifestContentType, SchemaRef, TableMetadata,
+    DataContentType, ManifestContentType, SchemaRef, TableMetadataRef,
 };
 use iceberg_lite::{Error, ErrorKind};
 use pgrx::pg_sys;
@@ -29,7 +29,7 @@ const TOTAL_DELETE_FILES: &str = "total-delete-files";
 pub struct LoadedTableMetadata {
     pub location: String,
     pub maintenance_due_at: Option<pg_sys::TimestampTz>,
-    pub metadata: TableMetadata,
+    pub metadata: TableMetadataRef,
     pub delta: Option<Arc<SnapshotDelta>>,
 }
 

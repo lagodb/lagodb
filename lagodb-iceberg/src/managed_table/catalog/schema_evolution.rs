@@ -4,8 +4,6 @@ mod update;
 
 pub(in crate::managed_table) use update::SchemaEvolutionUpdate;
 
-use std::sync::Arc;
-
 use iceberg_lite::io::FileIO;
 use iceberg_lite::table::Table;
 use lagodb_core::handles::RelationHandle;
@@ -65,7 +63,7 @@ impl<'borrow, 'relation> ManagedSchemaEvolution<'borrow, 'relation> {
     ) -> ManagedResult<Table> {
         Ok(Table::builder()
             .metadata_location(loaded.location)
-            .metadata(Arc::new(loaded.metadata))
+            .metadata(loaded.metadata)
             .identifier(
                 IcebergTableId::for_relation(self.relation.oid()).into_table_ident(),
             )

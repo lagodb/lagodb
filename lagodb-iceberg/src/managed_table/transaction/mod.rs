@@ -10,6 +10,21 @@
 //! - the exclusive VACUUM action and its commit attempt,
 //! - one final metadata materialization during top-level pre-commit.
 //!
+//! It also keeps the committed metadata each managed table last read in the
+//! transaction, so planning, size estimation and executor binding reuse it
+//! while that table's metadata location stays the same.
+//!
+//! PostgreSQL 15--18 provide no general extension-state slot on `RelOptInfo`
+//! for an ordinary table-AM relation; `fdw_private` belongs to the selected
+//! FDW. Consequently this cache uses the existing transaction lifecycle rather
+//! than inventing a planner-local registry. If LagoDB's minimum PostgreSQL
+//! version reaches 19, `Get/SetRelOptInfoExtensionState` can support a
+//! relation-owned managed planning source analogous to
+//! `foreign_table::ForeignPlanningSource`. Reconsider that only for expensive
+//! planner-local derived state demonstrated by profiling: it would be per table
+//! reference and would not replace this cache's executor, DDL, and maintenance
+//! coverage.
+//!
 //! It implements [`TransactionResource`] so the lagodb-core transaction
 //! framework drives it through pre-commit / commit / abort / sub-abort
 //! callbacks.
@@ -53,6 +68,7 @@ pub(crate) use self::loaded_metadata::LoadedTableRead;
 type ManagedTableActionLog = SharedActionLog<PreparedVacuum, String>;
 type ManagedTableTransaction = TableTransactionState<PreparedVacuum, String>;
 
+use read::CommittedMetadata;
 use state::ManagedTableState;
 
 /// AM-owned commit input detached before local metadata I/O begins.
@@ -68,6 +84,9 @@ pub(super) struct TableCommitInput {
 #[derive(Debug, Default)]
 struct ManagedTransactionInner {
     tables: HashMap<pg_sys::Oid, ManagedTableState>,
+    /// Read-only state, kept apart from `tables` so that reading a relation
+    /// does not enroll it in commit.
+    committed_metadata: HashMap<pg_sys::Oid, CommittedMetadata>,
 }
 
 impl ManagedTransactionInner {
