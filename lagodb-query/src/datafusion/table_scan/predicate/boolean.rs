@@ -8,7 +8,7 @@ use lagodb_core::runtime_api::{
     RuntimePruningPredicate,
 };
 
-use super::logical::{LogicalPredicateAdapter, LogicalPredicatePlan};
+use super::logical::LogicalPredicateAdapter;
 
 impl LogicalPredicateAdapter<'_> {
     pub(super) fn boolean_column(
@@ -33,16 +33,14 @@ impl LogicalPredicateAdapter<'_> {
         &self,
         expression: &Expr,
         kind: BooleanTestKind,
-    ) -> Option<LogicalPredicatePlan<'static>> {
+    ) -> Option<RuntimePruningPredicate<'static>> {
         let column = self.column(expression)?;
         if self.source_schema.field(column).data_type() != &DataType::Boolean {
             return None;
         }
-        Some(LogicalPredicatePlan::complete(
-            RuntimePruningPredicate::BooleanTest {
-                kind,
-                value: RuntimePredicateScalar::Column(column),
-            },
-        ))
+        Some(RuntimePruningPredicate::BooleanTest {
+            kind,
+            value: RuntimePredicateScalar::Column(column),
+        })
     }
 }

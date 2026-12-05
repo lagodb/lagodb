@@ -187,19 +187,25 @@ impl TableProvider for ParallelTableProvider {
         };
         let Some(prepared) = prepared else {
             self.sources.mark_unsupported()?;
-            return Ok(Arc::new(ParallelTableScanExec::unsupported(
-                self.scan,
-                schema,
-                self.maximum_batch_rows,
-            )));
+            return Ok(Arc::new(
+                ParallelTableScanExec::unsupported(
+                    self.scan,
+                    schema,
+                    self.maximum_batch_rows,
+                )
+                .with_pushed_filters(filters.explain().clone()),
+            ));
         };
         let work_count = prepared.work_count();
         self.sources.install(self.scan, prepared)?;
-        Ok(Arc::new(ParallelTableScanExec::leader(
-            self.scan,
-            schema,
-            self.maximum_batch_rows,
-            work_count,
-        )))
+        Ok(Arc::new(
+            ParallelTableScanExec::leader(
+                self.scan,
+                schema,
+                self.maximum_batch_rows,
+                work_count,
+            )
+            .with_pushed_filters(filters.explain().clone()),
+        ))
     }
 }

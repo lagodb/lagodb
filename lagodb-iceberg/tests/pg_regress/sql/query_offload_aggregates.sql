@@ -727,7 +727,7 @@ WHERE id > 100;
 
 -- The exact filter contains both conjuncts, while Iceberg receives only the
 -- independently safe integer conjunct. VERBOSE also locks the shared
--- `Filter` / `Pushed Filter Conservative` EXPLAIN vocabulary.
+-- `Filter` / `Pushed Filter` EXPLAIN vocabulary.
 SET lagodb.query_offload_mode = 'force';
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT group_i4, count(*) AS rows

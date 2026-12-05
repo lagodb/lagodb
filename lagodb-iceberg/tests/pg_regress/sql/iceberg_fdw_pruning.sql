@@ -81,7 +81,7 @@ CROSS JOIN LATERAL pg_temp.partition_query_json(
      SELECT count(*) FROM iceberg_fdw_pruning.source WHERE ' || predicate) AS explained(plan)
 CROSS JOIN LATERAL jsonb_path_query_first(plan,
     '$[0].Plan.** ? (@."Node Type" == "Table Scan" || @."Node Type" == "Foreign Scan")') AS selected(scan)
-CROSS JOIN LATERAL concat_ws(' ', scan->>'Pushed Filter Exact', scan->>'Pushed Filter Conservative',
+CROSS JOIN LATERAL concat_ws(' ', scan->>'Pushed Filter',
                                 scan #>> '{LagoDB Pushdown,Pushed Filter Exact}',
                                 scan #>> '{LagoDB Pushdown,Pushed Filter Conservative}') AS filters(pushed);
 

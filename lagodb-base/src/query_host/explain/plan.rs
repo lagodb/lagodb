@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString};
 
 use lagodb_core::expr::ColumnRef;
-use lagodb_core::expr::explain::{FILTER, PUSHED_FILTER, PUSHED_FILTER_CONSERVATIVE};
+use lagodb_core::expr::explain::{FILTER, PUSHED_FILTER};
 use lagodb_core::query_contract::{ScanCost, ScanId, TableScanRouteKind};
 use lagodb_query::datafusion::{
     ExecutionMetricsSnapshot, ScanExecutionMetricsSnapshot,
@@ -404,14 +404,14 @@ impl<'a> QueryExplainPlan<'a> {
                 FILTER.to_str().expect("static EXPLAIN label is UTF-8"),
                 filter.exact.to_string_lossy(),
             ));
+            // These conjuncts only price pruning at planning time. DataFusion
+            // negotiates how the provider evaluates each one when it plans the
+            // scan, and its scan operator reports that decision.
             if let Some(pushed) = &filter.pushed {
-                let label = if self.options.verbose {
-                    PUSHED_FILTER_CONSERVATIVE
-                } else {
-                    PUSHED_FILTER
-                };
                 properties.push(PlanExplainNode::property(
-                    label.to_str().expect("static EXPLAIN label is UTF-8"),
+                    PUSHED_FILTER
+                        .to_str()
+                        .expect("static EXPLAIN label is UTF-8"),
                     pushed.to_string_lossy(),
                 ));
             }

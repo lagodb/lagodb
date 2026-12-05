@@ -243,9 +243,10 @@ impl DisplayAs for ExternalTableScanExec {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 write!(
                     formatter,
-                    "ExternalTableScanExec: scan={}, runtime_filters={}",
+                    "ExternalTableScanExec: scan={}, runtime_filters={}{}",
                     self.scan.index(),
                     self.runtime_filters.len(),
+                    self.static_filters.explain(),
                 )
             }
             DisplayFormatType::TreeRender => formatter.write_str("ExternalTableScan"),

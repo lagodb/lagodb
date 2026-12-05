@@ -1,5 +1,7 @@
 //! Logical-plan predicate lowering at the `TableProvider` boundary.
 
+use std::borrow::Cow;
+
 use arrow_schema::Schema;
 use datafusion::common::ScalarValue;
 use datafusion::functions::math::nans::IsNanFunc;
@@ -14,30 +16,35 @@ use super::DataFusionPredicateScalar;
 
 /// One logical lowering decision. `complete` records whether the provider
 /// predicate represents the entire DataFusion expression rather than only a
-/// safe superset used for pruning.
+/// safe superset used for pruning. `source` is the DataFusion expression the
+/// provider predicate was lowered from: the whole expression when complete,
+/// otherwise only the conjuncts that survived lowering.
 pub(in crate::datafusion::table_scan) struct LogicalPredicatePlan<'expr> {
     predicate: RuntimePruningPredicate<'expr>,
+    source: Cow<'expr, Expr>,
     complete: bool,
 }
 
 impl<'expr> LogicalPredicatePlan<'expr> {
-    pub(super) fn complete(predicate: RuntimePruningPredicate<'expr>) -> Self {
+    const fn complete(
+        predicate: RuntimePruningPredicate<'expr>,
+        source: &'expr Expr,
+    ) -> Self {
         Self {
             predicate,
+            source: Cow::Borrowed(source),
             complete: true,
         }
+    }
+
+    pub(in crate::datafusion::table_scan) fn source(&self) -> &Expr {
+        &self.source
     }
 
     pub(in crate::datafusion::table_scan) const fn predicate(
         &self,
     ) -> &RuntimePruningPredicate<'expr> {
         &self.predicate
-    }
-
-    pub(in crate::datafusion::table_scan) fn into_predicate(
-        self,
-    ) -> RuntimePruningPredicate<'expr> {
-        self.predicate
     }
 
     pub(in crate::datafusion::table_scan) const fn is_complete(&self) -> bool {
@@ -62,10 +69,36 @@ impl<'a> LogicalPredicateAdapter<'a> {
         &self,
         expression: &'expr Expr,
     ) -> Option<LogicalPredicatePlan<'expr>> {
+        if let Expr::BinaryExpr(binary) = expression {
+            match binary.op {
+                Operator::And => {
+                    return Self::combine_and(
+                        expression,
+                        self.lower(&binary.left),
+                        self.lower(&binary.right),
+                    );
+                }
+                Operator::Or => {
+                    return Self::combine_or(
+                        expression,
+                        self.lower(&binary.left),
+                        self.lower(&binary.right),
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.predicate(expression)
+            .map(|predicate| LogicalPredicatePlan::complete(predicate, expression))
+    }
+
+    /// Lowers one expression that is not an AND or OR, entirely or not at all.
+    fn predicate<'expr>(
+        &self,
+        expression: &'expr Expr,
+    ) -> Option<RuntimePruningPredicate<'expr>> {
         match expression {
-            Expr::Column(_) => self
-                .boolean_column(expression, true)
-                .map(LogicalPredicatePlan::complete),
+            Expr::Column(_) => self.boolean_column(expression, true),
             Expr::IsTrue(value) => self.boolean_test(value, BooleanTestKind::IsTrue),
             Expr::IsNotTrue(value) => {
                 self.boolean_test(value, BooleanTestKind::IsNotTrue)
@@ -82,46 +115,28 @@ impl<'a> LogicalPredicateAdapter<'a> {
             Expr::IsNotUnknown(value) => {
                 self.boolean_test(value, BooleanTestKind::IsNotUnknown)
             }
-            Expr::BinaryExpr(binary) => match binary.op {
-                Operator::And => Self::combine_and(
-                    self.lower(&binary.left),
-                    self.lower(&binary.right),
-                ),
-                Operator::Or => Self::combine_or(
-                    self.lower(&binary.left),
-                    self.lower(&binary.right),
-                ),
-                operator => self
-                    .comparison(&binary.left, operator, &binary.right)
-                    .map(LogicalPredicatePlan::complete),
-            },
-            Expr::Literal(value, _) => {
-                Self::boolean_literal(value).map(LogicalPredicatePlan::complete)
+            Expr::BinaryExpr(binary) => {
+                self.comparison(&binary.left, binary.op, &binary.right)
             }
+            Expr::Literal(value, _) => Self::boolean_literal(value),
             Expr::IsNull(value) => self
                 .column(value)
                 .map(RuntimePredicateScalar::Column)
-                .map(RuntimePruningPredicate::IsNull)
-                .map(LogicalPredicatePlan::complete),
+                .map(RuntimePruningPredicate::IsNull),
             Expr::IsNotNull(value) => self
                 .column(value)
                 .map(RuntimePredicateScalar::Column)
-                .map(RuntimePruningPredicate::IsNotNull)
-                .map(LogicalPredicatePlan::complete),
-            Expr::Not(value) => self
-                .negated_unary(value)
-                .map(LogicalPredicatePlan::complete),
+                .map(RuntimePruningPredicate::IsNotNull),
+            Expr::Not(value) => self.negated_unary(value),
             Expr::ScalarFunction(function)
                 if function.func.inner().is::<IsNanFunc>() =>
             {
                 self.nan_test(&function.args, false)
-                    .map(LogicalPredicatePlan::complete)
             }
             Expr::ScalarFunction(function)
                 if function.func.inner().is::<StartsWithFunc>() =>
             {
                 self.starts_with(&function.args)
-                    .map(LogicalPredicatePlan::complete)
             }
             _ => None,
         }
@@ -161,33 +176,69 @@ impl<'a> LogicalPredicateAdapter<'a> {
     }
 
     fn combine_and<'expr>(
+        expression: &'expr Expr,
         left: Option<LogicalPredicatePlan<'expr>>,
         right: Option<LogicalPredicatePlan<'expr>>,
     ) -> Option<LogicalPredicatePlan<'expr>> {
         match (left, right) {
-            (Some(left), Some(right)) => Some(LogicalPredicatePlan {
-                predicate: left.predicate.and(right.predicate),
-                complete: left.complete && right.complete,
-            }),
+            (Some(left), Some(right)) => Some(Self::combine(
+                expression,
+                left,
+                right,
+                Expr::and,
+                RuntimePruningPredicate::and,
+            )),
             (Some(plan), None) | (None, Some(plan)) => Some(LogicalPredicatePlan {
-                predicate: plan.predicate,
                 complete: false,
+                ..plan
             }),
             (None, None) => None,
         }
     }
 
     fn combine_or<'expr>(
+        expression: &'expr Expr,
         left: Option<LogicalPredicatePlan<'expr>>,
         right: Option<LogicalPredicatePlan<'expr>>,
     ) -> Option<LogicalPredicatePlan<'expr>> {
         let (Some(left), Some(right)) = (left, right) else {
             return None;
         };
-        Some(LogicalPredicatePlan {
-            predicate: left.predicate.or(right.predicate),
-            complete: left.complete && right.complete,
-        })
+        Some(Self::combine(
+            expression,
+            left,
+            right,
+            Expr::or,
+            RuntimePruningPredicate::or,
+        ))
+    }
+
+    /// Joins two lowered children of `expression`. A complete result lowers
+    /// all of `expression`; otherwise its source is rebuilt from the
+    /// children's surviving conjuncts.
+    fn combine<'expr>(
+        expression: &'expr Expr,
+        left: LogicalPredicatePlan<'expr>,
+        right: LogicalPredicatePlan<'expr>,
+        source: fn(Expr, Expr) -> Expr,
+        predicate: fn(
+            RuntimePruningPredicate<'expr>,
+            RuntimePruningPredicate<'expr>,
+        ) -> RuntimePruningPredicate<'expr>,
+    ) -> LogicalPredicatePlan<'expr> {
+        let complete = left.complete && right.complete;
+        LogicalPredicatePlan {
+            predicate: predicate(left.predicate, right.predicate),
+            source: if complete {
+                Cow::Borrowed(expression)
+            } else {
+                Cow::Owned(source(
+                    left.source.into_owned(),
+                    right.source.into_owned(),
+                ))
+            },
+            complete,
+        }
     }
 
     fn comparison<'expr>(
@@ -208,9 +259,7 @@ impl<'a> LogicalPredicateAdapter<'a> {
                 return None;
             };
             let kind = DataFusionPredicateScalar::boolean_test(operator, literal)?;
-            return self
-                .boolean_test(column, kind)
-                .map(LogicalPredicatePlan::into_predicate);
+            return self.boolean_test(column, kind);
         }
         if matches!(operator, Operator::Eq | Operator::Gt)
             && let (Some(left_column), Some(right_column)) =

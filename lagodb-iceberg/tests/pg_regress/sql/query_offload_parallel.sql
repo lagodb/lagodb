@@ -333,6 +333,38 @@ FROM query_offload_parallel_left AS l
 JOIN query_offload_parallel_small AS s ON l.key = s.key
 WHERE s.id % 2 = 0;
 
+-- Each scan operator shows how its provider takes the scan's filters:
+-- pushed_exact conjuncts only the provider evaluates, pushed_conservative
+-- ones DataFusion evaluates again. A conjunct lowered only in part shows just
+-- the part the provider received. The parallel scan sends the same text to
+-- its workers, so every instance reports it. No conjunct prunes a file, so
+-- both source work groups remain for the parallel run.
+SET max_parallel_workers_per_gather = 0;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_analyze_text($$
+SELECT key, count(*)
+FROM query_offload_parallel_left
+WHERE id >= 1 AND ((key >= 1 AND label LIKE '%-12') OR key <= 0)
+GROUP BY key
+$$, verbose_plan => true, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|TableScanExec:';
+
+SET max_parallel_workers_per_gather = 2;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_analyze_text($$
+SELECT key, count(*)
+FROM query_offload_parallel_left
+WHERE id >= 1 AND ((key >= 1 AND label LIKE '%-12') OR key <= 0)
+GROUP BY key
+$$, verbose_plan => true, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|TableScanExec:';
+
+SELECT key, count(*) AS rows
+FROM query_offload_parallel_left
+WHERE id >= 1 AND ((key >= 1 AND label LIKE '%-12') OR key <= 0)
+GROUP BY key
+ORDER BY key;
+
 DROP TABLE query_offload_parallel_small;
 DROP TABLE query_offload_parallel_right;
 DROP TABLE query_offload_parallel_left;

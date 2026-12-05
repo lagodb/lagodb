@@ -6,12 +6,14 @@ use pgrx::pg_sys;
 
 /// Shared EXPLAIN vocabulary for the exact executor predicate.
 pub const FILTER: &CStr = c"Filter";
-/// Shared EXPLAIN vocabulary for a pushed predicate in non-verbose output.
+/// Shared EXPLAIN vocabulary for a pushed predicate without its evaluation
+/// contract: non-verbose output, or a query-offload scan whose execution
+/// engine reports the contract itself.
 pub const PUSHED_FILTER: &CStr = c"Pushed Filter";
 /// Shared EXPLAIN vocabulary for an exact pushed predicate.
 pub(crate) const PUSHED_FILTER_EXACT: &CStr = c"Pushed Filter Exact";
 /// Shared EXPLAIN vocabulary for a conservative pruning predicate.
-pub const PUSHED_FILTER_CONSERVATIVE: &CStr = c"Pushed Filter Conservative";
+pub(crate) const PUSHED_FILTER_CONSERVATIVE: &CStr = c"Pushed Filter Conservative";
 /// Shared EXPLAIN vocabulary for PostgreSQL executor recheck.
 pub(crate) const RECHECK: &CStr = c"Recheck";
 

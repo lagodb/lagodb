@@ -52,7 +52,7 @@ WHERE (id >= 2 AND lower(value_text) = 'alpha')
                      Scan ID: 0
                      Output: id, value_text
                      Filter: (((id >= 2) AND (lower(value_text) = 'alpha'::text)) OR ((id <= 1) AND (upper(value_text) = 'ALPHA'::text)))
-                     Pushed Filter Conservative: ((id >= 2) OR (id <= 1))
+                     Pushed Filter: ((id >= 2) OR (id <= 1))
 (15 rows)
 
 SELECT count(*) AS rows

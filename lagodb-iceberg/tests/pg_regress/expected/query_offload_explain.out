@@ -172,7 +172,7 @@ WHERE id = 1;
                      Estimated Bytes Read: 8192 bytes
                      Provider Startup Cost: 0.00
                      Filter: (id = 1)
-                     Pushed Filter Conservative: (id = 1)
+                     Pushed Filter: (id = 1)
 (17 rows)
 
 -- VERBOSE may expose stable runtime-binding slots, but never the IR's
@@ -530,7 +530,7 @@ EXPLAIN (VERBOSE, COSTS OFF) EXECUTE query_offload_explain_relabel('east');
                      Scan ID: 0
                      Output: label
                      Filter: (label = $1)
-                     Pushed Filter Conservative: (label = $1)
+                     Pushed Filter: (label = $1)
 (14 rows)
 
 EXECUTE query_offload_explain_relabel('east');
@@ -578,13 +578,13 @@ EXPLAIN (VERBOSE, COSTS OFF) EXECUTE query_offload_explain_scoped(2);
                            Scan ID: 0
                            Output: l.id
                            Filter: (id >= $1)
-                           Pushed Filter Conservative: (id >= $1)
+                           Pushed Filter: (id >= $1)
                      ->  Table Scan on public.query_offload_explain_left scoped
                            Access Method: iceberg
                            Scan ID: 1
                            Output: scoped.id
                            Filter: (id > $2)
-                           Pushed Filter Conservative: (id > $2)
+                           Pushed Filter: (id > $2)
 (24 rows)
 
 EXECUTE query_offload_explain_scoped(2);
@@ -611,8 +611,8 @@ SET enable_mergejoin = off;
 SET enable_material = off;
 SELECT (scan->>'Filter') LIKE '%id > 2%'
            AND (scan->>'Filter') NOT LIKE '%$%' AS scoped_filter,
-       (scan->>'Pushed Filter Conservative') LIKE '%id > 2%'
-           AND (scan->>'Pushed Filter Conservative') NOT LIKE '%$%' AS scoped_pruning,
+       (scan->>'Pushed Filter') LIKE '%id > 2%'
+           AND (scan->>'Pushed Filter') NOT LIKE '%$%' AS scoped_pruning,
        (jsonb_path_query_first(plan,
            '$[0].Plan.** ? (@."Custom Plan Provider" == "LagoDB Query Offload")')
            ->>'Actual Loops')::int > 1 AS rescanned,

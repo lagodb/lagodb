@@ -315,7 +315,7 @@ ORDER BY value_i4 NULLS LAST;
                            Scan ID: 0
                            Output: id, value_i4, value_text
                            Filter: (id <= 4) AND (lower(value_text) = 'alpha'::text)
-                           Pushed Filter Conservative: (id <= 4)
+                           Pushed Filter: (id <= 4)
 (17 rows)
 
 SELECT DISTINCT value_i4

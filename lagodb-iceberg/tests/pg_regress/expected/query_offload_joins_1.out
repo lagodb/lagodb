@@ -116,7 +116,7 @@ ORDER BY left_id, right_id;
                            Scan ID: 0
                            Output: l.id, l.key_i4, l.key_i8, l.measure
                            Filter: (id >= 2)
-                           Pushed Filter Conservative: (id >= 2)
+                           Pushed Filter: (id >= 2)
                      ->  Table Scan on public.query_offload_join_right r
                            Access Method: iceberg
                            Scan ID: 1

@@ -27,6 +27,7 @@ use crate::datafusion::pg_arithmetic::{
     PgArithmeticOperator, PgIntegerArithmeticUdf,
 };
 use crate::datafusion::table_scan::RuntimeFilterSet;
+use crate::datafusion::table_scan::static_filters::PushedFilterExplain;
 use crate::datafusion::{real_sum, udaf_by_name};
 use crate::plan::NullSensitiveAntiMode;
 use lagodb_core::query_contract::ScanId;
@@ -63,6 +64,11 @@ struct ParallelScanProto {
     maximum_batch_rows: u64,
     #[prost(message, repeated, tag = "5")]
     runtime_filters: Vec<protobuf::PhysicalExprNode>,
+    /// EXPLAIN text only: the leader planned and negotiated these filters.
+    #[prost(string, repeated, tag = "6")]
+    pushed_exact: Vec<String>,
+    #[prost(string, repeated, tag = "7")]
+    pushed_conservative: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -134,6 +140,8 @@ impl ParallelScanProto {
                 .collect(),
             maximum_batch_rows: scan.maximum_batch_rows(),
             runtime_filters,
+            pushed_exact: scan.pushed_filters().exact().to_vec(),
+            pushed_conservative: scan.pushed_filters().conservative().to_vec(),
         })
     }
 }
@@ -252,6 +260,10 @@ impl LagoPhysicalCodec {
             Arc::new(
                 plan.with_runtime_filters(RuntimeFilterSet::from_expressions(
                     runtime_filters,
+                ))
+                .with_pushed_filters(PushedFilterExplain::new(
+                    proto.pushed_exact,
+                    proto.pushed_conservative,
                 )),
             ) as Arc<dyn ExecutionPlan>
         })

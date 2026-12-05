@@ -252,8 +252,8 @@ SET enable_mergejoin = off;
 SET enable_material = off;
 SELECT (scan->>'Filter') LIKE '%id > 2%'
            AND (scan->>'Filter') NOT LIKE '%$%' AS scoped_filter,
-       (scan->>'Pushed Filter Conservative') LIKE '%id > 2%'
-           AND (scan->>'Pushed Filter Conservative') NOT LIKE '%$%' AS scoped_pruning,
+       (scan->>'Pushed Filter') LIKE '%id > 2%'
+           AND (scan->>'Pushed Filter') NOT LIKE '%$%' AS scoped_pruning,
        (jsonb_path_query_first(plan,
            '$[0].Plan.** ? (@."Custom Plan Provider" == "LagoDB Query Offload")')
            ->>'Actual Loops')::int > 1 AS rescanned,

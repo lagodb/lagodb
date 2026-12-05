@@ -33,6 +33,7 @@ use super::host::ParallelWorkerHost;
 use super::scan_metrics::ParallelScanMetrics;
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
 use crate::datafusion::table_scan::RuntimeFilterSet;
+use crate::datafusion::table_scan::static_filters::PushedFilterExplain;
 use stream::ParallelTableScanStream;
 
 #[derive(Clone)]
@@ -46,6 +47,7 @@ pub(in crate::datafusion) struct ParallelTableScanExec {
     host: Option<Arc<dyn ParallelWorkerHost>>,
     supported: bool,
     runtime_filters: RuntimeFilterSet,
+    pushed_filters: PushedFilterExplain,
     properties: Arc<PlanProperties>,
     scan_metrics: Option<ParallelScanMetrics>,
 }
@@ -77,6 +79,7 @@ impl ParallelTableScanExec {
             host: None,
             supported: true,
             runtime_filters: RuntimeFilterSet::default(),
+            pushed_filters: PushedFilterExplain::default(),
             scan_metrics: None,
         }
     }
@@ -97,6 +100,7 @@ impl ParallelTableScanExec {
             host: None,
             supported: false,
             runtime_filters: RuntimeFilterSet::default(),
+            pushed_filters: PushedFilterExplain::default(),
             scan_metrics: None,
         }
     }
@@ -148,6 +152,7 @@ impl ParallelTableScanExec {
             host: None,
             supported: true,
             runtime_filters: RuntimeFilterSet::default(),
+            pushed_filters: PushedFilterExplain::default(),
             scan_metrics: None,
         })
     }
@@ -176,6 +181,18 @@ impl ParallelTableScanExec {
         self
     }
 
+    pub(super) const fn pushed_filters(&self) -> &PushedFilterExplain {
+        &self.pushed_filters
+    }
+
+    pub(super) fn with_pushed_filters(
+        mut self,
+        pushed_filters: PushedFilterExplain,
+    ) -> Self {
+        self.pushed_filters = pushed_filters;
+        self
+    }
+
     fn task_plan(
         &self,
         task: usize,
@@ -200,6 +217,7 @@ impl ParallelTableScanExec {
             host: self.host.as_ref().map(Arc::clone),
             supported: self.supported,
             runtime_filters: self.runtime_filters.clone(),
+            pushed_filters: self.pushed_filters.clone(),
             scan_metrics: self.scan_metrics.clone(),
         }))
     }
@@ -267,7 +285,7 @@ impl DisplayAs for ParallelTableScanExec {
         match display {
             DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
                 formatter,
-                "ParallelTableScanExec: scan={}, work_units={}, runtime_filters={}",
+                "ParallelTableScanExec: scan={}, work_units={}, runtime_filters={}{}",
                 self.scan.index(),
                 self.work_count as usize
                     + self
@@ -276,6 +294,7 @@ impl DisplayAs for ParallelTableScanExec {
                         .map(|assignment| assignment.len())
                         .sum::<usize>(),
                 self.runtime_filters.len(),
+                self.pushed_filters,
             ),
             DisplayFormatType::TreeRender => formatter.write_str("ParallelTableScan"),
         }
