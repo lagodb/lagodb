@@ -1,0 +1,523 @@
+//! The upper stages of one query level over its scan/join relation.
+//!
+//! PostgreSQL plans a query level's scan/join relation and then its upper
+//! relations in a fixed order (`grouping_planner`, `UpperRelationKind`):
+//! grouping with its HAVING filter, window functions with their run
+//! conditions, then DISTINCT. Every query level a relation tree reads is
+//! assembled here, in that order: the top level at each upper hook through
+//! that hook's stage, and a subquery in FROM, a CTE body or a set operation
+//! leaf through all of its stages. A stage reads only the stages below it:
+//!
+//! - Grouping is an Aggregate over the relation tree; a HAVING above
+//!   grouping sets reads the keys each set nulls, as the Aggregate emits
+//!   them.
+//! - Windows are one Window node over the grouped or relation rows, which
+//!   the engine splits by sort keys as DataFusion's `window_plan` does; their
+//!   run conditions filter above them.
+//! - DISTINCT is an Aggregate grouping by its targets over the stages below,
+//!   as DataFusion plans it (`ReplaceDistinctWithAggregate`).
+//!
+//! Each stage numbers its outputs after every output the tree has defined,
+//! so a stage that passes its input's outputs through, such as a Window over
+//! a CTE reference, emits disjoint ones. Each stage's row estimate is
+//! PostgreSQL's for its upper relation.
+
+use std::ffi::{c_int, c_void};
+use std::ptr;
+
+use lagodb_core::query_contract::OutputId;
+use lagodb_query::plan::{ExecutionExpr, ProjectExpr};
+use pgrx::pg_sys;
+
+use super::subquery::{DerivedEstimate, DerivedExit};
+use super::{PlannedRelationTree, RelationNode, RelationTreePlanner};
+use crate::query_host::planning::aggregate_stage::AggregateStageBuilder;
+use crate::query_host::planning::expression::{
+    ExpressionScope, OutputValue, PredicateDomain, QueryExpressionPlanner,
+};
+use crate::query_host::planning::query_shape::QueryShape;
+use crate::query_host::planning::upper_catalog::UpperOutputCatalog;
+use crate::query_host::planning::window_stage::WindowStageBuilder;
+
+/// The last upper stage a reader of a query level needs, in PostgreSQL's
+/// order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::query_host::planning) enum UpperStage {
+    /// Grouping and HAVING (`UPPERREL_GROUP_AGG`).
+    GroupAgg,
+    /// Window functions and their run conditions (`UPPERREL_WINDOW`).
+    Window,
+    /// DISTINCT (`UPPERREL_DISTINCT`).
+    Distinct,
+}
+
+impl UpperStage {
+    /// The stage PostgreSQL's upper relation `kind` ends with.
+    pub(in crate::query_host::planning) const fn for_upper_rel(
+        kind: pg_sys::UpperRelationKind::Type,
+    ) -> Option<Self> {
+        match kind {
+            pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG => Some(Self::GroupAgg),
+            pg_sys::UpperRelationKind::UPPERREL_WINDOW => Some(Self::Window),
+            pg_sys::UpperRelationKind::UPPERREL_DISTINCT => Some(Self::Distinct),
+            _ => None,
+        }
+    }
+
+    const fn upper_rel(self) -> pg_sys::UpperRelationKind::Type {
+        match self {
+            Self::GroupAgg => pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG,
+            Self::Window => pg_sys::UpperRelationKind::UPPERREL_WINDOW,
+            Self::Distinct => pg_sys::UpperRelationKind::UPPERREL_DISTINCT,
+        }
+    }
+
+    /// PostgreSQL's row estimate of `root`'s upper relation for this stage:
+    /// its cheapest path's, or, at the hook building the relation's paths,
+    /// its first path's.
+    unsafe fn rows(self, root: *mut pg_sys::PlannerInfo) -> Option<f64> {
+        let relation = unsafe {
+            pg_sys::fetch_upper_rel(root, self.upper_rel(), ptr::null_mut())
+        };
+        let path = unsafe { (*relation).cheapest_total_path };
+        let path = if path.is_null() {
+            let paths = unsafe { (*relation).pathlist };
+            if paths.is_null() {
+                return None;
+            }
+            unsafe { pg_sys::list_nth(paths, 0) }.cast::<pg_sys::Path>()
+        } else {
+            path
+        };
+        Some(unsafe { (*path).rows })
+    }
+}
+
+/// A query level's upper stages over its relation tree, and the values they
+/// compute for the expressions above them.
+struct UpperRelation {
+    node: RelationNode,
+    /// `None` when the level has no upper stage: its rows are its relation
+    /// tree's.
+    catalog: Option<UpperOutputCatalog>,
+    /// The aggregate outputs that are never NULL, such as `count(*)`.
+    non_null: Vec<OutputId>,
+}
+
+impl UpperRelation {
+    fn scalar_scope(&self, root: *mut pg_sys::PlannerInfo) -> ExpressionScope<'_> {
+        match &self.catalog {
+            Some(catalog) => catalog.scalar_scope(root),
+            None => ExpressionScope::scalar(root),
+        }
+    }
+}
+
+/// One value of the top-level CustomScan's tuple: a target subexpression
+/// the engine computes, over which PostgreSQL projects the path target.
+pub(in crate::query_host::planning) struct UpperSlot {
+    pub(in crate::query_host::planning) expression: *mut pg_sys::Expr,
+    pub(in crate::query_host::planning) value: ExecutionExpr,
+    pub(in crate::query_host::planning) nullable: bool,
+}
+
+/// The top level's stages through one hook's stage, with the slots of its
+/// CustomScan.
+pub(in crate::query_host::planning) struct PlannedUpperQuery {
+    pub(in crate::query_host::planning) tree: PlannedRelationTree,
+    pub(in crate::query_host::planning) slots: Vec<UpperSlot>,
+}
+
+impl RelationTreePlanner {
+    /// The top level of `root` through `last`, over its final scan/join
+    /// relation, emitting the slots `path_target` reads.
+    /// A target equal to a stage's value is one slot; any other target reads
+    /// the grouping expressions, Aggrefs, GroupingFuncs, WindowFuncs and
+    /// columns PostgreSQL projects it over (`set_customscan_references`),
+    /// each computed once.
+    pub(in crate::query_host::planning) unsafe fn build_upper_query(
+        root: *mut pg_sys::PlannerInfo,
+        last: UpperStage,
+        path_target: *mut pg_sys::PathTarget,
+    ) -> Option<PlannedUpperQuery> {
+        let scan_join_rel = unsafe { Self::find_final_relation(root) }?;
+        let (mut planner, input) =
+            unsafe { Self::for_upper_input(root, scan_join_rel) }?;
+        let targets = unsafe { Self::list_expressions((*path_target).exprs) };
+        let width = unsafe { (*path_target).width };
+        let upper = unsafe {
+            planner.build_upper_stages(root, input, last, &targets, width)
+        }?;
+        let scope = upper.scalar_scope(root);
+        let mut slots: Vec<UpperSlot> = Vec::new();
+        for &target in &targets {
+            let read = match &upper.catalog {
+                Some(catalog) => unsafe { catalog.reads(target) },
+                None => unsafe {
+                    Self::list_expressions(pg_sys::pull_var_clause(
+                        target.cast(),
+                        (pg_sys::PVC_INCLUDE_AGGREGATES
+                            | pg_sys::PVC_INCLUDE_WINDOWFUNCS
+                            | pg_sys::PVC_INCLUDE_PLACEHOLDERS)
+                            as c_int,
+                    ))
+                },
+            };
+            for expression in read {
+                if slots.iter().any(|slot| unsafe {
+                    pg_sys::equal(
+                        slot.expression.cast::<c_void>(),
+                        expression.cast::<c_void>(),
+                    )
+                }) {
+                    continue;
+                }
+                let value =
+                    unsafe { planner.expressions.lower(expression.cast(), scope) }
+                        .ok()?;
+                let nullable = !matches!(
+                    value,
+                    ExecutionExpr::Output(output) | ExecutionExpr::DecimalOutput { output, .. }
+                        if upper.non_null.contains(&output)
+                );
+                slots.push(UpperSlot {
+                    expression,
+                    value,
+                    nullable,
+                });
+            }
+        }
+        if slots.is_empty() {
+            return None;
+        }
+        Some(PlannedUpperQuery {
+            tree: planner.finish(upper.node)?,
+            slots,
+        })
+    }
+
+    /// The query of `subroot` read as a derived relation by `targets`, its
+    /// target list entries by column number: every upper stage it has over
+    /// its relation tree, then the exit `exit` calls for, with the output
+    /// each column reads.
+    pub(super) unsafe fn build_upper_relation(
+        &mut self,
+        subroot: *mut pg_sys::PlannerInfo,
+        targets: &[(pg_sys::AttrNumber, *mut pg_sys::Expr)],
+        exit: DerivedExit,
+        estimate: DerivedEstimate,
+        allow_mark: bool,
+    ) -> Option<(RelationNode, Vec<(pg_sys::AttrNumber, OutputValue)>)> {
+        let input = unsafe { self.build_scope_subtree(subroot, None, allow_mark) }?;
+        let reads = targets
+            .iter()
+            .map(|&(_, target)| target)
+            .collect::<Vec<_>>();
+        let upper = unsafe {
+            self.build_upper_stages(
+                subroot,
+                input,
+                UpperStage::Distinct,
+                &reads,
+                estimate.width,
+            )
+        }?;
+        let scope = upper.scalar_scope(subroot);
+        // Every output below the exit is known now: new outputs follow them.
+        // Without a forced exit, the exit forwards each output read directly
+        // once, beside the computed values.
+        let mut outputs = Vec::with_capacity(targets.len());
+        let mut forwarded: Vec<ProjectExpr> = Vec::new();
+        let mut computed = Vec::new();
+        for &(attno, target) in targets {
+            let value =
+                unsafe { self.expressions.lower_column_value(target, scope) }.ok()?;
+            let direct = match &value {
+                // A target equal to an output up to its type label.
+                ExecutionExpr::Output(output)
+                | ExecutionExpr::DecimalOutput { output, .. } => upper
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.output_value(*output)),
+                _ => None,
+            };
+            let Some(direct) = direct else {
+                let value_type = QueryExpressionPlanner::expr_type(target);
+                let execution_type = self
+                    .expressions
+                    .execution_type(&value, scope)
+                    .unwrap_or(value_type);
+                let output = self.allocate_output();
+                computed.push(ProjectExpr::new(value, value_type, output, true));
+                outputs.push((
+                    attno,
+                    OutputValue::new(output, value_type, execution_type),
+                ));
+                continue;
+            };
+            let (value_type, execution_type) =
+                (direct.value_type(), direct.execution_type());
+            let forward = ExecutionExpr::Output(direct.output());
+            if exit == DerivedExit::Always {
+                let output = self.allocate_output();
+                computed.push(ProjectExpr::new(forward, value_type, output, true));
+                outputs.push((
+                    attno,
+                    OutputValue::new(output, value_type, execution_type),
+                ));
+                continue;
+            }
+            if !forwarded
+                .iter()
+                .any(|expression| expression.output() == direct.output())
+            {
+                forwarded.push(ProjectExpr::new(
+                    forward,
+                    value_type,
+                    direct.output(),
+                    true,
+                ));
+            }
+            outputs.push((
+                attno,
+                OutputValue::new(direct.output(), value_type, execution_type),
+            ));
+        }
+        // A level without stages reads its relation's columns, which only an
+        // exit names as outputs.
+        let needs_exit = exit == DerivedExit::Always
+            || !computed.is_empty()
+            || upper.catalog.is_none();
+        let node = if needs_exit {
+            forwarded.append(&mut computed);
+            RelationNode::Project {
+                input: Box::new(upper.node),
+                expressions: forwarded.into_boxed_slice(),
+                estimated_width: estimate.width,
+            }
+        } else {
+            upper.node
+        };
+        Some((node, outputs))
+    }
+
+    /// The upper stages of `root`'s query level through `last` over
+    /// `input`, its relation tree, computing what `reads` read above them.
+    /// `width` is PostgreSQL's estimate of the level's rows.
+    unsafe fn build_upper_stages(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        input: RelationNode,
+        last: UpperStage,
+        reads: &[*mut pg_sys::Expr],
+        width: i32,
+    ) -> Option<UpperRelation> {
+        let parse = unsafe { &*(*root).parse };
+        let shape = unsafe { QueryShape::of_level(&*root) };
+        let windows = last >= UpperStage::Window && parse.hasWindowFuncs;
+        let distinct =
+            last == UpperStage::Distinct && !parse.distinctClause.is_null();
+        // A DISTINCT compares every target it names, read above or not.
+        let mut reads = reads.to_vec();
+        if distinct {
+            reads.extend(
+                unsafe { Self::output_targets(parse.targetList) }
+                    .map(|(_, target)| target),
+            );
+        }
+        let mut upper = UpperRelation {
+            node: input,
+            catalog: None,
+            non_null: Vec::new(),
+        };
+        if shape.groups() {
+            let mut referenced = reads.clone();
+            if windows {
+                referenced
+                    .extend(unsafe { WindowStageBuilder::key_expressions(root) });
+                referenced
+                    .extend(unsafe { WindowStageBuilder::run_conditions(root) });
+            }
+            upper = unsafe { self.build_grouping_stage(root, upper, &referenced) }?;
+        }
+        if windows {
+            upper = unsafe { self.build_window_stage(root, upper, &reads, width) }?;
+        }
+        if distinct {
+            upper = unsafe { self.build_distinct_stage(root, upper) }?;
+        }
+        Some(upper)
+    }
+
+    /// The Aggregate of the level's GROUP BY over `input`, with the Aggrefs
+    /// `reads` and its HAVING read, and the HAVING filter above it, over the
+    /// scalar InitPlans the HAVING alone reads that the tree computes
+    /// (`init_plan`).
+    unsafe fn build_grouping_stage(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        input: UpperRelation,
+        reads: &[*mut pg_sys::Expr],
+    ) -> Option<UpperRelation> {
+        let having_qual = unsafe { (*(*root).parse).havingQual };
+        let groups = unsafe {
+            AggregateStageBuilder::estimate_query_groups(
+                root,
+                input.node.estimated_rows(),
+            )
+        };
+        let init_plans = unsafe { self.build_having_init_plans(root) }?;
+        let first_output = self.next_output;
+        let mut stage =
+            AggregateStageBuilder::new(root, &mut self.expressions, first_output);
+        unsafe { stage.add_query_groups() }?;
+        let mut joined = Vec::with_capacity(init_plans.len());
+        for plan in init_plans {
+            stage.add_scalar(plan.parameter, plan.value);
+            joined.push((plan.plan_id, plan.node));
+        }
+        for &expression in reads {
+            unsafe { stage.add_referenced_aggregates(expression.cast()) }?;
+        }
+        let having = if having_qual.is_null() {
+            None
+        } else {
+            Some(unsafe { stage.lower_having(having_qual) }?)
+        };
+        let catalog = stage.catalog();
+        self.next_output = first_output + stage.output_count();
+        let parts = stage.into_parts()?;
+        let non_null = parts.non_null_outputs().collect();
+        let mut node = RelationNode::aggregate(input.node, parts, groups);
+        if let Some(predicate) = having {
+            let estimated_rows = unsafe { UpperStage::GroupAgg.rows(root) }?;
+            let role = self.role;
+            self.init_plans
+                .extend(joined.iter().map(|&(plan_id, _)| (plan_id, role)));
+            node = RelationNode::Having {
+                input: Box::new(Self::join_init_plans(
+                    node,
+                    joined.into_iter().map(|(_, plan)| plan),
+                )),
+                predicate,
+                estimated_rows,
+            };
+        }
+        Some(UpperRelation {
+            node,
+            catalog: Some(catalog),
+            non_null,
+        })
+    }
+
+    /// The Window over `input` computing the WindowFuncs `reads` and the run
+    /// conditions read, and the run conditions above it.
+    unsafe fn build_window_stage(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        input: UpperRelation,
+        reads: &[*mut pg_sys::Expr],
+        width: i32,
+    ) -> Option<UpperRelation> {
+        let first_output = self.next_output;
+        let mut windows =
+            WindowStageBuilder::new(root, input.catalog.as_ref(), first_output);
+        for &expression in reads {
+            unsafe {
+                windows
+                    .add_referenced_windows(&mut self.expressions, expression.cast())
+            }?;
+        }
+        let run_conditions =
+            unsafe { windows.add_run_conditions(&mut self.expressions) }?;
+        self.next_output = first_output + windows.output_count();
+        let (calls, entries) = windows.into_parts();
+        let catalog = UpperOutputCatalog::over(entries, input.catalog);
+        let mut node = input.node;
+        if !calls.is_empty() {
+            let scope = catalog.predicate_scope(root, PredicateDomain::Exact);
+            let mut conditions = Vec::with_capacity(run_conditions.len());
+            for condition in run_conditions {
+                conditions.push(
+                    unsafe { self.expressions.lower(condition.cast(), scope) }
+                        .ok()?,
+                );
+            }
+            let rows = node.estimated_rows();
+            node = RelationNode::Window {
+                input: Box::new(node),
+                calls,
+                estimated_rows: rows,
+                estimated_width: width,
+            };
+            if !conditions.is_empty() {
+                node = RelationNode::Filter {
+                    input: Box::new(node),
+                    predicates: conditions,
+                    estimated_rows: unsafe { UpperStage::Window.rows(root) }?,
+                };
+            }
+        }
+        Some(UpperRelation {
+            node,
+            catalog: Some(catalog),
+            non_null: input.non_null,
+        })
+    }
+
+    /// The Aggregate grouping by the level's DISTINCT targets over `input`.
+    /// Above it only those targets are read.
+    unsafe fn build_distinct_stage(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        input: UpperRelation,
+    ) -> Option<UpperRelation> {
+        let rows = unsafe { UpperStage::Distinct.rows(root) }?;
+        let first_output = self.next_output;
+        let mut stage = match &input.catalog {
+            Some(catalog) => AggregateStageBuilder::over(
+                root,
+                &mut self.expressions,
+                catalog,
+                first_output,
+            ),
+            None => {
+                AggregateStageBuilder::new(root, &mut self.expressions, first_output)
+            }
+        };
+        unsafe { stage.add_distinct_groups() }?;
+        let catalog = stage.catalog();
+        self.next_output = first_output + stage.output_count();
+        let parts = stage.into_parts()?;
+        Some(UpperRelation {
+            node: RelationNode::aggregate(input.node, parts, rows),
+            catalog: Some(catalog),
+            non_null: Vec::new(),
+        })
+    }
+
+    /// The output columns of a query, its non-junk targets in order, each
+    /// with its column number and expression.
+    ///
+    /// # Safety
+    ///
+    /// `target_list` must be a live target list that outlives the iterator.
+    pub(super) unsafe fn output_targets(
+        target_list: *mut pg_sys::List,
+    ) -> impl Iterator<Item = (pg_sys::AttrNumber, *mut pg_sys::Expr)> {
+        (0..unsafe { pg_sys::list_length(target_list) }).filter_map(move |index| {
+            let target = unsafe {
+                &*pg_sys::list_nth(target_list, index).cast::<pg_sys::TargetEntry>()
+            };
+            (!target.resjunk).then_some((target.resno, target.expr))
+        })
+    }
+
+    pub(super) unsafe fn list_expressions(
+        list: *mut pg_sys::List,
+    ) -> Vec<*mut pg_sys::Expr> {
+        (0..unsafe { pg_sys::list_length(list) })
+            .map(|index| unsafe { pg_sys::list_nth(list, index) }.cast())
+            .collect()
+    }
+}

@@ -456,6 +456,39 @@ ORDER BY value_bool, value_date;
             |            |    2
 (5 rows)
 
+-- A time key groups on the engine's time values, as DISTINCT does; the two
+-- NULL times form one group.
+EXPLAIN (COSTS OFF)
+SELECT value_time, count(*) AS rows
+FROM query_offload_aggregate_basic
+GROUP BY value_time
+ORDER BY value_time;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: value_time
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Group Key: value_time
+               Aggregates: COUNT(*)
+               ->  Table Scan on query_offload_aggregate_basic
+                     Access Method: iceberg
+(9 rows)
+
+SELECT value_time, count(*) AS rows
+FROM query_offload_aggregate_basic
+GROUP BY value_time
+ORDER BY value_time;
+ value_time | rows 
+------------+------
+ 09:00:00   |    1
+ 10:00:00   |    1
+ 11:00:00   |    1
+ 12:00:00   |    1
+            |    2
+(5 rows)
+
 -- extract(year from date) groups on the engine's integer year; the output
 -- converts it to NUMERIC.
 EXPLAIN (COSTS OFF)

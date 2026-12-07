@@ -17,11 +17,28 @@ use pgrx::pg_sys;
 
 use crate::query_host::error::QueryHostError;
 
+/// What happens to PostgreSQL's InitPlans when `PlanCustomPath` turns the
+/// path into its CustomScan: the plans the CustomScan computes for every
+/// reader are dropped (`AbsorbedInitPlans`), and those PostgreSQL still
+/// computes for the levels it omits join its level's (`PostgresInitPlans`).
+#[derive(Clone, Copy)]
+pub(super) struct InitPlanHandoff<'a> {
+    /// PostgreSQL's plan ids of the InitPlans the CustomScan replaces.
+    pub(super) absorbed: &'a [i32],
+    /// The InitPlans of omitted levels that move to the CustomScan's level.
+    pub(super) adopted: &'a [*mut pg_sys::SubPlan],
+}
+
 /// Decoded wrapper carried between path creation and `PlanCustomPath`.
 pub(super) struct QueryPathPrivate<'plan> {
     selected_plan: &'plan pg_sys::List,
     runtime_exprs: Box<[*mut pg_sys::Expr]>,
     scan_target_exprs: Box<[*mut pg_sys::Expr]>,
+    /// PostgreSQL's plan ids of the InitPlans the CustomScan replaces.
+    absorbed_init_plans: Box<[i32]>,
+    /// The InitPlans of omitted levels that move to the CustomScan's level
+    /// (`PostgresInitPlans`).
+    postgres_init_plans: Box<[*mut pg_sys::SubPlan]>,
 }
 
 impl<'plan> QueryPathPrivate<'plan> {
@@ -39,6 +56,7 @@ impl<'plan> QueryPathPrivate<'plan> {
         scans: &[PlannedTableScan<'_>],
         runtime_exprs: &[*mut pg_sys::Expr],
         scan_target_exprs: &[*mut pg_sys::Expr],
+        init_plans: InitPlanHandoff<'_>,
     ) -> Result<*mut pg_sys::List, QueryHostError> {
         if runtime_exprs.len() != query.runtime_values().len() {
             return Err(QueryHostError::invalid_plan(
@@ -62,6 +80,16 @@ impl<'plan> QueryPathPrivate<'plan> {
                 writer.append_list(expr_list(runtime_exprs.iter().copied()));
                 writer.append_list(expr_list(scan_target_exprs.iter().copied()));
             }
+            writer.append_count(init_plans.absorbed.len());
+            for &plan_id in init_plans.absorbed {
+                writer.append_i32(plan_id);
+            }
+            // SAFETY: the planner owns the SubPlans for the whole statement.
+            unsafe {
+                writer.append_list(expr_list(
+                    init_plans.adopted.iter().map(|&subplan| subplan.cast()),
+                ));
+            }
             Ok::<_, PlanDataError>(())
         })
         .map_err(QueryHostError::invalid_plan)
@@ -77,10 +105,22 @@ impl<'plan> QueryPathPrivate<'plan> {
             let selected_plan = reader.read_encoded_list()?;
             // SAFETY: the nested list belongs to `list` for all of `'plan`.
             let selected_plan: &'plan pg_sys::List = unsafe { &*selected_plan };
+            let runtime_exprs = Self::read_expressions(reader)?;
+            let scan_target_exprs = Self::read_expressions(reader)?;
+            let absorbed_count = reader.read_count()?;
+            let absorbed_init_plans = (0..absorbed_count)
+                .map(|_| reader.read_i32())
+                .collect::<Result<_, _>>()?;
+            let postgres_init_plans = Self::read_expressions(reader)?
+                .iter()
+                .map(|&expression| expression.cast())
+                .collect();
             Ok::<_, PlanDataError>(Self {
                 selected_plan,
-                runtime_exprs: Self::read_expressions(reader)?,
-                scan_target_exprs: Self::read_expressions(reader)?,
+                runtime_exprs,
+                scan_target_exprs,
+                absorbed_init_plans,
+                postgres_init_plans,
             })
         };
         // SAFETY: the caller guarantees that `list` is live for `'plan`.
@@ -112,6 +152,14 @@ impl<'plan> QueryPathPrivate<'plan> {
     #[inline]
     pub(super) fn scan_target_exprs(&self) -> &[*mut pg_sys::Expr] {
         &self.scan_target_exprs
+    }
+
+    #[inline]
+    pub(super) fn init_plans(&self) -> InitPlanHandoff<'_> {
+        InitPlanHandoff {
+            absorbed: &self.absorbed_init_plans,
+            adopted: &self.postgres_init_plans,
+        }
     }
 
     /// Tuple-layout position whose scan-target expression equals `expression`.
@@ -150,6 +198,7 @@ impl<'plan> QueryPathPrivate<'plan> {
                 selected.scans(),
                 &runtime_exprs,
                 &self.scan_target_exprs,
+                self.init_plans(),
             )
         }
     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_schema::Schema;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
+use datafusion::logical_expr::{AggregateUDF, ScalarUDF, WindowUDF};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::DistributedConfig;
 use datafusion_proto::physical_plan::{
@@ -17,26 +17,34 @@ use datafusion_proto::protobuf::{self, proto_error};
 use prost::Message;
 
 use super::catalog::WorkerSourceCatalog;
+use super::cte::{
+    CteScanExec, CteScanInstanceProto, CteScanProto, CteStore, CteWriteExec,
+    CteWriteProto,
+};
 use super::scan_exec::ParallelTableScanExec;
 use crate::HashJoinFallback;
+use crate::datafusion::ascii_case::PgAsciiCaseUdf;
 use crate::datafusion::integer_abs::PgIntegerAbsUdf;
 use crate::datafusion::join_planning::{
     AdaptiveHashJoinExec, JoinMemoryPolicy, NullSensitiveAntiJoinExec,
 };
 use crate::datafusion::pg_arithmetic::{
-    PgArithmeticOperator, PgIntegerArithmeticUdf,
+    PgArithmeticOperator, PgDateArithmeticUdf, PgIntegerArithmeticUdf,
 };
+use crate::datafusion::pg_ranking;
+use crate::datafusion::physical_plan::CteScanInstanceExec;
 use crate::datafusion::table_scan::RuntimeFilterSet;
 use crate::datafusion::table_scan::static_filters::PushedFilterExplain;
 use crate::datafusion::{real_sum, udaf_by_name};
 use crate::plan::NullSensitiveAntiMode;
 use lagodb_core::query_contract::ScanId;
 
-/// Every plan node this codec owns, tagged by kind: the adaptive join and the
-/// NULL-sensitive anti join both have one child.
+/// Every plan node this codec owns, tagged by kind: the adaptive join, the
+/// NULL-sensitive anti join, a CTE write and a CTE reference each have one
+/// child.
 #[derive(Clone, PartialEq, Message)]
 struct LagoPlanProto {
-    #[prost(oneof = "lago_plan::Node", tags = "1, 2, 3")]
+    #[prost(oneof = "lago_plan::Node", tags = "1, 2, 3, 4, 5, 6")]
     node: Option<lago_plan::Node>,
 }
 
@@ -49,6 +57,12 @@ mod lago_plan {
         AdaptiveHashJoin(super::AdaptiveHashJoinProto),
         #[prost(message, tag = "3")]
         NullSensitiveAntiJoin(super::NullSensitiveAntiJoinProto),
+        #[prost(message, tag = "4")]
+        CteWrite(super::CteWriteProto),
+        #[prost(message, tag = "5")]
+        CteScan(super::CteScanProto),
+        #[prost(message, tag = "6")]
+        CteScanInstance(super::CteScanInstanceProto),
     }
 }
 
@@ -99,6 +113,8 @@ struct NullSensitiveAntiJoinProto {
 #[derive(Clone)]
 pub(in crate::datafusion) struct LagoPhysicalCodec {
     sources: Option<WorkerSourceCatalog>,
+    /// A worker's attached CTE files, when its run has CTEs.
+    ctes: Option<Arc<CteStore>>,
 }
 
 impl fmt::Debug for LagoPhysicalCodec {
@@ -106,6 +122,7 @@ impl fmt::Debug for LagoPhysicalCodec {
         formatter
             .debug_struct("LagoPhysicalCodec")
             .field("worker_sources", &self.sources.is_some())
+            .field("worker_ctes", &self.ctes.is_some())
             .finish()
     }
 }
@@ -191,12 +208,34 @@ impl NullSensitiveAntiJoinProto {
 
 impl LagoPhysicalCodec {
     pub(super) const fn leader() -> Self {
-        Self { sources: None }
+        Self {
+            sources: None,
+            ctes: None,
+        }
     }
 
-    pub(super) fn worker(sources: WorkerSourceCatalog) -> Self {
+    pub(super) fn worker(
+        sources: WorkerSourceCatalog,
+        ctes: Option<Arc<CteStore>>,
+    ) -> Self {
         Self {
             sources: Some(sources),
+            ctes,
+        }
+    }
+
+    /// The files a decoded CTE node reads or writes. A plan the leader
+    /// decodes again is re-encoded for dispatch, never run, so it reads none;
+    /// a worker attaches the files whenever its run has CTEs, so a CTE node
+    /// without them is a dispatch error, reported here rather than when the
+    /// node runs.
+    fn cte_store(&self) -> Result<Arc<CteStore>> {
+        match (&self.ctes, &self.sources) {
+            (Some(store), _) => Ok(Arc::clone(store)),
+            (None, None) => Ok(Arc::default()),
+            (None, Some(_)) => Err(DataFusionError::Internal(
+                "a worker decoded a CTE node of a run without CTE files".to_owned(),
+            )),
         }
     }
 
@@ -291,6 +330,15 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
             (Some(lago_plan::Node::NullSensitiveAntiJoin(join)), [input]) => {
                 Ok(join.decode_plan(input))
             }
+            (Some(lago_plan::Node::CteWrite(write)), [input]) => {
+                Ok(write.decode_plan(input, self.cte_store()?))
+            }
+            (Some(lago_plan::Node::CteScan(scan)), []) => {
+                scan.decode_plan(self.cte_store()?)
+            }
+            (Some(lago_plan::Node::CteScanInstance(scan)), [input]) => {
+                Ok(scan.decode_plan(input))
+            }
             (None, _) => Err(proto_error("LagoDB plan node is empty")),
             _ => Err(proto_error(format!(
                 "LagoDB plan node does not take {} inputs",
@@ -319,6 +367,12 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
                 self,
                 proto_converter,
             )?)
+        } else if let Some(write) = node.downcast_ref::<CteWriteExec>() {
+            lago_plan::Node::CteWrite(CteWriteProto::encode_plan(write))
+        } else if let Some(scan) = node.downcast_ref::<CteScanExec>() {
+            lago_plan::Node::CteScan(CteScanProto::encode_plan(scan)?)
+        } else if let Some(scan) = node.downcast_ref::<CteScanInstanceExec>() {
+            lago_plan::Node::CteScanInstance(CteScanInstanceProto::encode_plan(scan))
         } else {
             return Err(DataFusionError::NotImplemented(format!(
                 "LagoDB physical codec does not encode {}",
@@ -335,6 +389,12 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
     fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
         if name == real_sum::NAME && buf.is_empty() {
             return Ok(real_sum::result());
+        }
+        if buf.is_empty()
+            && let Some(udf) = PgAsciiCaseUdf::by_name(name)
+                .or_else(|| PgDateArithmeticUdf::by_name(name))
+        {
+            return Ok(udf);
         }
         // NotImplemented hands a UDF this codec does not own to the next user
         // codec. The integer UDFs carry their PostgreSQL integer type as one
@@ -360,7 +420,10 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
     }
 
     fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
-        if node.name() == real_sum::NAME {
+        if node.name() == real_sum::NAME
+            || PgAsciiCaseUdf::is_instance(node)
+            || PgDateArithmeticUdf::is_instance(node)
+        {
             return Ok(());
         }
         let Some(tag) = PgIntegerAbsUdf::codec_tag(node)
@@ -389,6 +452,24 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
         }
         Err(DataFusionError::NotImplemented(format!(
             "LagoDB UDAF codec does not encode {}",
+            node.name(),
+        )))
+    }
+
+    fn try_decode_udwf(&self, name: &str, _buf: &[u8]) -> Result<Arc<WindowUDF>> {
+        pg_ranking::by_name(name).ok_or_else(|| {
+            DataFusionError::NotImplemented(format!(
+                "LagoDB UDWF {name:?} has no physical codec",
+            ))
+        })
+    }
+
+    fn try_encode_udwf(&self, node: &WindowUDF, _buf: &mut Vec<u8>) -> Result<()> {
+        if pg_ranking::by_name(node.name()).is_some() {
+            return Ok(());
+        }
+        Err(DataFusionError::NotImplemented(format!(
+            "LagoDB UDWF codec does not encode {}",
             node.name(),
         )))
     }

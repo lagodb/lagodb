@@ -18,14 +18,16 @@ pub use explain::{
 };
 pub use ir::{
     AggCall, AggregateArguments, AggregateKind, AggregateNode, AggregateOrderExpr,
-    BooleanTestKind, CaseWhen, ComparisonKind, Decimal128Semantics, DecimalOperator,
-    DistinctExpr, DistinctNode, ExecutionExpr, ExecutionScalarRepr, FilterNode,
-    FixedDecimalType, GroupExpr, JoinKey, JoinNode, JoinType, LimitEstimate,
-    LimitNode, MarkFilter, NullSensitiveAntiMode, NumericRepr, PostgresEvalExpr,
-    PostgresEvalInput, PostgresExprVolatility, ProjectExpr, ProjectNode,
-    QueryFragment, QueryNode, QueryPlanError, RelationValueRef, ScalarFunctionKind,
-    ScalarFunctionNotation, ScalarSemantics, ScanNode, SortDirection, SortExpr,
-    SortNode,
+    BooleanTestKind, CaseWhen, ComparisonKind, CteDefinition, CteNode, CteScanNode,
+    Decimal128Semantics, DecimalOperator, DecimalRounding, ExecutionExpr,
+    ExecutionScalarRepr, FilterNode, FixedDecimalType, GroupExpr, GroupingCall,
+    GroupingSets, JoinKey, JoinNode, JoinType, LimitEstimate, LimitNode, MarkFilter,
+    NullSensitiveAntiMode, NumericRepr, PostgresEvalExpr, PostgresEvalInput,
+    PostgresExprVolatility, ProjectExpr, ProjectNode, QueryFragment, QueryNode,
+    QueryPlanError, RelationValueRef, ScalarFunctionKind, ScalarFunctionNotation,
+    ScalarSemantics, ScanNode, SetOperationKind, SetOperationNode, SortDirection,
+    SortExpr, SortNode, WindowCall, WindowFrame, WindowFunction, WindowNode,
+    WindowOrderExpr,
 };
 pub use lagodb_core::query_contract::OutputId;
 pub use layout::{QueryTupleLayout, QueryTupleSlot};

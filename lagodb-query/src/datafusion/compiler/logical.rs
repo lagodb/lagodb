@@ -3,25 +3,30 @@
 //! Only leaf bindings differ: planning uses schemas and typed runtime values;
 //! execution uses bound providers, evaluated values and PostgreSQL UDF state.
 
+use std::sync::Arc;
+
 use datafusion::common::{Column, DataFusionError};
 use datafusion::logical_expr::{
     Expr, JoinType as DataFusionJoinType, LogicalPlan, LogicalPlanBuilder, lit,
 };
 use lagodb_core::expr::{RuntimeValue, RuntimeValueLayout};
 
+use crate::datafusion::parallel::CteStore;
 use crate::datafusion::postgres_eval::PgExprRuntime;
 use crate::datafusion::scan_binding::ScanBindings;
 use crate::plan::{ExecutionExpr, JoinType, QueryNode, SortDirection};
 
 use super::DataFusionPlanError;
+use super::cte::CompiledCtes;
 use super::expression::DataFusionExpressionCompiler;
 use super::null_sensitive::NullSensitiveAntiJoin;
 use super::runtime_value::LimitWindow;
 
 pub(in crate::datafusion) struct DataFusionLogicalPlanCompiler<'a> {
     scans: &'a ScanBindings,
-    expressions: DataFusionExpressionCompiler<'a>,
+    pub(super) expressions: DataFusionExpressionCompiler<'a>,
     values: Option<&'a [RuntimeValue]>,
+    pub(super) ctes: CompiledCtes,
 }
 
 impl<'a> DataFusionLogicalPlanCompiler<'a> {
@@ -34,7 +39,15 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
             scans,
             expressions: DataFusionExpressionCompiler::new(scans, values, postgres),
             values: Some(values),
+            ctes: CompiledCtes::default(),
         }
+    }
+
+    /// Compile each CTE definition as a pre-stage of a parallel run over
+    /// `store` ([`CompiledCtes::staged`]).
+    pub(super) fn with_staged_ctes(mut self, store: Arc<CteStore>) -> Self {
+        self.ctes = CompiledCtes::staged(store);
+        self
     }
 
     pub(in crate::datafusion) fn for_planning(
@@ -45,6 +58,7 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
             scans,
             expressions: DataFusionExpressionCompiler::for_planning(scans, values),
             values: None,
+            ctes: CompiledCtes::default(),
         }
     }
 
@@ -52,10 +66,10 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
         &self,
         node: &QueryNode,
     ) -> Result<LogicalPlan, DataFusionPlanError> {
-        self.node(node)?.build().map_err(Into::into)
+        self.output(node)?.build().map_err(Into::into)
     }
 
-    fn node(
+    pub(super) fn node(
         &self,
         node: &QueryNode,
     ) -> Result<LogicalPlanBuilder, DataFusionPlanError> {
@@ -94,7 +108,16 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                 // (its SQL planner's implicit GROUP BY expansion): that would
                 // hash an extra key per row, and an input aggregate's output
                 // would share an output name with this node's.
-                let mut output = input.aggregate(groups, aggregates)?;
+                let mut output = match aggregate.grouping_sets() {
+                    Some(grouping_sets) => {
+                        let (groups, aggregates) =
+                            Self::group_by_sets(&groups, aggregates, grouping_sets);
+                        input
+                            .aggregate(groups, aggregates)?
+                            .project(Self::aggregate_outputs(aggregate))?
+                    }
+                    None => input.aggregate(groups, aggregates)?,
+                };
                 for call in aggregate.aggregates() {
                     Self::check_decimal_result(call, output.schema())?;
                 }
@@ -159,6 +182,7 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                 if let Some(filter) = join.on_filter() {
                     on.push(expressions.compile(filter)?);
                 }
+                // A keyless inner join with no filter is a cross product.
                 // DataFusion rejects a non-inner join with no condition.
                 // EXISTS/NOT EXISTS are exactly keyless semi/anti joins;
                 // a constant-true filter preserves their empty/non-empty
@@ -171,7 +195,9 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                 {
                     on.push(lit(true));
                 }
-                let left_projection = join.mark_filter().map(|_| {
+                let mark_consumed =
+                    join.mark_filter().is_some() || join.mark_output().is_some();
+                let left_projection = mark_consumed.then(|| {
                     left.schema()
                         .columns()
                         .into_iter()
@@ -183,20 +209,33 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                 // equality and filter-only semi/anti join semantics.
                 let joined =
                     left.join_on(right, Self::join_type(join.join_type()), on)?;
+                // DataFusion appends the synthetic mark field to the LeftMark
+                // schema. Resolve that exact qualified field instead of
+                // looking up the public name "mark", which can also be a
+                // real left-table column.
+                let mark = || {
+                    Expr::Column(
+                        joined
+                            .schema()
+                            .columns()
+                            .last()
+                            .cloned()
+                            .expect("LeftMark always appends its mark column"),
+                    )
+                };
+                if let Some(output) = join.mark_output() {
+                    let mut projection = left_projection
+                        .expect("mark output captured its left projection");
+                    projection.push(mark().alias_qualified(
+                        Some(DataFusionExpressionCompiler::output_relation()),
+                        DataFusionExpressionCompiler::output_name(output),
+                    ));
+                    return joined.project(projection).map_err(Into::into);
+                }
                 if let Some(filter) = join.mark_filter() {
-                    // DataFusion appends the synthetic mark field to the
-                    // LeftMark schema. Resolve that exact qualified field
-                    // instead of looking up the public name "mark", which
-                    // can also be a real left-table column.
-                    let mark_column = joined
-                        .schema()
-                        .columns()
-                        .last()
-                        .cloned()
-                        .expect("LeftMark always appends its mark column");
                     // An anti Mark is a NULL-sensitive anti join above, so
                     // this mark is the `x IN (subquery)` test itself.
-                    let mark = Expr::Column(mark_column);
+                    let mark = mark();
                     let outer_null = expressions
                         .compile(&ExecutionExpr::Column(filter.null_test()))?
                         .is_null();
@@ -211,30 +250,48 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                     Ok(joined)
                 }
             }
-            QueryNode::Distinct(distinct) => {
-                let input = self.node(distinct.input())?;
-                let keys = distinct
-                    .keys()
-                    .iter()
-                    .map(|key| {
-                        Ok(expressions.compile(key.expression())?.alias(
-                            DataFusionExpressionCompiler::output_name(key.output()),
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, DataFusionPlanError>>()?;
-                // As for an aggregate, the keys group without the input
-                // columns they functionally determine.
-                input
-                    .aggregate(keys, Vec::<Expr>::new())?
-                    .alias(DataFusionExpressionCompiler::output_relation())
-                    .map_err(Into::into)
-            }
             QueryNode::Filter(filter) => {
                 let input = self.node(filter.input())?;
                 input
                     .filter(expressions.compile(filter.predicate())?)
                     .map_err(Into::into)
             }
+            QueryNode::Project(project) => {
+                // A derived relation's exit: ancestors read its outputs, as
+                // they read an aggregate's.
+                let input = self.node(project.input())?;
+                let expressions = project
+                    .expressions()
+                    .iter()
+                    .map(|expression| {
+                        Ok(expressions.compile(expression.expression())?.alias(
+                            DataFusionExpressionCompiler::output_name(
+                                expression.output(),
+                            ),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, DataFusionPlanError>>()?;
+                input
+                    .project(expressions)?
+                    .alias(DataFusionExpressionCompiler::output_relation())
+                    .map_err(Into::into)
+            }
+            QueryNode::SetOperation(operation) => self.set_operation(operation),
+            QueryNode::Window(window) => self.window(window),
+            QueryNode::Cte(cte) => self.cte(cte),
+            QueryNode::CteScan(scan) => self.cte_scan(scan),
+            QueryNode::Sort(_) | QueryNode::Limit(_) => self.output(node),
+        }
+    }
+
+    /// The fragment's output shaping: LIMIT and ORDER BY over the output
+    /// projection, whose columns are read by position.
+    fn output(
+        &self,
+        node: &QueryNode,
+    ) -> Result<LogicalPlanBuilder, DataFusionPlanError> {
+        let expressions = &self.expressions;
+        match node {
             QueryNode::Project(project) => {
                 let input = self.node(project.input())?;
                 let expressions = project
@@ -250,7 +307,7 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                 input.project(expressions).map_err(Into::into)
             }
             QueryNode::Sort(sort) => {
-                let input = self.node(sort.input())?;
+                let input = self.output(sort.input())?;
                 let QueryNode::Project(project) = sort.input() else {
                     unreachable!("validated Sort input is the output Project")
                 };
@@ -277,7 +334,7 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                 input.sort(keys).map_err(Into::into)
             }
             QueryNode::Limit(limit) => {
-                let input = self.node(limit.input())?;
+                let input = self.output(limit.input())?;
                 match self.values {
                     Some(values) => {
                         let window = LimitWindow::bind(limit, values)?;
@@ -296,6 +353,7 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                     }
                 }
             }
+            _ => self.node(node),
         }
     }
 

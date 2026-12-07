@@ -9,10 +9,11 @@ use datafusion::execution::context::SessionContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion_distributed::{
-    DistributedConfig, DistributedExt, SessionStateBuilderExt,
+    DesiredTaskCountEvent, DistributedConfig, DistributedExt, SessionStateBuilderExt,
 };
 
 use super::codec::LagoPhysicalCodec;
+use super::cte::CteScanExec;
 use super::scan_exec::ParallelTableScanExec;
 use super::transport::{
     ParallelChannelResolver, ParallelWorkerResolver, StreamContext,
@@ -56,10 +57,18 @@ impl ParallelSession {
             .with_distributed_desired_task_count_handler(
                 ParallelTableScanExec::desired_task_count,
             )
-            .with_distributed_desired_task_count_handler(worker_cap)
+            // Any other leaf, such as the PlaceholderRowExec of an empty
+            // ungrouped aggregate, has no task variants: every task of its
+            // stage would emit its rows, so it keeps upstream's single task.
+            .with_distributed_desired_task_count_handler(
+                move |event: DesiredTaskCountEvent<'_>| {
+                    CteScanExec::desired_task_count(event, worker_cap)
+                },
+            )
             .with_distributed_scale_up_leaf_node_handler(
                 ParallelTableScanExec::scale_up,
             )
+            .with_distributed_scale_up_leaf_node_handler(CteScanExec::scale_up)
             .with_distributed_user_codec(LagoPhysicalCodec::leader())
             .with_distributed_metrics_collection(collect_metrics)?
             // Scan counters carry ScanId as a metric label, which DSD's

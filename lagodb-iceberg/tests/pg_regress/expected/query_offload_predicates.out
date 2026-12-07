@@ -167,21 +167,20 @@ EXPLAIN (COSTS OFF) SELECT count(*) FROM query_predicates.scalars WHERE coalesce
 (3 rows)
 
 EXPLAIN (COSTS OFF) SELECT count(*) FROM query_predicates.scalars a JOIN query_predicates.scalars b ON a.id = b.id WHERE a.fixed_payload = b.fixed_payload
-                           QUERY PLAN                           
-----------------------------------------------------------------
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Aggregate
          Aggregates: COUNT(*)
          ->  Hash Join
                Join Type: Inner
-               Hash Cond: a.id = b.id
-               Join Filter: (a.fixed_payload = b.fixed_payload)
+               Hash Cond: a.id = b.id AND a.fixed_payload = b.fixed_payload
                ->  Table Scan on scalars a
                      Foreign Data Wrapper: lagodb_iceberg
                ->  Table Scan on scalars b
                      Foreign Data Wrapper: lagodb_iceberg
-(12 rows)
+(11 rows)
 
 EXPLAIN (COSTS OFF) SELECT count(*) FROM query_predicates.scalars WHERE fixed_payload = fixed_payload
                         QUERY PLAN                        

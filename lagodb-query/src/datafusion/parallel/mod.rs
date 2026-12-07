@@ -3,6 +3,7 @@
 mod bootstrap;
 mod catalog;
 mod codec;
+mod cte;
 mod host;
 mod lifecycle;
 mod metrics;
@@ -17,6 +18,7 @@ mod transport;
 mod worker;
 
 pub(super) use catalog::ParallelSourceCatalog;
+pub(in crate::datafusion) use cte::{CteStagePlanner, CteStore, CteWriteExec};
 pub use host::{
     InterruptHoldState, ParallelExecutionHost, ParallelInterrupt, ParallelWorkerHost,
     ParallelWorkers,

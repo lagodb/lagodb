@@ -1,6 +1,6 @@
 //! PostgreSQL evaluator boundaries used by query-offload policy and EXPLAIN.
 
-use super::{QueryFragment, QueryNode};
+use super::{ExecutionExpr, QueryFragment, QueryNode, WindowFunction};
 
 impl QueryFragment {
     /// Count PostgreSQL evaluator boundaries in the validated fragment.
@@ -49,14 +49,6 @@ impl QueryFragment {
                         .sum::<usize>()
                     + Self::node_postgres_fallback_count(aggregate.input())
             }
-            QueryNode::Distinct(distinct) => {
-                distinct
-                    .keys()
-                    .iter()
-                    .map(|key| key.expression().postgres_fallback_count())
-                    .sum::<usize>()
-                    + Self::node_postgres_fallback_count(distinct.input())
-            }
             QueryNode::Filter(filter) => {
                 filter.predicate().postgres_fallback_count()
                     + Self::node_postgres_fallback_count(filter.input())
@@ -71,6 +63,49 @@ impl QueryFragment {
                     .sum::<usize>()
                     + Self::node_postgres_fallback_count(project.input())
             }
+            QueryNode::SetOperation(operation) => operation
+                .inputs()
+                .iter()
+                .map(Self::node_postgres_fallback_count)
+                .sum(),
+            QueryNode::Window(window) => {
+                window
+                    .calls()
+                    .iter()
+                    .map(|call| {
+                        let argument = match call.function() {
+                            WindowFunction::Aggregate(aggregate) => aggregate
+                                .argument()
+                                .map_or(0, ExecutionExpr::postgres_fallback_count),
+                            _ => 0,
+                        };
+                        argument
+                            + call
+                                .partition_by()
+                                .iter()
+                                .map(ExecutionExpr::postgres_fallback_count)
+                                .sum::<usize>()
+                            + call
+                                .order_by()
+                                .iter()
+                                .map(|order| {
+                                    order.expression().postgres_fallback_count()
+                                })
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+                    + Self::node_postgres_fallback_count(window.input())
+            }
+            QueryNode::Cte(cte) => {
+                cte.definitions()
+                    .iter()
+                    .map(|definition| {
+                        Self::node_postgres_fallback_count(definition.body())
+                    })
+                    .sum::<usize>()
+                    + Self::node_postgres_fallback_count(cte.input())
+            }
+            QueryNode::CteScan(_) => 0,
             QueryNode::Sort(sort) => Self::node_postgres_fallback_count(sort.input()),
             QueryNode::Limit(limit) => {
                 Self::node_postgres_fallback_count(limit.input())

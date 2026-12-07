@@ -8,9 +8,13 @@ use datafusion::common::stats::Precision;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateOutputMode};
 
+use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
+use lagodb_core::query_contract::{RelationInstanceId, ScanId};
+
 use crate::datafusion::parallel::ParallelTableScanExec;
+use crate::datafusion::physical_plan::CteScanInstanceExec;
 use crate::datafusion::table_scan::ExternalTableScanExec;
-use crate::plan::{AggCall, QueryFragment, QueryNode};
+use crate::plan::{AggCall, QueryFragment, QueryNode, SetOperationKind};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RelationEstimate {
@@ -43,29 +47,39 @@ enum EstimateStage {
     PostAggregateFilter { depth: u32 },
 }
 
+/// One relation leaf instance: a table scan, or one reference to a CTE.
+/// References to one CTE are distinct leaves, so a CTE joined to itself has
+/// an estimate for each side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum RelationLeaf {
+    Scan(ScanId),
+    CteScan(RelationInstanceId),
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct EstimateKey {
-    scans: Box<[usize]>,
+    leaves: Box<[RelationLeaf]>,
     stage: EstimateStage,
 }
 
-/// A recorded subtree: its scans, estimate and aggregate depth.
+/// A recorded subtree: its leaves, estimate and aggregate depth.
 ///
 /// The depth is unknown from a DISTINCT aggregate up to the next join:
 /// DataFusion's `SingleDistinctToGroupBy` may plan that aggregate as two
 /// final aggregate stages, so its physical depth and that of every operator
 /// above it on the chain no longer match. Those operators get no estimate.
 struct RecordedRelation {
-    scans: Vec<usize>,
+    leaves: Vec<RelationLeaf>,
     estimate: RelationEstimate,
     depth: Option<u32>,
 }
 
-/// The estimate of each relation-tree subtree, keyed by its sorted scan set
+/// The estimate of each relation-tree subtree, keyed by its sorted leaf set
 /// and stage.
 ///
-/// A scan belongs to exactly one relation-tree position, so a scan set and
-/// stage name one subtree. Where a Filter and its input cover the same scans,
+/// A leaf belongs to exactly one relation-tree position, so a leaf set and
+/// stage name one subtree. A CTE body is a relation tree of its own, read
+/// only through its references. Where a Filter and its input cover the same scans,
 /// the Filter's outer estimate wins: DataFusion can merge that filter into
 /// the join or leave it above, and a join decision only reads the size of the
 /// complete input.
@@ -81,16 +95,15 @@ impl PlanEstimates {
     /// of its scan, and that shape has no join.
     pub(super) fn for_joins(fragment: &QueryFragment) -> Option<Self> {
         let mut estimates = Self::default();
-        estimates.record(fragment.root());
+        estimates.record(fragment.relation_root()?);
         estimates.has_join.then_some(estimates)
     }
 
-    /// Record `node`'s relation subtree. Operators that only shape the query
-    /// output return `None`; nothing joins above them.
+    /// Record `node`'s relation subtree and return it.
     fn record(&mut self, node: &QueryNode) -> Option<RecordedRelation> {
-        let (scans, estimate, depth) = match node {
+        let (leaves, estimate, depth) = match node {
             QueryNode::Scan(scan) => (
-                vec![scan.scan().index()],
+                vec![RelationLeaf::Scan(scan.scan())],
                 RelationEstimate {
                     rows: scan.estimated_rows(),
                     width: scan.estimated_width(),
@@ -101,14 +114,30 @@ impl PlanEstimates {
                 self.has_join = true;
                 let left = self.record(join.left())?;
                 let right = self.record(join.right())?;
-                let mut scans = left.scans;
-                scans.extend(right.scans);
+                let mut leaves = left.leaves;
+                leaves.extend(right.leaves);
                 let estimate = RelationEstimate {
                     rows: join.estimated_rows(),
                     width: join
                         .output_width(left.estimate.width, right.estimate.width),
                 };
-                (scans, estimate, Some(0))
+                (leaves, estimate, Some(0))
+            }
+            QueryNode::CteScan(scan) => (
+                vec![RelationLeaf::CteScan(scan.instance())],
+                RelationEstimate {
+                    rows: scan.estimated_rows(),
+                    width: scan.estimated_width(),
+                },
+                Some(0),
+            ),
+            // The bodies are recorded for the joins inside them; the node
+            // stands for its input, as MaterializedCteExec does.
+            QueryNode::Cte(cte) => {
+                for definition in cte.definitions() {
+                    self.record(definition.body());
+                }
+                return self.record(cte.input());
             }
             QueryNode::Filter(filter) => {
                 let input = self.record(filter.input())?;
@@ -116,7 +145,7 @@ impl PlanEstimates {
                     rows: filter.estimated_rows(),
                     width: input.estimate.width,
                 };
-                (input.scans, estimate, input.depth)
+                (input.leaves, estimate, input.depth)
             }
             QueryNode::Aggregate(aggregate) => {
                 let input = self.record(aggregate.input())?;
@@ -130,48 +159,88 @@ impl PlanEstimates {
                 } else {
                     input.depth.map(|depth| depth + 1)
                 };
-                (input.scans, estimate, depth)
+                (input.leaves, estimate, depth)
             }
-            QueryNode::Distinct(node) => return self.ascend(node.input()),
-            QueryNode::Project(node) => return self.ascend(node.input()),
-            QueryNode::Sort(node) => return self.ascend(node.input()),
-            QueryNode::Limit(node) => return self.ascend(node.input()),
+            // A derived relation's exit covers its input's scans at the
+            // same depth, as a HAVING Filter does, and wins over it.
+            QueryNode::Project(project) => {
+                let input = self.record(project.input())?;
+                let estimate = RelationEstimate {
+                    rows: input.estimate.rows,
+                    width: project.estimated_width(),
+                };
+                (input.leaves, estimate, input.depth)
+            }
+            // A window keeps every input row, adds no aggregation depth, and
+            // covers its input's scans as a Project does.
+            QueryNode::Window(window) => {
+                let input = self.record(window.input())?;
+                let estimate = RelationEstimate {
+                    rows: window.estimated_rows(),
+                    width: window.estimated_width(),
+                };
+                (input.leaves, estimate, input.depth)
+            }
+            // DataFusion runs UNION ALL as UnionExec and INTERSECT/EXCEPT as
+            // a semi or anti join over the distinct left input, each at the
+            // depth of a scan; a distinct UNION aggregates over its UnionExec.
+            QueryNode::SetOperation(operation) => {
+                self.has_join |= matches!(
+                    operation.kind(),
+                    SetOperationKind::Intersect | SetOperationKind::Except
+                );
+                let mut leaves = Vec::new();
+                for input in operation.inputs() {
+                    leaves.extend(self.record(input)?.leaves);
+                }
+                let estimate = RelationEstimate {
+                    rows: operation.estimated_rows(),
+                    width: operation.estimated_width(),
+                };
+                let depth = u32::from(operation.kind() == SetOperationKind::Union);
+                (leaves, estimate, Some(depth))
+            }
+            // Output shaping, which topology validation keeps out of the
+            // relation tree.
+            QueryNode::Sort(_) | QueryNode::Limit(_) => {
+                return None;
+            }
         };
         if let Some(depth) = depth {
             let stage = match node {
                 QueryNode::Aggregate(_) => EstimateStage::Aggregate { depth },
+                QueryNode::SetOperation(operation)
+                    if operation.kind() == SetOperationKind::Union =>
+                {
+                    EstimateStage::Aggregate { depth }
+                }
                 _ if depth > 0 => EstimateStage::PostAggregateFilter { depth },
                 _ => EstimateStage::Relation,
             };
-            let mut key = scans.clone().into_boxed_slice();
+            let mut key = leaves.clone().into_boxed_slice();
             key.sort_unstable();
             self.estimates
-                .insert(EstimateKey { scans: key, stage }, estimate);
+                .insert(EstimateKey { leaves: key, stage }, estimate);
         }
         Some(RecordedRelation {
-            scans,
+            leaves,
             estimate,
             depth,
         })
     }
 
-    fn ascend(&mut self, input: &QueryNode) -> Option<RecordedRelation> {
-        self.record(input);
-        None
-    }
-
     /// The estimate for the relation `plan` produces, when it covers exactly
-    /// one recorded subtree. A rewrite that removed a scan, such as an empty
+    /// one recorded subtree. A rewrite that removed a leaf, such as an empty
     /// relation, leaves no match and no estimate.
     pub(super) fn relation(
         &self,
         plan: &dyn ExecutionPlan,
     ) -> Option<RelationEstimate> {
-        let mut scans = Vec::new();
-        Self::collect_scans(plan, &mut scans);
-        scans.sort_unstable();
+        let mut leaves = Vec::new();
+        Self::collect_leaves(plan, &mut leaves);
+        leaves.sort_unstable();
         let key = EstimateKey {
-            scans: scans.into_boxed_slice(),
+            leaves: leaves.into_boxed_slice(),
             stage: Self::stage(plan),
         };
         self.estimates.get(&key).copied()
@@ -179,7 +248,8 @@ impl PlanEstimates {
 
     /// The stage of `plan`: its depth counts the aggregate stages emitting
     /// final values on the single-input chain down to the nearest join or
-    /// scan, as the relation tree's aggregates do.
+    /// scan, as the relation tree's aggregates do. A MaterializedCteExec
+    /// stands for its continuation.
     fn stage(plan: &dyn ExecutionPlan) -> EstimateStage {
         let is_final_aggregate = |node: &dyn ExecutionPlan| {
             node.downcast_ref::<AggregateExec>()
@@ -194,8 +264,10 @@ impl PlanEstimates {
                 depth += 1;
             }
             // Each child borrows from `node`, not from the returned Vec.
-            let &[child] = node.children().as_slice() else {
-                break;
+            let child = match *node.children().as_slice() {
+                [child] => child,
+                [_, continuation] if node.is::<MaterializedCteExec>() => continuation,
+                _ => break,
             };
             node = child.as_ref();
         }
@@ -208,14 +280,25 @@ impl PlanEstimates {
         }
     }
 
-    fn collect_scans(plan: &dyn ExecutionPlan, scans: &mut Vec<usize>) {
+    /// The leaves `plan` reads. A MaterializedCteExec's body is computed for
+    /// its references, so only its continuation's leaves are `plan`'s.
+    fn collect_leaves(plan: &dyn ExecutionPlan, leaves: &mut Vec<RelationLeaf>) {
         if let Some(scan) = plan.downcast_ref::<ExternalTableScanExec>() {
-            scans.push(scan.scan().index());
+            leaves.push(RelationLeaf::Scan(scan.scan()));
         } else if let Some(scan) = plan.downcast_ref::<ParallelTableScanExec>() {
-            scans.push(scan.scan().index());
+            leaves.push(RelationLeaf::Scan(scan.scan()));
+        } else if let Some(scan) = plan.downcast_ref::<CteScanInstanceExec>() {
+            leaves.push(RelationLeaf::CteScan(scan.instance()));
+            return;
         }
-        for child in plan.children() {
-            Self::collect_scans(child.as_ref(), scans);
+        let children = plan.children();
+        let children = if plan.is::<MaterializedCteExec>() {
+            &children[1..]
+        } else {
+            &children[..]
+        };
+        for child in children {
+            Self::collect_leaves(child.as_ref(), leaves);
         }
     }
 }

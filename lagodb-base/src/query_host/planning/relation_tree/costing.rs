@@ -19,8 +19,8 @@ impl RelationTreePlanner {
         right: &RelationNode,
         restrictions: &[*mut pg_sys::RestrictInfo],
     ) -> f64 {
-        let left_relids = unsafe { left.add_relids(ptr::null_mut()) };
-        let right_relids = unsafe { right.add_relids(ptr::null_mut()) };
+        let left_relids = unsafe { left.add_relids(root, ptr::null_mut()) };
+        let right_relids = unsafe { right.add_relids(root, ptr::null_mut()) };
         let mut join_info = Self::dummy_join_info(left_relids, right_relids);
         let selectivity = restrictions.iter().fold(1.0, |value, restriction| {
             value

@@ -161,10 +161,19 @@ impl ExpressionSourceCatalog {
         parameters: *mut pg_sys::List,
     ) {
         for index in 0..unsafe { pg_sys::list_length(parameters) } {
-            let parameter = unsafe { pg_sys::list_nth_int(parameters, index) };
-            self.unset_parameters =
-                unsafe { pg_sys::bms_add_member(self.unset_parameters, parameter) };
+            self.add_unset_parameter(unsafe {
+                pg_sys::list_nth_int(parameters, index)
+            });
         }
+    }
+
+    /// Record a PARAM_EXEC id whose setter the plan drops.
+    pub(in crate::query_host::planning) fn add_unset_parameter(
+        &mut self,
+        parameter: c_int,
+    ) {
+        self.unset_parameters =
+            unsafe { pg_sys::bms_add_member(self.unset_parameters, parameter) };
     }
 
     /// Bind subquery RTI `rti` of `root`'s scope to the aggregate outputs its

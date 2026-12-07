@@ -17,7 +17,8 @@ use crate::query_host::error::QueryHostError;
 use crate::query_host::gucs::{QueryOffloadMode, QueryPlanSettings, WorkMemBudget};
 
 use super::materialize;
-use super::path_private::QueryPathPrivate;
+use super::parallel_safety::ParallelSafety;
+use super::path_private::{InitPlanHandoff, QueryPathPrivate};
 use super::planned_query::{PlannedQuery, PlannedScanInput};
 use super::provider_scan_planner::{PlannedScanRecord, ProviderScanPlanner};
 
@@ -92,13 +93,14 @@ impl QueryPathInstallation {
         self.encode_and_install(scans, settings.execution, cost, parallel_safe)
     }
 
-    /// PostgreSQL's parallel-hazard walk descends from the Query into its
-    /// subqueries in FROM and judges each SubPlan by its own flag
-    /// (`max_parallel_hazard_walker`, clauses.c), so the CustomPath's own
-    /// Query covers every scope its relation tree imported.
+    /// The parallel-hazard walk descends from the Query into its subqueries
+    /// in FROM and judges each SubPlan by its own flag, so the CustomPath's
+    /// own Query, with the CTEs and InitPlans the tree computes, covers
+    /// every scope its relation tree imported.
     fn parallel_safe(&self) -> bool {
-        let root = self.planned.root;
-        unsafe { pg_sys::is_parallel_safe(root, (*root).parse.cast()) }
+        unsafe {
+            ParallelSafety::of_query(self.planned.root, &self.planned.computed_plans)
+        }
     }
 
     fn declines_auto_fallback(&self) -> bool {
@@ -170,14 +172,18 @@ impl QueryPathInstallation {
                 .estimate(self.planned.query.fragment())
                 .and_then(|estimate| {
                     // PostgreSQL's projection is charged as create_agg_path
-                    // charges its target, without the engine multiplier.
+                    // charges its target, and the InitPlans it computes for
+                    // omitted levels as SS_charge_for_initplans charges a
+                    // level's, without the engine multiplier.
                     let engine = estimate.cost();
                     let projection = self.planned.postgres_projection_cost;
+                    let init_plans = self.planned.postgres_init_plans.cost;
                     PlanCost::try_new(
-                        engine.startup() + projection.startup,
+                        engine.startup() + projection.startup + init_plans,
                         engine.total()
                             + projection.startup
-                            + projection.per_tuple * self.output_rows,
+                            + projection.per_tuple * self.output_rows
+                            + init_plans,
                     )
                 })
                 .map_err(QueryHostError::invalid_plan)
@@ -249,6 +255,10 @@ impl QueryPathInstallation {
                 &planned_scans,
                 &runtime_exprs,
                 &self.planned.scan_target_exprs,
+                InitPlanHandoff {
+                    absorbed: &self.planned.absorbed_init_plans,
+                    adopted: &self.planned.postgres_init_plans.subplans,
+                },
             )
         }?;
         unsafe {

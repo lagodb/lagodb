@@ -35,14 +35,12 @@ impl SubPlanCandidate {
         if !planner.parent_root.is_null() {
             return None;
         }
-        let parse = unsafe { &*planner.parse };
         let relation_ref = unsafe { &*relation };
-        if !QueryShape::new(parse).supports_subplan_root()
+        if !unsafe { QueryShape::of_level(planner) }.supports_subplan_root()
             || !relation_ref.lateral_relids.is_null()
             || !unsafe { SingleRelationCandidate::restrictions_are_safe(relation) }
             || !unsafe {
                 SingleRelationCandidate::expression_list_is_safe(
-                    root,
                     (*relation_ref.reltarget).exprs,
                 )
             }
@@ -80,7 +78,7 @@ impl SubPlanCandidate {
         if !relation_tree.contains_join() {
             return Ok(());
         }
-        let mut builder =
+        let builder =
             RelationPlanBuilder::new(self.root, self.path_target, relation_tree);
         let Some(planned) = (unsafe { builder.build() }) else {
             return Ok(());

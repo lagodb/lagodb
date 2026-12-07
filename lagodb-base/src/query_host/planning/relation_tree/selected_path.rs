@@ -6,7 +6,7 @@ use lagodb_query::plan::{ExecutionExpr, JoinKey, JoinType};
 use pgrx::pg_sys;
 
 use super::join_path::SelectedJoinPath;
-use super::subplan::LiftedScalarSubPlan;
+use super::subplan::LiftedPredicate;
 use super::{PlannedRelationTree, RelationNode, RelationTreePlanner};
 use crate::query_host::planning::candidate::SingleRelationCandidate;
 use crate::query_host::planning::expression::{ExpressionScope, PredicateDomain};
@@ -27,9 +27,9 @@ struct JoinLevelPredicates {
     join_restrictions: Vec<*mut pg_sys::RestrictInfo>,
     on_filters: Vec<ExecutionExpr>,
     post_filters: Vec<ExecutionExpr>,
-    /// Inner-join restrictions over a correlated scalar subquery, applied
-    /// above the join through the decorrelated subquery.
-    scalar: Vec<LiftedScalarSubPlan>,
+    /// Inner-join restrictions over SubPlans, applied above the join
+    /// through joins to their subqueries.
+    lifted: Vec<LiftedPredicate>,
 }
 
 struct JoinLevel {
@@ -86,7 +86,7 @@ impl JoinLevelPredicates {
             join_restrictions: Vec::new(),
             on_filters: Vec::new(),
             post_filters: Vec::new(),
-            scalar: Vec::new(),
+            lifted: Vec::new(),
         }
     }
 
@@ -143,7 +143,7 @@ impl RelationTreePlanner {
                 estimated_rows: Some(estimated_rows),
             })
         }?;
-        Some(planner.finish(relation_root))
+        planner.finish(relation_root)
     }
 
     /// Collect only scan-bearing base RTIs from a PostgreSQL relation identity.
@@ -250,9 +250,7 @@ impl RelationTreePlanner {
         unsafe {
             self.classify_join_restrictions(scope, parameterized, &mut predicates)
         }?;
-        if predicates.keys.is_empty()
-            && !matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti)
-        {
+        if predicates.keys.is_empty() && !join_type.allows_keyless() {
             return None;
         }
         // PostgreSQL's join rows of a decorrelated scope apply the correlation
@@ -279,7 +277,7 @@ impl RelationTreePlanner {
             )
         };
         let join_rows = if predicates.post_filters.is_empty()
-            && predicates.scalar.is_empty()
+            && predicates.lifted.is_empty()
         {
             final_rows
         } else {
@@ -300,7 +298,7 @@ impl RelationTreePlanner {
             keys: predicates.keys,
             on_filters: predicates.on_filters,
             null_aware: false,
-            mark_filter: None,
+            mark: None,
             estimated_key_rows,
             estimated_rows: join_rows,
         };
@@ -313,10 +311,10 @@ impl RelationTreePlanner {
                 estimated_rows: final_rows,
             }
         };
-        let scalar_count = predicates.scalar.len();
-        for (index, lifted) in predicates.scalar.into_iter().enumerate() {
+        let lifted_count = predicates.lifted.len();
+        for (index, lifted) in predicates.lifted.into_iter().enumerate() {
             // PostgreSQL's join rows already apply every restriction.
-            let estimated_rows = if index + 1 == scalar_count {
+            let estimated_rows = if index + 1 == lifted_count {
                 final_rows
             } else {
                 unsafe {
@@ -328,7 +326,7 @@ impl RelationTreePlanner {
                 }
             };
             current = unsafe {
-                self.wrap_scalar_subplan(root, current, lifted, estimated_rows)
+                self.wrap_lifted_predicate(root, current, lifted, estimated_rows)
             }?;
         }
         Some(current)
@@ -355,8 +353,8 @@ impl RelationTreePlanner {
             if !predicates.mark_applied(restriction) {
                 continue;
             }
-            if let Some(scalar) =
-                unsafe { Self::extract_scalar_subplan(root, restriction_ptr) }
+            if let Some(lifted) =
+                unsafe { LiftedPredicate::extract(root, restriction_ptr) }
             {
                 // Above an inner join a restriction filters the joined rows
                 // wherever it is placed. At any other join it decides
@@ -364,13 +362,12 @@ impl RelationTreePlanner {
                 if join_type != JoinType::Inner || restriction.pseudoconstant {
                     return None;
                 }
-                predicates.scalar.push(scalar);
+                predicates.lifted.push(lifted);
                 continue;
             }
             if restriction.pseudoconstant
                 || !unsafe {
                     SingleRelationCandidate::expression_is_safe(
-                        root,
                         restriction.clause.cast(),
                     )
                 }

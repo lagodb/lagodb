@@ -1,19 +1,18 @@
 //! One-time expression and output validation for decoded query plans.
 
 mod decimal;
+mod scalar;
 
 use std::mem;
 
-use lagodb_core::expr::{
-    ColumnRef, ExprType, PgBpcharSemantics, PgComparisonOp, PgIntegerWidening,
-    PgTextComparisonSemantics, RuntimeValueLayout,
-};
+use lagodb_core::expr::{ColumnRef, ExprType, RuntimeValueLayout};
 use lagodb_core::query_contract::OutputId;
 use pgrx::pg_sys;
 
 use super::{
-    CaseWhen, ExecutionExpr, ExecutionScalarRepr, FixedDecimalType, NumericRepr,
-    QueryNode, QueryPlanError, RelationValueRef, ScalarFunctionKind, ScalarSemantics,
+    CteNode, ExecutionExpr, FixedDecimalType, GroupingCall, GroupingSets, JoinNode,
+    ProjectExpr, QueryNode, QueryPlanError, RelationValueRef, ScalarSemantics,
+    SetOperationNode, WindowFunction,
 };
 
 struct NodeFacts {
@@ -21,14 +20,22 @@ struct NodeFacts {
     outputs: Vec<Option<OutputFact>>,
 }
 
+impl NodeFacts {
+    /// The fact of an output the node emits.
+    fn output(&self, output: OutputId) -> Result<OutputFact, QueryPlanError> {
+        self.outputs
+            .get(output.index())
+            .and_then(|fact| *fact)
+            .ok_or(QueryPlanError::OutputOutOfBounds {
+                index: output.index(),
+            })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct OutputFact {
     value_type: ExprType,
     execution_type: ExprType,
-    /// Whether a predicate over the defining node's rows may read the
-    /// output: aggregate groups and results, not DISTINCT keys or projected
-    /// results.
-    predicate_readable: bool,
     nullable: bool,
 }
 
@@ -49,6 +56,8 @@ impl OutputFact {
 pub(in crate::plan) struct PlanExpressionValidator<'a> {
     runtime_values: &'a RuntimeValueLayout,
     output_count: usize,
+    /// The column facts of each CTE a CteScan may read here.
+    ctes: &'a [Box<[OutputFact]>],
 }
 
 impl<'a> PlanExpressionValidator<'a> {
@@ -59,6 +68,7 @@ impl<'a> PlanExpressionValidator<'a> {
         Self {
             runtime_values,
             output_count,
+            ctes: &[],
         }
     }
 
@@ -114,7 +124,7 @@ impl<'a> PlanExpressionValidator<'a> {
                     let (value_type, execution_type) = match group.expression() {
                         ExecutionExpr::Output(output)
                         | ExecutionExpr::DecimalOutput { output, .. } => {
-                            let fact = self.predicate_output(*output, &input)?;
+                            let fact = input.output(*output)?;
                             (fact.value_type, fact.execution_type)
                         }
                         _ => (ty, group.execution_type()),
@@ -127,7 +137,6 @@ impl<'a> PlanExpressionValidator<'a> {
                     outputs[group.output().index()] = Some(OutputFact {
                         value_type: group.result_type(),
                         execution_type: group.execution_type(),
-                        predicate_readable: true,
                         nullable: true,
                     });
                 }
@@ -138,7 +147,10 @@ impl<'a> PlanExpressionValidator<'a> {
                             self.aggregate_argument_type(argument, &input)
                         })
                         .transpose()?;
-                    aggregate.validate_argument_type(argument_type)?;
+                    // The call validated the type it carries.
+                    if argument_type != aggregate.argument_type() {
+                        return Err(QueryPlanError::TupleLayoutTypeMismatch);
+                    }
                     for order in aggregate.order_by() {
                         let _ = self.expression_type(
                             order.expression(),
@@ -156,8 +168,18 @@ impl<'a> PlanExpressionValidator<'a> {
                     outputs[aggregate.output().index()] = Some(OutputFact {
                         value_type: aggregate.result_type(),
                         execution_type: aggregate.execution_result_type(),
-                        predicate_readable: true,
                         nullable: aggregate.nullable(),
+                    });
+                }
+                for call in aggregate
+                    .grouping_sets()
+                    .into_iter()
+                    .flat_map(GroupingSets::calls)
+                {
+                    outputs[call.output().index()] = Some(OutputFact {
+                        value_type: GroupingCall::result_type(),
+                        execution_type: GroupingCall::result_type(),
+                        nullable: false,
                     });
                 }
                 Ok(NodeFacts {
@@ -207,40 +229,69 @@ impl<'a> PlanExpressionValidator<'a> {
                     let _ = Self::column_type(filter.null_test(), &left)?;
                 }
                 if join_type.emits_right() {
-                    Ok(joined)
-                } else {
-                    Ok(left)
+                    return Ok(joined);
                 }
-            }
-            QueryNode::Distinct(distinct) => {
-                let input = self.validate_node(distinct.input())?;
-                let mut outputs = vec![None; self.output_count];
-                for key in distinct.keys() {
-                    let value_type = self.expression_type(
-                        key.expression(),
-                        &input,
-                        ScalarSemantics::Exact,
-                    )?;
-                    if value_type != key.result_type() {
-                        return Err(QueryPlanError::TupleLayoutTypeMismatch);
-                    }
-                    outputs[key.output().index()] = Some(OutputFact {
-                        value_type,
-                        execution_type: value_type,
-                        predicate_readable: false,
-                        nullable: true,
+                let mut emitted = left;
+                if let Some(output) = join.mark_output() {
+                    emitted.outputs[output.index()] = Some(OutputFact {
+                        value_type: JoinNode::mark_type(),
+                        execution_type: JoinNode::mark_type(),
+                        nullable: false,
                     });
                 }
-                Ok(NodeFacts {
-                    columns: Vec::new(),
-                    outputs,
-                })
+                Ok(emitted)
+            }
+            QueryNode::Window(window) => {
+                let mut facts = self.validate_node(window.input())?;
+                for call in window.calls() {
+                    // DataFusion partitions by the key's engine type, as it
+                    // groups (`GroupExpr::try_new`).
+                    for key in call.partition_by() {
+                        let execution_type = self.key_execution_type(key, &facts)?;
+                        if !ScalarSemantics::Exact
+                            .supports_hash_group_key(execution_type)
+                        {
+                            return Err(QueryPlanError::UnsupportedGroupKey);
+                        }
+                    }
+                    for order in call.order_by() {
+                        let value_type = self.expression_type(
+                            order.expression(),
+                            &facts,
+                            ScalarSemantics::Exact,
+                        )?;
+                        if value_type != order.value_type() {
+                            return Err(QueryPlanError::TupleLayoutTypeMismatch);
+                        }
+                    }
+                    if let WindowFunction::Aggregate(aggregate) = call.function() {
+                        let argument_type = aggregate
+                            .argument()
+                            .map(|argument| {
+                                self.aggregate_argument_type(argument, &facts)
+                            })
+                            .transpose()?;
+                        if argument_type != aggregate.argument_type() {
+                            return Err(QueryPlanError::TupleLayoutTypeMismatch);
+                        }
+                    }
+                }
+                // The calls read the input row only; the node emits it with
+                // their outputs beside.
+                for call in window.calls() {
+                    facts.outputs[call.output().index()] = Some(OutputFact {
+                        value_type: call.result_type(),
+                        execution_type: call.execution_type(),
+                        nullable: call.nullable(),
+                    });
+                }
+                Ok(facts)
             }
             QueryNode::Filter(filter) => {
                 let input = self.validate_node(filter.input())?;
                 // HAVING compares aggregate results in PostgreSQL's declared
                 // types; every other filter compares row values.
-                let domain = if matches!(filter.input(), QueryNode::Aggregate(_)) {
+                let domain = if filter.is_having() {
                     ScalarSemantics::Having
                 } else {
                     ScalarSemantics::Exact
@@ -251,58 +302,28 @@ impl<'a> PlanExpressionValidator<'a> {
             QueryNode::Project(project) => {
                 let input = self.validate_node(project.input())?;
                 let mut outputs = vec![None; self.output_count];
-                let projects_semantic_outputs = matches!(
-                    project.input(),
-                    QueryNode::Aggregate(_) | QueryNode::Distinct(_)
-                ) || matches!(
-                    project.input(),
-                    QueryNode::Filter(filter)
-                        if matches!(filter.input(), QueryNode::Aggregate(_))
-                );
                 for expression in project.expressions() {
-                    // A relation tree's outputs are those of aggregates inside
-                    // it, which a relation projection may read directly.
-                    if projects_semantic_outputs
-                        && !matches!(
-                            expression.expression(),
-                            ExecutionExpr::Output(_)
-                        )
-                    {
-                        return Err(QueryPlanError::UnsupportedTopology);
-                    }
-                    let (result_type, nullable) = match expression.expression() {
-                        ExecutionExpr::Output(output) => {
-                            let fact = input
-                                .outputs
-                                .get(output.index())
-                                .and_then(|fact| *fact)
-                                .ok_or(QueryPlanError::OutputOutOfBounds {
-                                    index: output.index(),
-                                })?;
-                            (fact.value_type, fact.nullable)
-                        }
-                        expression => (
-                            self.expression_type(
-                                expression,
-                                &input,
-                                ScalarSemantics::Exact,
-                            )?,
-                            true,
-                        ),
-                    };
-                    if result_type != expression.result_type() {
-                        return Err(QueryPlanError::TupleLayoutTypeMismatch);
-                    }
-                    // A slot may declare a non-null value nullable.
-                    if nullable && !expression.nullable() {
-                        return Err(QueryPlanError::TupleLayoutNullabilityMismatch);
-                    }
-                    outputs[expression.output().index()] = Some(OutputFact {
-                        value_type: result_type,
-                        execution_type: result_type,
-                        predicate_readable: false,
-                        nullable,
-                    });
+                    let fact = self.project_fact(expression, &input)?;
+                    outputs[expression.output().index()] = Some(fact);
+                }
+                Ok(NodeFacts {
+                    columns: Vec::new(),
+                    outputs,
+                })
+            }
+            QueryNode::SetOperation(operation) => {
+                self.validate_set_operation(operation)
+            }
+            QueryNode::Cte(cte) => self.validate_cte(cte),
+            // Each reference reads the CTE's columns as its own outputs.
+            QueryNode::CteScan(scan) => {
+                let columns = self
+                    .ctes
+                    .get(scan.cte().index())
+                    .ok_or(QueryPlanError::UnsupportedTopology)?;
+                let mut outputs = vec![None; self.output_count];
+                for (output, column) in scan.outputs().iter().zip(columns.iter()) {
+                    outputs[output.index()] = Some(*column);
                 }
                 Ok(NodeFacts {
                     columns: Vec::new(),
@@ -312,13 +333,7 @@ impl<'a> PlanExpressionValidator<'a> {
             QueryNode::Sort(sort) => {
                 let input = self.validate_node(sort.input())?;
                 for key in sort.keys() {
-                    let fact = input
-                        .outputs
-                        .get(key.output().index())
-                        .and_then(|fact| *fact)
-                        .ok_or(QueryPlanError::OutputOutOfBounds {
-                            index: key.output().index(),
-                        })?;
+                    let fact = input.output(key.output())?;
                     if fact.value_type != key.result_type() {
                         return Err(QueryPlanError::UnsupportedSortKey);
                     }
@@ -343,6 +358,150 @@ impl<'a> PlanExpressionValidator<'a> {
                 Ok(input)
             }
         }
+    }
+
+    /// Validate each definition reading only the CTEs before it, then the
+    /// input reading all of them.
+    fn validate_cte(&self, cte: &CteNode) -> Result<NodeFacts, QueryPlanError> {
+        let mut ctes = Vec::with_capacity(cte.definitions().len());
+        for definition in cte.definitions() {
+            let facts = self.reading(&ctes).validate_node(definition.body())?;
+            let columns = definition
+                .outputs()
+                .iter()
+                .map(|output| {
+                    facts.outputs.get(output.index()).copied().flatten().ok_or(
+                        QueryPlanError::OutputOutOfBounds {
+                            index: output.index(),
+                        },
+                    )
+                })
+                .collect::<Result<Box<[_]>, _>>()?;
+            ctes.push(columns);
+        }
+        self.reading(&ctes).validate_node(cte.input())
+    }
+
+    fn reading<'b>(
+        &self,
+        ctes: &'b [Box<[OutputFact]>],
+    ) -> PlanExpressionValidator<'b>
+    where
+        'a: 'b,
+    {
+        PlanExpressionValidator {
+            runtime_values: self.runtime_values,
+            output_count: self.output_count,
+            ctes,
+        }
+    }
+
+    /// Every input's column has the same value and engine types; a distinct
+    /// operation compares rows by hashing each column's engine values, as a
+    /// grouping key does ([`GroupExpr::try_new`](super::GroupExpr::try_new)).
+    fn validate_set_operation(
+        &self,
+        operation: &SetOperationNode,
+    ) -> Result<NodeFacts, QueryPlanError> {
+        let mut columns: Vec<Option<OutputFact>> =
+            vec![None; operation.outputs().len()];
+        for input in operation.inputs() {
+            let facts = self.validate_node(input)?;
+            let input_columns = SetOperationNode::input_columns(input)
+                .ok_or(QueryPlanError::UnsupportedTopology)?;
+            for (column, output) in columns.iter_mut().zip(input_columns) {
+                let fact = facts.output(output)?;
+                *column = Some(match *column {
+                    None => fact,
+                    Some(first)
+                        if first.value_type == fact.value_type
+                            && first.execution_type == fact.execution_type =>
+                    {
+                        OutputFact {
+                            nullable: first.nullable || fact.nullable,
+                            ..first
+                        }
+                    }
+                    Some(_) => return Err(QueryPlanError::TupleLayoutTypeMismatch),
+                });
+            }
+        }
+        let mut outputs = vec![None; self.output_count];
+        for (output, column) in operation.outputs().iter().zip(columns) {
+            let column = column.ok_or(QueryPlanError::UnsupportedTopology)?;
+            // JSONB inputs need not share one Arrow type, as CASE branches
+            // need not.
+            if column.value_type.type_oid == pg_sys::JSONBOID {
+                return Err(QueryPlanError::TupleLayoutTypeMismatch);
+            }
+            if operation.kind().is_distinct()
+                && !ScalarSemantics::Exact
+                    .supports_hash_group_key(column.execution_type)
+            {
+                return Err(QueryPlanError::UnsupportedGroupKey);
+            }
+            outputs[output.index()] = Some(column);
+        }
+        Ok(NodeFacts {
+            columns: Vec::new(),
+            outputs,
+        })
+    }
+
+    /// The output one projected expression defines. A projection forwards
+    /// an input output in the types its producer declares, as a group key
+    /// reads it; any other expression executes in its own engine type. A
+    /// derived relation's outer predicates read the result.
+    fn project_fact(
+        &self,
+        expression: &ProjectExpr,
+        input: &NodeFacts,
+    ) -> Result<OutputFact, QueryPlanError> {
+        let (value_type, execution_type, nullable) = match expression.expression() {
+            // A projection may forward any output, a DISTINCT key too.
+            ExecutionExpr::Output(output) => {
+                let fact = input.output(*output)?;
+                (fact.value_type, fact.execution_type, fact.nullable)
+            }
+            ExecutionExpr::DecimalOutput { output, .. } => {
+                // Checks the decimal type against the output's.
+                let _ = self.expression_type(
+                    expression.expression(),
+                    input,
+                    ScalarSemantics::Exact,
+                )?;
+                let fact = input.output(*output)?;
+                (fact.value_type, fact.execution_type, fact.nullable)
+            }
+            value => {
+                let value_type =
+                    self.expression_type(value, input, ScalarSemantics::Exact)?;
+                // A NUMERIC runtime value binds as an approximate Float64
+                // (`ExecutionScalarRepr::for_runtime_value`), so no output
+                // carries it as the NUMERIC its column declares. A constant
+                // has its exact fixed decimal (`ExecutionExpr::DecimalValue`).
+                if matches!(value, ExecutionExpr::Value(_))
+                    && value_type.type_oid == pg_sys::NUMERICOID
+                {
+                    return Err(QueryPlanError::UnsupportedRuntimeValueType);
+                }
+                let execution_type =
+                    value.execution_type_hint().unwrap_or(value_type);
+                (value_type, execution_type, true)
+            }
+        };
+        if value_type != expression.result_type() {
+            return Err(QueryPlanError::TupleLayoutTypeMismatch);
+        }
+        // A slot may declare a non-null value nullable.
+        if nullable && !expression.nullable() {
+            return Err(QueryPlanError::TupleLayoutNullabilityMismatch);
+        }
+        Ok(OutputFact {
+            value_type,
+            execution_type,
+            nullable,
+        })
     }
 
     fn column_type(
@@ -373,501 +532,21 @@ impl<'a> PlanExpressionValidator<'a> {
         }
     }
 
-    fn validate_boolean(
+    /// The engine type a key expression executes in: an input output's
+    /// as its producer declares it, or the expression's own.
+    fn key_execution_type(
         &self,
         expression: &ExecutionExpr,
         facts: &NodeFacts,
-        domain: ScalarSemantics,
-    ) -> Result<(), QueryPlanError> {
-        if self.expression_type(expression, facts, domain)?.type_oid
-            != pg_sys::BOOLOID
-        {
-            return Err(QueryPlanError::UnsupportedPredicate);
-        }
-        Ok(())
-    }
-
-    fn expression_type(
-        &self,
-        expression: &ExecutionExpr,
-        facts: &NodeFacts,
-        domain: ScalarSemantics,
     ) -> Result<ExprType, QueryPlanError> {
+        let value_type =
+            self.expression_type(expression, facts, ScalarSemantics::Exact)?;
         match expression {
-            ExecutionExpr::Column(column) => facts
-                .columns
-                .iter()
-                .find(|candidate| {
-                    (**candidate).same_storage_column(*column)
-                        && (*column).has_binary_compatible_value()
-                })
-                .map(|_| column.value_type)
-                .ok_or(QueryPlanError::MissingProjectedColumn),
-            ExecutionExpr::Value(value) => {
-                let value_type = self
-                    .runtime_values
-                    .values()
-                    .get(value.index())
-                    .map(|spec| spec.value_type)
-                    .ok_or(QueryPlanError::RuntimeValueOutOfBounds)?;
-                ExecutionScalarRepr::for_runtime_value(value_type)
-                    .ok_or(QueryPlanError::UnsupportedRuntimeValueType)?;
-                Ok(value_type)
+            ExecutionExpr::Output(output)
+            | ExecutionExpr::DecimalOutput { output, .. } => {
+                Ok(facts.output(*output)?.execution_type)
             }
-            ExecutionExpr::DecimalValue {
-                value,
-                decimal_type,
-            } => {
-                let spec = self
-                    .runtime_values
-                    .values()
-                    .get(value.index())
-                    .ok_or(QueryPlanError::RuntimeValueOutOfBounds)?;
-                if spec.value_type.type_oid != pg_sys::NUMERICOID
-                    || spec.value_type.collation != pg_sys::InvalidOid
-                    || !spec.source_kind.is_static()
-                {
-                    return Err(QueryPlanError::UnsupportedRuntimeValueType);
-                }
-                Ok(decimal_type.value_type())
-            }
-            ExecutionExpr::DecimalArithmetic {
-                operator,
-                left,
-                right,
-                result_type,
-            } => self.validate_decimal_arithmetic(
-                *operator,
-                [left, right],
-                *result_type,
-                facts,
-                domain,
-            ),
-            ExecutionExpr::IntegerToDecimal { value, result_type } => {
-                self.validate_integer_to_decimal(value, *result_type, facts, domain)
-            }
-            ExecutionExpr::DecimalBoundComparison {
-                operand,
-                bound,
-                operand_type,
-                ..
-            } => self.validate_decimal_bound_comparison(
-                operand,
-                *bound,
-                *operand_type,
-                facts,
-                domain,
-            ),
-            ExecutionExpr::BpcharValue { value, semantics } => {
-                let spec = self
-                    .runtime_values
-                    .values()
-                    .get(value.index())
-                    .ok_or(QueryPlanError::RuntimeValueOutOfBounds)?;
-                if spec.value_type.type_oid != pg_sys::BPCHAROID
-                    || !spec.source_kind.is_static()
-                {
-                    return Err(QueryPlanError::UnsupportedRuntimeValueType);
-                }
-                Ok(ExprType {
-                    typmod: semantics.typmod(),
-                    ..spec.value_type
-                })
-            }
-            ExecutionExpr::Output(output) => {
-                let fact = self.predicate_output(*output, facts)?;
-                Ok(fact.predicate_type())
-            }
-            ExecutionExpr::DecimalOutput {
-                output,
-                decimal_type,
-            } => {
-                let fact = self.predicate_output(*output, facts)?;
-                if FixedDecimalType::for_type(fact.execution_type)
-                    != Some(*decimal_type)
-                {
-                    return Err(QueryPlanError::TupleLayoutTypeMismatch);
-                }
-                Ok(fact.predicate_type())
-            }
-            ExecutionExpr::Comparison {
-                operator,
-                left: left_expression,
-                right: right_expression,
-            } => {
-                let left = self.expression_type(left_expression, facts, domain)?;
-                let right = self.expression_type(right_expression, facts, domain)?;
-                // A built-in NUMERIC operator compares the operands' engine
-                // representations, which PostgreSQL's value types leave
-                // unbounded.
-                if domain.numeric_comparison(*operator).is_some() {
-                    self.numeric_repr(left_expression, facts)
-                        .zip(self.numeric_repr(right_expression, facts))
-                        .and_then(|(left, right)| {
-                            domain.numeric_repr_comparison(*operator, left, right)
-                        })
-                        .ok_or(QueryPlanError::UnsupportedPredicate)?;
-                    return Ok(Self::boolean_type());
-                }
-                if left.type_oid == pg_sys::BPCHAROID {
-                    Self::validate_bpchar_comparison(
-                        domain,
-                        *operator,
-                        (left_expression, left),
-                        (right_expression, right),
-                    )?;
-                    return Ok(Self::boolean_type());
-                }
-                domain
-                    .comparison(*operator, left, right)
-                    .ok_or(QueryPlanError::UnsupportedPredicate)?;
-                Ok(Self::boolean_type())
-            }
-            ExecutionExpr::IsNull(value) | ExecutionExpr::IsNotNull(value) => {
-                let _ = self.expression_type(value, facts, domain)?;
-                Ok(Self::boolean_type())
-            }
-            ExecutionExpr::IsNan(value) | ExecutionExpr::IsNotNan(value) => {
-                let value_type = self.expression_type(value, facts, domain)?;
-                if !matches!(
-                    value_type.type_oid,
-                    pg_sys::FLOAT4OID | pg_sys::FLOAT8OID
-                ) || value_type.typmod != -1
-                    || value_type.collation != pg_sys::InvalidOid
-                {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                Ok(Self::boolean_type())
-            }
-            ExecutionExpr::StrictTrue(value) | ExecutionExpr::StrictFalse(value) => {
-                if !matches!(value.as_ref(), ExecutionExpr::Column(_)) {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                let value_type = self.expression_type(value, facts, domain)?;
-                // Exactly the planner's producers: NaN comparisons over floats,
-                // date/timestamp comparisons that no date can satisfy, and
-                // character(n) equality with a constant wider than the column.
-                let produced = match value_type.type_oid {
-                    pg_sys::FLOAT4OID | pg_sys::FLOAT8OID | pg_sys::DATEOID => {
-                        value_type.typmod == -1
-                            && value_type.collation == pg_sys::InvalidOid
-                    }
-                    pg_sys::BPCHAROID => {
-                        PgBpcharSemantics::for_type(value_type).is_some()
-                    }
-                    _ => false,
-                };
-                if !produced {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                Ok(Self::boolean_type())
-            }
-            ExecutionExpr::BooleanTest { value, .. } => {
-                self.validate_boolean(value, facts, domain)?;
-                Ok(Self::boolean_type())
-            }
-            ExecutionExpr::And(children) | ExecutionExpr::Or(children) => {
-                if children.is_empty() {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                for child in children {
-                    self.validate_boolean(child, facts, domain)?;
-                }
-                Ok(Self::boolean_type())
-            }
-            ExecutionExpr::Not(child) => {
-                self.validate_boolean(child, facts, domain)?;
-                Ok(Self::boolean_type())
-            }
-            ExecutionExpr::Relabel { value, result_type } => {
-                let input_type = self.expression_type(value, facts, domain)?;
-                if unsafe {
-                    !pg_sys::IsBinaryCoercible(
-                        input_type.type_oid,
-                        result_type.type_oid,
-                    )
-                } {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                Ok(*result_type)
-            }
-            ExecutionExpr::WidenInteger { value, result_type } => {
-                let input_type = self.expression_type(value, facts, domain)?;
-                if input_type.typmod != -1
-                    || result_type.typmod != -1
-                    || input_type.collation != pg_sys::InvalidOid
-                    || result_type.collation != pg_sys::InvalidOid
-                    || PgIntegerWidening::for_types(
-                        input_type.type_oid,
-                        result_type.type_oid,
-                    )
-                    .is_none()
-                {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                Ok(*result_type)
-            }
-            ExecutionExpr::Case {
-                when_then,
-                else_expr,
-                result_type,
-            } => {
-                // JSONBOID does not establish one physical Arrow type for
-                // all branches: a struct and a map are both valid JSONB
-                // outputs. Materializing either is supported, but combining
-                // them inside DataFusion requires a separate semantic rule.
-                if when_then.is_empty() || result_type.type_oid == pg_sys::JSONBOID {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                if let Some(common) = expression.decimal_type() {
-                    for branch in when_then {
-                        self.validate_boolean(branch.when(), facts, domain)?;
-                    }
-                    self.validate_decimal_branches(
-                        when_then
-                            .iter()
-                            .map(CaseWhen::then)
-                            .chain(else_expr.as_deref()),
-                        common,
-                        *result_type,
-                        facts,
-                        domain,
-                    )?;
-                    return Ok(*result_type);
-                }
-                for branch in when_then {
-                    self.validate_boolean(branch.when(), facts, domain)?;
-                    if self.expression_type(branch.then(), facts, domain)?
-                        != *result_type
-                    {
-                        return Err(QueryPlanError::TupleLayoutTypeMismatch);
-                    }
-                }
-                if let Some(else_expr) = else_expr
-                    && self.expression_type(else_expr, facts, domain)? != *result_type
-                {
-                    return Err(QueryPlanError::TupleLayoutTypeMismatch);
-                }
-                Ok(*result_type)
-            }
-            ExecutionExpr::InList { value, list, .. } => {
-                if list.is_empty() {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                let value_type = self.expression_type(value, facts, domain)?;
-                if value_type.type_oid == pg_sys::BPCHAROID {
-                    for item in list {
-                        self.expression_type(item, facts, domain)?;
-                    }
-                    Self::validate_bpchar_in_list((value, value_type), list)?;
-                    return Ok(Self::boolean_type());
-                }
-                // An integer NUMERIC value matches integers: int4 values bound
-                // from the NUMERIC list, or the integers under its casts.
-                let is_integer = |repr| matches!(repr, Some(NumericRepr::Integer(_)));
-                if value_type.type_oid == pg_sys::NUMERICOID
-                    && is_integer(self.numeric_repr(value, facts))
-                {
-                    for item in list {
-                        self.expression_type(item, facts, domain)?;
-                        if !is_integer(self.numeric_repr(item, facts)) {
-                            return Err(QueryPlanError::UnsupportedPredicate);
-                        }
-                    }
-                    return Ok(Self::boolean_type());
-                }
-                if !ScalarSemantics::Exact.supports_type(value_type) {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                let decimal = FixedDecimalType::for_type(value_type);
-                if decimal
-                    .is_some_and(|decimal| value.decimal_type() != Some(decimal))
-                {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                for item in list {
-                    let item_type = self.expression_type(item, facts, domain)?;
-                    if item_type != value_type
-                        && !(value_type.type_oid == pg_sys::TEXTOID
-                            && item_type.type_oid == pg_sys::TEXTOID
-                            && item_type.typmod == value_type.typmod)
-                    {
-                        return Err(QueryPlanError::TupleLayoutTypeMismatch);
-                    }
-                    if decimal
-                        .is_some_and(|decimal| item.decimal_type() != Some(decimal))
-                    {
-                        return Err(QueryPlanError::UnsupportedPredicate);
-                    }
-                }
-                Ok(Self::boolean_type())
-            }
-            ExecutionExpr::Function {
-                kind,
-                arguments,
-                input_collation,
-                result_type,
-            } => {
-                if matches!(
-                    kind,
-                    ScalarFunctionKind::Add
-                        | ScalarFunctionKind::Subtract
-                        | ScalarFunctionKind::Multiply
-                        | ScalarFunctionKind::Divide
-                ) && result_type.type_oid == pg_sys::NUMERICOID
-                {
-                    return self.validate_float_numeric_arithmetic(
-                        *kind,
-                        arguments,
-                        *input_collation,
-                        *result_type,
-                        facts,
-                        domain,
-                    );
-                }
-                if *kind == ScalarFunctionKind::Coalesce
-                    && let Some(common) = expression.decimal_type()
-                {
-                    self.validate_decimal_branches(
-                        arguments.iter(),
-                        common,
-                        *result_type,
-                        facts,
-                        domain,
-                    )?;
-                    return Ok(*result_type);
-                }
-                let mut argument_types = Vec::with_capacity(arguments.len());
-                for argument in arguments {
-                    argument_types
-                        .push(self.expression_type(argument, facts, domain)?);
-                }
-                if !kind.supports_signature(
-                    &argument_types,
-                    *input_collation,
-                    *result_type,
-                ) {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                Ok(*result_type)
-            }
-            ExecutionExpr::Postgres(postgres) => {
-                if postgres.serialized().to_bytes().is_empty() {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                if postgres.inputs().len() > pg_sys::MaxTupleAttributeNumber as usize
-                {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                if ExecutionScalarRepr::for_postgres_eval(postgres.result_type())
-                    .is_none()
-                {
-                    return Err(QueryPlanError::UnsupportedPredicate);
-                }
-                for input in postgres.inputs() {
-                    if ExecutionScalarRepr::for_postgres_eval(input.value_type())
-                        .is_none()
-                    {
-                        return Err(QueryPlanError::UnsupportedPredicate);
-                    }
-                    if !matches!(
-                        input.expression(),
-                        ExecutionExpr::Column(_)
-                            | ExecutionExpr::Value(_)
-                            | ExecutionExpr::Output(_)
-                    ) {
-                        return Err(QueryPlanError::UnsupportedPredicate);
-                    }
-                    if self.expression_type(input.expression(), facts, domain)?
-                        != input.value_type()
-                    {
-                        return Err(QueryPlanError::TupleLayoutTypeMismatch);
-                    }
-                }
-                Ok(postgres.result_type())
-            }
-        }
-    }
-
-    /// The fact of an output a predicate reads. Only outputs the input node
-    /// emits are visible, and only aggregate outputs may be read.
-    fn predicate_output(
-        &self,
-        output: OutputId,
-        facts: &NodeFacts,
-    ) -> Result<OutputFact, QueryPlanError> {
-        let fact = facts
-            .outputs
-            .get(output.index())
-            .and_then(|fact| *fact)
-            .ok_or(QueryPlanError::OutputOutOfBounds {
-                index: output.index(),
-            })?;
-        if !fact.predicate_readable {
-            return Err(QueryPlanError::UnsupportedPredicate);
-        }
-        Ok(fact)
-    }
-
-    const fn boolean_type() -> ExprType {
-        ExprType {
-            type_oid: pg_sys::BOOLOID,
-            typmod: -1,
-            collation: pg_sys::InvalidOid,
-        }
-    }
-
-    /// A `bpchar` comparison holds only between a `character(n)` column and a
-    /// value padded to that column's width.
-    fn validate_bpchar_comparison(
-        semantics: ScalarSemantics,
-        operator: PgComparisonOp,
-        left: (&ExecutionExpr, ExprType),
-        right: (&ExecutionExpr, ExprType),
-    ) -> Result<(), QueryPlanError> {
-        let ((column, padded), value) = match (left.0, right.0) {
-            (
-                ExecutionExpr::Column(_),
-                ExecutionExpr::BpcharValue { semantics, .. },
-            ) => ((left.1, *semantics), right.1),
-            (
-                ExecutionExpr::BpcharValue { semantics, .. },
-                ExecutionExpr::Column(_),
-            ) => ((right.1, *semantics), left.1),
-            _ => return Err(QueryPlanError::UnsupportedPredicate),
-        };
-        match semantics.bpchar_comparison(operator, column, value) {
-            Some((_, proven)) if proven == padded => Ok(()),
-            _ => Err(QueryPlanError::UnsupportedPredicate),
-        }
-    }
-
-    /// A `bpchar` membership holds only between a `character(n)` column under
-    /// a deterministic collation and values padded to that column's width.
-    fn validate_bpchar_in_list(
-        (value, value_type): (&ExecutionExpr, ExprType),
-        list: &[ExecutionExpr],
-    ) -> Result<(), QueryPlanError> {
-        let column = PgBpcharSemantics::for_type(value_type)
-            .filter(|_| {
-                matches!(value, ExecutionExpr::Column(_))
-                    && unsafe {
-                        PgTextComparisonSemantics::for_equality_collation(
-                            value_type.collation,
-                        )
-                    }
-                    .is_some()
-            })
-            .ok_or(QueryPlanError::UnsupportedPredicate)?;
-        if list.iter().all(|item| {
-            matches!(
-                item,
-                ExecutionExpr::BpcharValue { semantics, .. } if *semantics == column
-            )
-        }) {
-            Ok(())
-        } else {
-            Err(QueryPlanError::UnsupportedPredicate)
+            value => Ok(value.execution_type_hint().unwrap_or(value_type)),
         }
     }
 }

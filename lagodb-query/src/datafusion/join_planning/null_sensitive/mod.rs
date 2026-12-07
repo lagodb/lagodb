@@ -35,6 +35,8 @@ use datafusion::physical_planner::{
 pub(in crate::datafusion) use self::exec::NullSensitiveAntiJoinExec;
 use crate::datafusion::compiler::NullSensitiveAntiJoin;
 use crate::datafusion::join_planning::adaptive::AdaptiveHashJoinExec;
+use crate::datafusion::parallel::CteStagePlanner;
+use crate::datafusion::physical_plan::CteScanInstancePlanner;
 
 /// DataFusion's physical planner, with the logical nodes LagoDB compiles.
 #[derive(Debug)]
@@ -47,9 +49,11 @@ impl QueryPlanner for LagoQueryPlanner {
         logical_plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(
-            NullSensitiveAntiJoinPlanner,
-        )])
+        DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(NullSensitiveAntiJoinPlanner),
+            Arc::new(CteScanInstancePlanner),
+            Arc::new(CteStagePlanner),
+        ])
         .create_physical_plan(logical_plan, session)
         .await
     }

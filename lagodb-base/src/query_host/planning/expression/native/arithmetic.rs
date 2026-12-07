@@ -1,13 +1,15 @@
 //! Built-in integer and floating-point arithmetic operators, the integer
-//! `mod()` functions, and the casts PostgreSQL inserts between integer and
-//! float operands (`pg_operator.dat`, `pg_proc.dat`, `pg_cast.dat`).
-//! PostgreSQL has no mixed integer/float operator: it casts the integer
-//! operand to float first.
+//! `mod()` functions, the casts PostgreSQL inserts between integer and float
+//! operands (`pg_operator.dat`, `pg_proc.dat`, `pg_cast.dat`), and date
+//! arithmetic in days. PostgreSQL has no mixed integer/float operator: it
+//! casts the integer operand to float first. `int4 + date` is the SQL
+//! function `integer_pl_date`, which the planner inlines into `date_pli`.
 
 use lagodb_query::plan::ScalarFunctionKind::{
-    self, Add, Divide, FloatCast, Modulo, Multiply, Subtract,
+    self, Add, DateAddDays, DateSubtractDays, Divide, FloatCast, Modulo, Multiply,
+    Subtract,
 };
-use pgrx::pg_sys::{self, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID};
+use pgrx::pg_sys::{self, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID};
 
 use super::FunctionSignature;
 
@@ -84,6 +86,9 @@ impl FunctionSignature {
             pg_sys::F_FLOAT8_INT4 => (FloatCast, &[INT4OID], FLOAT8OID),
             pg_sys::F_FLOAT8_INT8 => (FloatCast, &[INT8OID], FLOAT8OID),
             pg_sys::F_FLOAT8_FLOAT4 => (FloatCast, &[FLOAT4OID], FLOAT8OID),
+            pg_sys::F_DATE_PLI => (DateAddDays, &[DATEOID, INT4OID], DATEOID),
+            pg_sys::F_DATE_MII => (DateSubtractDays, &[DATEOID, INT4OID], DATEOID),
+            pg_sys::F_DATE_MI => (Subtract, &[DATEOID, DATEOID], INT4OID),
             _ => return None,
         };
         Some(Self {

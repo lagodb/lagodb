@@ -124,13 +124,18 @@ impl PreparedPhysicalPlan {
         }
     }
 
+    /// Start the serial plan inside `runtime`'s context: operators that
+    /// combine partitions spawn their input tasks in `execute`, as the
+    /// parallel run's `start` does.
     pub(super) fn execute_serial(
         &mut self,
+        runtime: &ParallelRuntime,
     ) -> Result<SendableRecordBatchStream, QueryExecutionError> {
         let Self::Serial(serial) = self else {
             unreachable!("serial execution requires a prepared serial plan")
         };
         serial.executed = true;
+        let _entered = runtime.runtime().enter();
         serial
             .plan
             .execute(serial.session.task_ctx())

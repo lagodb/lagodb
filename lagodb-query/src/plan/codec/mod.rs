@@ -3,6 +3,11 @@
 mod expression;
 mod expression_leaf;
 mod wire;
+mod wire_aggregate;
+mod wire_cte;
+mod wire_derived;
+mod wire_grouping;
+mod wire_window;
 
 use lagodb_core::expr::{
     ExprType, ExpressionCodecError, ExpressionPlanDataDecode,
@@ -14,9 +19,8 @@ use pgrx::pg_sys;
 
 use super::ir::PlanExpressionValidator;
 use super::ir::{
-    AggCall, AggregateArguments, AggregateNode, DistinctExpr, ExecutionExpr,
-    GroupExpr, ProjectExpr, ProjectNode, QueryFragment, QueryNode, QueryPlanError,
-    ScanNode,
+    AggCall, AggregateArguments, AggregateNode, ExecutionExpr, ProjectExpr,
+    ProjectNode, QueryFragment, QueryNode, QueryPlanError, ScanNode,
 };
 use super::layout::QueryTupleLayout;
 
@@ -32,6 +36,12 @@ pub enum QueryPlanDataError {
     UnknownNodeKind { found: i32 },
     #[error("query plan contains unknown join type {found}")]
     UnknownJoinType { found: i32 },
+    #[error("query plan contains unknown set operation kind {found}")]
+    UnknownSetOperationKind { found: i32 },
+    #[error("query plan contains unknown window function {found}")]
+    UnknownWindowFunction { found: i32 },
+    #[error("query plan contains unknown window frame {found}")]
+    UnknownWindowFrame { found: i32 },
     #[error("query plan contains unknown expression kind {found}")]
     UnknownExpressionKind { found: i32 },
     #[error("query plan contains unknown PostgreSQL expression volatility {found}")]
@@ -75,6 +85,7 @@ impl QueryPlanData {
         let aggregate = AggCall::try_new(
             function_oid,
             AggregateArguments::None,
+            None,
             false,
             None,
             result,
@@ -98,6 +109,7 @@ impl QueryPlanData {
                 output,
                 false,
             )]),
+            8,
         )));
         Self::new(
             fragment,
@@ -151,26 +163,24 @@ impl QueryPlanData {
             .fragment
             .output_project()
             .expect("query topology validation requires an output Project");
-        if project.expressions().len() != self.tuple_layout.len()
-            || project
-                .expressions()
-                .iter()
-                .zip(self.tuple_layout.slots())
-                .any(|(expression, slot)| expression.output() != slot.output())
-        {
+        if project.expressions().len() != self.tuple_layout.len() {
             return Err(QueryPlanError::TupleLayoutOutputMismatch);
         }
-        for slot in self.tuple_layout.slots() {
-            let (result_type, nullable) =
-                Self::output_semantics(self.fragment.root(), slot.output())
-                    .ok_or(QueryPlanError::TupleLayoutOutputMismatch)?;
+        // Each slot reads the output Project's expression at its position.
+        for (expression, slot) in
+            project.expressions().iter().zip(self.tuple_layout.slots())
+        {
+            if expression.output() != slot.output() {
+                return Err(QueryPlanError::TupleLayoutOutputMismatch);
+            }
+            let result_type = expression.result_type();
             if slot.type_oid() != result_type.type_oid
                 || slot.typmod() != result_type.typmod
                 || slot.collation() != result_type.collation
             {
                 return Err(QueryPlanError::TupleLayoutTypeMismatch);
             }
-            if slot.nullable() != nullable {
+            if slot.nullable() != expression.nullable() {
                 return Err(QueryPlanError::TupleLayoutNullabilityMismatch);
             }
         }
@@ -184,28 +194,12 @@ impl QueryPlanData {
         match node {
             QueryNode::Scan(_) => 0,
             QueryNode::Join(join) => Self::semantic_output_count(join.left())
-                .max(Self::semantic_output_count(join.right())),
+                .max(Self::semantic_output_count(join.right()))
+                .max(join.mark_output().map_or(0, |output| output.index() + 1)),
             QueryNode::Aggregate(aggregate) => aggregate
-                .groups()
-                .iter()
-                .map(GroupExpr::output)
-                .chain(aggregate.aggregates().iter().map(AggCall::output))
+                .outputs()
                 .map(|output| output.index() + 1)
-                .chain(std::iter::once(Self::semantic_output_count(
-                    aggregate.input(),
-                )))
-                .max()
-                .unwrap_or(0),
-            QueryNode::Distinct(distinct) => distinct
-                .keys()
-                .iter()
-                .map(DistinctExpr::output)
-                .map(|output| output.index() + 1)
-                .chain(std::iter::once(Self::semantic_output_count(
-                    distinct.input(),
-                )))
-                .max()
-                .unwrap_or(0),
+                .fold(Self::semantic_output_count(aggregate.input()), usize::max),
             QueryNode::Filter(filter) => Self::semantic_output_count(filter.input()),
             QueryNode::Sort(sort) => Self::semantic_output_count(sort.input()),
             QueryNode::Limit(limit) => Self::semantic_output_count(limit.input()),
@@ -213,49 +207,30 @@ impl QueryPlanData {
                 .expressions()
                 .iter()
                 .map(|expression| expression.output().index() + 1)
-                .chain(std::iter::once(Self::semantic_output_count(
-                    project.input(),
-                )))
+                .fold(Self::semantic_output_count(project.input()), usize::max),
+            QueryNode::SetOperation(operation) => operation
+                .outputs()
+                .iter()
+                .map(|output| output.index() + 1)
+                .chain(operation.inputs().iter().map(Self::semantic_output_count))
                 .max()
                 .unwrap_or(0),
-        }
-    }
-
-    fn output_semantics(
-        node: &QueryNode,
-        output: OutputId,
-    ) -> Option<(ExprType, bool)> {
-        match node {
-            QueryNode::Scan(_) | QueryNode::Join(_) => None,
-            QueryNode::Aggregate(aggregate) => aggregate
-                .groups()
+            QueryNode::Window(window) => window
+                .calls()
                 .iter()
-                .find(|group| group.output() == output)
-                .map(|group| (group.result_type(), true))
-                .or_else(|| {
-                    aggregate
-                        .aggregates()
-                        .iter()
-                        .find(|aggregate| aggregate.output() == output)
-                        .map(|aggregate| {
-                            (aggregate.result_type(), aggregate.nullable())
-                        })
-                }),
-            QueryNode::Distinct(distinct) => distinct
-                .keys()
+                .map(|call| call.output().index() + 1)
+                .fold(Self::semantic_output_count(window.input()), usize::max),
+            QueryNode::Cte(cte) => cte
+                .definitions()
                 .iter()
-                .find(|key| key.output() == output)
-                .map(|key| (key.result_type(), true)),
-            QueryNode::Filter(filter) => {
-                Self::output_semantics(filter.input(), output)
-            }
-            QueryNode::Sort(sort) => Self::output_semantics(sort.input(), output),
-            QueryNode::Limit(limit) => Self::output_semantics(limit.input(), output),
-            QueryNode::Project(project) => project
-                .expressions()
+                .map(|definition| Self::semantic_output_count(definition.body()))
+                .fold(Self::semantic_output_count(cte.input()), usize::max),
+            QueryNode::CteScan(scan) => scan
+                .outputs()
                 .iter()
-                .find(|expression| expression.output() == output)
-                .map(|expression| (expression.result_type(), expression.nullable())),
+                .map(|output| output.index() + 1)
+                .max()
+                .unwrap_or(0),
         }
     }
 

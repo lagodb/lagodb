@@ -11,6 +11,8 @@
 //! A range is read whole, its batches sharing one buffer of exactly its
 //! bytes, or chunk by chunk, as DataFusion reads its own spill files.
 
+use std::borrow::Cow;
+use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::slice;
@@ -26,9 +28,9 @@ use datafusion::arrow::ipc::writer::{
     DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions,
     write_message,
 };
-use datafusion::common::Result;
+use datafusion::common::{DataFusionError, Result};
 
-use super::{BackendTempFile, SPILL_CHUNK_BYTES};
+use super::{BackendTempFile, SPILL_CHUNK_BYTES, SharedFiles};
 
 const OFFSET_BYTES: u64 = size_of::<u64>() as u64;
 
@@ -41,6 +43,8 @@ pub(in crate::datafusion) struct BucketRunFormat {
     /// Dictionary ids follow schema order from zero, so a segment's own
     /// tracker reproduces them by drawing this many.
     dictionaries: usize,
+    /// Whether the schema has a view column, which a segment compacts.
+    has_views: bool,
 }
 
 impl BucketRunFormat {
@@ -57,6 +61,9 @@ impl BucketRunFormat {
             &options,
         );
         let dictionaries = tracker.dict_id().len();
+        let has_views = schema.fields().iter().any(|field| {
+            matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
+        });
         let mut schema_message = Vec::new();
         write_message(&mut schema_message, encoded, &options)?;
         Ok(Self {
@@ -65,6 +72,7 @@ impl BucketRunFormat {
             options,
             generator,
             dictionaries,
+            has_views,
         })
     }
 
@@ -79,7 +87,7 @@ impl BucketRunFormat {
         context: &mut IpcWriteContext,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let batch = Self::compact_views(batch)?;
+        let batch = self.compact_views(batch)?;
         let mut tracker = DictionaryTracker::new(false);
         for _ in 0..self.dictionaries {
             tracker.next_dict_id();
@@ -97,11 +105,12 @@ impl BucketRunFormat {
     /// IPC writes every data buffer a view array references, and a segment is
     /// gathered from whole input batches, so views are rewritten over their
     /// own bytes first.
-    fn compact_views(batch: &RecordBatch) -> Result<RecordBatch> {
-        if !batch.schema().fields().iter().any(|field| {
-            matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
-        }) {
-            return Ok(batch.clone());
+    fn compact_views<'batch>(
+        &self,
+        batch: &'batch RecordBatch,
+    ) -> Result<Cow<'batch, RecordBatch>> {
+        if !self.has_views {
+            return Ok(Cow::Borrowed(batch));
         }
         let columns = batch
             .columns()
@@ -116,7 +125,7 @@ impl BucketRunFormat {
                 _ => Arc::clone(column),
             })
             .collect();
-        Ok(RecordBatch::try_new(batch.schema(), columns)?)
+        Ok(Cow::Owned(RecordBatch::try_new(batch.schema(), columns)?))
     }
 
     /// A decoder given the schema message. `StreamDecoder` completes a
@@ -146,13 +155,30 @@ pub(in crate::datafusion) struct BucketRunWriter<'a> {
 
 impl<'a> BucketRunWriter<'a> {
     pub(in crate::datafusion) fn create(format: &'a BucketRunFormat) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::over(format, BackendTempFile::create()?))
+    }
+
+    /// A run in `name` of `files`, which other participants read once it is
+    /// finished ([`BucketRun::open_shared`]).
+    pub(in crate::datafusion) fn create_shared(
+        format: &'a BucketRunFormat,
+        files: SharedFiles,
+        name: &CStr,
+    ) -> Result<Self> {
+        Ok(Self::over(
             format,
-            file: Arc::new(BackendTempFile::create()?),
+            BackendTempFile::create_shared(files, name)?,
+        ))
+    }
+
+    fn over(format: &'a BucketRunFormat, file: BackendTempFile) -> Self {
+        Self {
+            format,
+            file: Arc::new(file),
             pending: Vec::with_capacity(SPILL_CHUNK_BYTES),
             context: IpcWriteContext::default(),
             starts: Vec::new(),
-        })
+        }
     }
 
     fn position(&self) -> u64 {
@@ -202,13 +228,36 @@ impl<'a> BucketRunWriter<'a> {
     }
 }
 
-/// A finished run. Dropping it closes and removes the file.
+/// A finished run. Dropping it closes the file, which removes a private
+/// one; a shared one stays until its set is deleted.
 pub(in crate::datafusion) struct BucketRun {
     file: Arc<BackendTempFile>,
     footer: u64,
 }
 
 impl BucketRun {
+    /// The run of `buckets` buckets another participant finished in `name`
+    /// of `files`, `bytes` long with its footer.
+    pub(in crate::datafusion) fn open_shared(
+        files: SharedFiles,
+        name: &CStr,
+        bytes: u64,
+        buckets: usize,
+    ) -> Result<Self> {
+        let footer = (buckets as u64 + 1)
+            .checked_mul(OFFSET_BYTES)
+            .and_then(|footer| bytes.checked_sub(footer))
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "shared run {name:?} is shorter than its footer"
+                ))
+            })?;
+        Ok(Self {
+            file: Arc::new(BackendTempFile::open_shared(files, name, bytes)?),
+            footer,
+        })
+    }
+
     /// Bytes of the file, footer included.
     pub(in crate::datafusion) fn bytes(&self) -> u64 {
         self.file.written()

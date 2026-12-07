@@ -119,7 +119,7 @@ pub(super) struct QueryExplainPlan<'a> {
 }
 
 impl<'a> QueryExplainPlan<'a> {
-    pub(super) const fn new(
+    pub(super) fn new(
         fragment: &'a QueryFragment,
         scans: &'a [ScanExplainMetadata],
         options: ExplainOptions,
@@ -130,12 +130,21 @@ impl<'a> QueryExplainPlan<'a> {
             scans,
             options,
             metrics,
-            expressions: ExpressionFormatter::new(scans, options.verbose),
+            expressions: ExpressionFormatter::new(
+                scans,
+                fragment.cte_definitions(),
+                options.verbose,
+            ),
         }
     }
 
     pub(super) fn build(&self) -> PlanExplainNode {
         self.node(self.fragment.root())
+    }
+
+    /// The IR names no CTE; EXPLAIN numbers them in definition order.
+    fn cte_name(index: usize) -> String {
+        format!("cte{}", index + 1)
     }
 
     fn node(&self, node: &QueryNode) -> PlanExplainNode {
@@ -191,34 +200,61 @@ impl<'a> QueryExplainPlan<'a> {
                         ),
                     ));
                 }
+                if let Some(output) = join.mark_output() {
+                    properties.push(PlanExplainNode::property(
+                        "Mark Output",
+                        format!("mark{}", output.index()),
+                    ));
+                }
                 if join.null_aware() {
                     properties
                         .push(PlanExplainNode::boolean_property("Null Aware", true));
                 }
+                // Without an equi key the engine compares every pair of rows
+                // (`NestedLoopJoinExec`, or `CrossJoinExec` with no filter),
+                // which PostgreSQL's EXPLAIN calls a Nested Loop.
                 PlanExplainNode::new(
-                    "Hash Join",
+                    if join.keys().is_empty() {
+                        "Nested Loop"
+                    } else {
+                        "Hash Join"
+                    },
                     properties,
                     vec![self.node(join.left()), self.node(join.right())],
                 )
             }
             QueryNode::Aggregate(aggregate) => {
                 let mut properties = Vec::new();
-                if !aggregate.groups().is_empty() {
+                let keys = aggregate
+                    .groups()
+                    .iter()
+                    .map(|group| {
+                        self.expressions
+                            .expression_from(group.expression(), aggregate.input())
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(grouping_sets) = aggregate.grouping_sets() {
                     properties.push(PlanExplainNode::property(
-                        "Group Key",
-                        aggregate
-                            .groups()
+                        "Grouping Sets",
+                        grouping_sets
+                            .sets()
                             .iter()
-                            .map(|group| {
-                                self.expressions
-                                    .expression_from(
-                                        group.expression(),
-                                        aggregate.input(),
-                                    )
-                                    .to_string()
+                            .map(|set| {
+                                let set = set
+                                    .iter()
+                                    .map(|index| keys[usize::from(*index)].as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("({set})")
                             })
                             .collect::<Vec<_>>()
                             .join(", "),
+                    ));
+                } else if !keys.is_empty() {
+                    properties.push(PlanExplainNode::property(
+                        "Group Key",
+                        keys.join(", "),
                     ));
                 }
                 if !aggregate.aggregates().is_empty() {
@@ -240,23 +276,6 @@ impl<'a> QueryExplainPlan<'a> {
                     vec![self.node(aggregate.input())],
                 )
             }
-            QueryNode::Distinct(distinct) => PlanExplainNode::new(
-                "Distinct",
-                vec![PlanExplainNode::property(
-                    "Distinct Key",
-                    distinct
-                        .keys()
-                        .iter()
-                        .map(|key| {
-                            self.expressions
-                                .expression_from(key.expression(), distinct.input())
-                                .to_string()
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                )],
-                vec![self.node(distinct.input())],
-            ),
             QueryNode::Filter(filter) => PlanExplainNode::new(
                 "Filter",
                 vec![PlanExplainNode::property(
@@ -297,6 +316,58 @@ impl<'a> QueryExplainPlan<'a> {
                     vec![self.node(project.input())],
                 )
             }
+            QueryNode::SetOperation(operation) => PlanExplainNode::new(
+                operation.kind().name(),
+                Vec::new(),
+                operation
+                    .inputs()
+                    .iter()
+                    .map(|input| self.node(input))
+                    .collect(),
+            ),
+            // Each CTE is computed once, before the relation reading it.
+            QueryNode::Cte(cte) => {
+                let mut children = cte
+                    .definitions()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, definition)| {
+                        PlanExplainNode::new(
+                            "CTE",
+                            vec![PlanExplainNode::property(
+                                "CTE Name",
+                                Self::cte_name(index),
+                            )],
+                            vec![self.node(definition.body())],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                children.push(self.node(cte.input()));
+                PlanExplainNode::new("Materialize CTEs", Vec::new(), children)
+            }
+            QueryNode::CteScan(scan) => PlanExplainNode::new(
+                "CTE Scan",
+                vec![PlanExplainNode::property(
+                    "CTE Name",
+                    Self::cte_name(scan.cte().index()),
+                )],
+                Vec::new(),
+            ),
+            QueryNode::Window(window) => PlanExplainNode::new(
+                "WindowAgg",
+                vec![PlanExplainNode::property(
+                    "Window",
+                    window
+                        .calls()
+                        .iter()
+                        .map(|call| {
+                            self.expressions.window_call(call, window.input())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )],
+                vec![self.node(window.input())],
+            ),
             QueryNode::Sort(sort) => PlanExplainNode::new(
                 "Sort",
                 vec![PlanExplainNode::property(

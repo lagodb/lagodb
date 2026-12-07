@@ -34,7 +34,7 @@ arrow-string = "60.1.0"
 datafusion = { version = "=56.0.0", default-features = false }
 datafusion-distributed = {
     git = "https://github.com/lagodb/datafusion-distributed.git",
-    rev = "bf26555d37201976e0cdc90e451284c6383987c8",
+    rev = "e9636d7eb2343e585fdf3476373633cd769eefb9",
     default-features = false,
     features = ["grpc"],
 }

@@ -9,7 +9,7 @@ use datafusion::functions::math::expr_fn::isnan;
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::expr::{Case, InList, Placeholder};
 use datafusion::logical_expr::expr_fn::cast;
-use datafusion::logical_expr::lit;
+use datafusion::logical_expr::{Operator, binary_expr, lit};
 use lagodb_core::expr::{
     ColumnRef, ExprType, RuntimeValue, RuntimeValueId, RuntimeValueLayout,
 };
@@ -22,8 +22,9 @@ use crate::plan::{
 };
 
 use super::DataFusionPlanError;
+use crate::datafusion::ascii_case::PgAsciiCaseUdf;
 use crate::datafusion::integer_abs::PgIntegerAbsUdf;
-use crate::datafusion::pg_arithmetic::PgArithmeticOperator;
+use crate::datafusion::pg_arithmetic::{PgArithmeticOperator, PgDateArithmeticUdf};
 use crate::datafusion::postgres_eval::{PgExprRuntime, PgExprSignature, PgExprUdf};
 use crate::datafusion::scan_binding::ScanBindings;
 
@@ -113,9 +114,14 @@ impl<'a> DataFusionExpressionCompiler<'a> {
                 right,
                 result_type,
             } => self.decimal_arithmetic(*operator, left, right, *result_type),
-            ExecutionExpr::IntegerToDecimal { value, result_type } => {
-                self.integer_to_decimal(value, *result_type)
-            }
+            ExecutionExpr::IntegerToDecimal { value, result_type }
+            | ExecutionExpr::DecimalRound {
+                value, result_type, ..
+            } => self.decimal_cast(value, *result_type),
+            ExecutionExpr::DecimalToInteger { value, result_type } => Ok(cast(
+                self.compile(value)?,
+                Self::scalar_data_type(*result_type)?,
+            )),
             ExecutionExpr::DecimalBoundComparison {
                 kind,
                 operand,
@@ -302,7 +308,7 @@ impl<'a> DataFusionExpressionCompiler<'a> {
         use datafusion::functions::datetime::expr_fn::date_part;
         use datafusion::functions::math::expr_fn::{abs, ceil, floor};
         use datafusion::functions::string::expr_fn::{
-            ascii, octet_length, repeat, replace, rtrim, starts_with,
+            ascii, concat, octet_length, repeat, replace, rtrim, starts_with,
         };
         use datafusion::functions::unicode::expr_fn::{
             character_length, reverse, strpos, substr, substring,
@@ -357,6 +363,19 @@ impl<'a> DataFusionExpressionCompiler<'a> {
             ScalarFunctionKind::OctetLength => {
                 octet_length(arguments.next().ok_or_else(missing)?)
             }
+            ScalarFunctionKind::Concat => concat(arguments.collect()),
+            ScalarFunctionKind::TextConcat => {
+                let left = arguments.next().ok_or_else(missing)?;
+                binary_expr(
+                    left,
+                    Operator::StringConcat,
+                    arguments.next().ok_or_else(missing)?,
+                )
+            }
+            ScalarFunctionKind::Upper => PgAsciiCaseUdf::upper()
+                .call(vec![arguments.next().ok_or_else(missing)?]),
+            ScalarFunctionKind::Lower => PgAsciiCaseUdf::lower()
+                .call(vec![arguments.next().ok_or_else(missing)?]),
             ScalarFunctionKind::Strpos => strpos(
                 arguments.next().ok_or_else(missing)?,
                 arguments.next().ok_or_else(missing)?,
@@ -374,7 +393,11 @@ impl<'a> DataFusionExpressionCompiler<'a> {
                             })?
                             .call(vec![argument])
                     }
-                    pg_sys::FLOAT4OID | pg_sys::FLOAT8OID => abs(argument),
+                    // A fixed decimal never holds the width's minimum
+                    // coefficient, so its absolute value cannot overflow.
+                    pg_sys::FLOAT4OID | pg_sys::FLOAT8OID | pg_sys::NUMERICOID => {
+                        abs(argument)
+                    }
                     _ => {
                         return Err(DataFusionError::Plan(
                             "native ABS has an unsupported PostgreSQL result type"
@@ -404,6 +427,18 @@ impl<'a> DataFusionExpressionCompiler<'a> {
                 arithmetic(PgArithmeticOperator::Multiply)?
             }
             ScalarFunctionKind::Divide => arithmetic(PgArithmeticOperator::Divide)?,
+            ScalarFunctionKind::DateAddDays => {
+                PgDateArithmeticUdf::add_days().call(vec![
+                    arguments.next().ok_or_else(missing)?,
+                    arguments.next().ok_or_else(missing)?,
+                ])
+            }
+            ScalarFunctionKind::DateSubtractDays => {
+                PgDateArithmeticUdf::subtract_days().call(vec![
+                    arguments.next().ok_or_else(missing)?,
+                    arguments.next().ok_or_else(missing)?,
+                ])
+            }
             ScalarFunctionKind::Modulo => arithmetic(PgArithmeticOperator::Modulo)?,
             ScalarFunctionKind::FloatCast => cast(
                 arguments.next().ok_or_else(missing)?,

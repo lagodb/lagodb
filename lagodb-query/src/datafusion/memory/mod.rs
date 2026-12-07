@@ -12,8 +12,9 @@ use datafusion::execution::memory_pool::{
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::joins::{
-    HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec,
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec,
 };
+use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -163,7 +164,20 @@ impl QueryExecutionLimits {
         self,
         plan: &Arc<dyn ExecutionPlan>,
     ) -> DataFusionResult<RuntimeResources> {
-        let bytes = self.pool_bytes(plan)?;
+        self.runtime_env_for_plans([plan])
+    }
+
+    /// One environment for plans that run one after another, such as a
+    /// parallel run's CTE pre-stages and its main plan: the largest budget
+    /// any of them needs.
+    pub(super) fn runtime_env_for_plans<'a>(
+        self,
+        plans: impl IntoIterator<Item = &'a Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<RuntimeResources> {
+        let mut bytes = 0;
+        for plan in plans {
+            bytes = bytes.max(self.pool_bytes(plan)?);
+        }
         self.runtime_env(bytes)
     }
 
@@ -216,7 +230,16 @@ impl QueryExecutionLimits {
             } else {
                 (self.hash_memory_bytes, partitions)
             }
-        } else if node.is::<NestedLoopJoinExec>() {
+        } else if let Some(cte) = node.downcast_ref::<MaterializedCteExec>() {
+            // Each partition of the body buffers its rows for every scan,
+            // spilling past its share, as PostgreSQL's CTE tuplestore does
+            // past `work_mem`.
+            (
+                self.work_mem_bytes,
+                cte.body().output_partitioning().partition_count(),
+            )
+        } else if node.is::<NestedLoopJoinExec>() || node.is::<CrossJoinExec>() {
+            // Both buffer their whole left input once for every partition.
             (self.work_mem_bytes, 1)
         } else if node.is::<SortExec>()
             || node.is::<SortMergeJoinExec>()

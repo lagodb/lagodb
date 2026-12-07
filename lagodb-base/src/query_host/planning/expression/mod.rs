@@ -2,6 +2,7 @@
 
 mod bpchar;
 mod decimal;
+mod decimal_function;
 mod fallback;
 mod join_key;
 mod native;
@@ -77,6 +78,12 @@ impl QueryExpressionPlanner {
         self.sources.add_unset_parameters(parameters);
     }
 
+    /// Record a PARAM_EXEC id whose setter the plan drops: an expression of
+    /// the plan reads its value only as the output that replaces it.
+    pub(super) fn add_unset_parameter(&mut self, parameter: c_int) {
+        self.sources.add_unset_parameter(parameter);
+    }
+
     /// The planner scope whose subquery column reads `output`.
     pub(super) fn output_root(
         &self,
@@ -121,7 +128,9 @@ impl QueryExpressionPlanner {
     }
 
     /// The engine type `value`, lowered in `scope`, executes in. An output
-    /// carries no type of its own; it executes in its producer's.
+    /// or a runtime value carries no type of its own; it executes in its
+    /// producer's or its slot's. A NUMERIC runtime value has none: it binds
+    /// as an approximate Float64 ([`ExecutionScalarRepr::for_runtime_value`]).
     pub(super) fn execution_type(
         &self,
         value: &ExecutionExpr,
@@ -132,8 +141,34 @@ impl QueryExpressionPlanner {
             | ExecutionExpr::DecimalOutput { output, .. } => {
                 self.output_execution_type(output, scope)
             }
+            ExecutionExpr::Value(value) => self
+                .runtime_specs
+                .get(value.index())
+                .map(|spec| spec.value_type)
+                .filter(|value_type| value_type.type_oid != pg_sys::NUMERICOID),
             ref value => value.execution_type_hint(),
         }
+    }
+
+    /// The value of `expression`, lowered in `scope`, that an output column
+    /// carries. A NUMERIC constant is its exact fixed decimal
+    /// ([`Self::lower_decimal_value`]): the scalar path binds it as the
+    /// Float64 that HAVING's float8 comparisons and arithmetic read.
+    pub(super) unsafe fn lower_column_value(
+        &mut self,
+        expression: *mut pg_sys::Expr,
+        scope: ExpressionScope<'_>,
+    ) -> ExpressionPlanResult<ExecutionExpr> {
+        if Self::expr_type(expression).type_oid == pg_sys::NUMERICOID
+            && unsafe { Self::is_direct_const(expression) }
+        {
+            return self
+                .attempt(|planner| unsafe {
+                    planner.lower_decimal_value(expression, scope)
+                })
+                .map(|(value, _)| value);
+        }
+        unsafe { self.lower(expression.cast(), scope) }
     }
 
     /// The engine type of an output a resolved value reads.
@@ -197,7 +232,8 @@ impl QueryExpressionPlanner {
         {
             return Ok(leaf);
         }
-        if unsafe { pg_sys::exprType(expression.cast()) } == pg_sys::BOOLOID {
+        let type_oid = unsafe { pg_sys::exprType(expression.cast()) };
+        if type_oid == pg_sys::BOOLOID {
             return unsafe {
                 self.lower_exact(
                     expression.cast(),
@@ -207,8 +243,9 @@ impl QueryExpressionPlanner {
             };
         }
         // NUMERIC leaves keep the scalar path above; NUMERIC arithmetic,
-        // integer casts and conditionals execute in a fixed decimal type.
-        if unsafe { pg_sys::exprType(expression.cast()) } == pg_sys::NUMERICOID
+        // casts, rounding and conditionals execute in a fixed decimal type,
+        // and an integer cast of an integral one in the integer type.
+        if type_oid == pg_sys::NUMERICOID
             && matches!(
                 unsafe { (*expression).type_ },
                 pg_sys::NodeTag::T_OpExpr
@@ -222,10 +259,17 @@ impl QueryExpressionPlanner {
         {
             return Ok(decimal);
         }
+        if unsafe { (*expression).type_ } == pg_sys::NodeTag::T_FuncExpr
+            && let Ok(integer) = self.attempt(|planner| unsafe {
+                planner.lower_decimal_to_integer(expression.cast(), scope)
+            })
+        {
+            return Ok(integer);
+        }
         // HAVING arithmetic over an approximate integer AVG, variance or
         // standard deviation result executes in Float64.
         if scope.scalar_domain() == PredicateDomain::Having
-            && unsafe { pg_sys::exprType(expression.cast()) } == pg_sys::NUMERICOID
+            && type_oid == pg_sys::NUMERICOID
             && unsafe { (*expression).type_ } == pg_sys::NodeTag::T_OpExpr
             && let Ok(float) = self.attempt(|planner| unsafe {
                 planner.lower_float_numeric_arithmetic(expression.cast(), scope)
@@ -257,10 +301,9 @@ impl QueryExpressionPlanner {
                 self.lower_implicit_and(expression.cast(), scope, domain)
             };
         }
-        if unsafe { pg_sys::exprType(expression) } != pg_sys::BOOLOID {
-            return Err(ExpressionDecline::UnsupportedType(unsafe {
-                pg_sys::exprType(expression)
-            }));
+        let type_oid = unsafe { pg_sys::exprType(expression) };
+        if type_oid != pg_sys::BOOLOID {
+            return Err(ExpressionDecline::UnsupportedType(type_oid));
         }
         if let Ok(leaf) = self.attempt(|planner| unsafe {
             planner.lower_leaf(expression.cast(), scope)

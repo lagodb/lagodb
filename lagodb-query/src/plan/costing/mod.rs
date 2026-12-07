@@ -1,9 +1,12 @@
 //! Central PostgreSQL-scaled cost estimation for the executable operator tree.
 
+mod aggregate;
 mod hash_build;
 mod join;
 mod limit;
 mod scan_costs;
+mod set_operation;
+mod window;
 
 pub use scan_costs::ScanCostTable;
 
@@ -13,12 +16,15 @@ use pgrx::pg_sys;
 use crate::{ExecutionProfile, HashJoinFallback};
 
 use super::ir::{
-    AggregateNode, DistinctNode, FilterNode, JoinNode, LimitNode, ProjectNode,
+    CteNode, CteScanNode, FilterNode, JoinNode, LimitNode, ProjectNode,
     QueryFragment, QueryNode, ScanNode, SortNode,
 };
+use aggregate::AggregateCostStrategy;
 use hash_build::HashBuildEstimate;
 use join::JoinCostStrategy;
 use limit::LimitCostStrategy;
+use set_operation::SetOperationCostStrategy;
+use window::WindowCostStrategy;
 
 /// PostgreSQL `Cost` pair for one complete offload path or operator subtree.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -166,22 +172,21 @@ impl CostingContext {
         }
     }
 
-    /// A full sort of `input` that spills once it outgrows `sort_memory_bytes`.
-    /// A spilled sort follows `cost_tuplesort`'s merge passes: runs of
-    /// `sort_memory_bytes` merge `tuplesort_merge_order` at a time, and each
-    /// pass writes and rereads the input. Execution bounds DataFusion's spill
-    /// merges by the same order.
+    /// A full sort of `input` on `keys` key columns, which spills once it
+    /// outgrows the sort memory when operators may spill. A spilled sort
+    /// follows `cost_tuplesort`'s merge passes: runs of the sort memory merge
+    /// `tuplesort_merge_order` at a time, and each pass writes and rereads the
+    /// input. Execution bounds DataFusion's spill merges by the same order.
     ///
-    /// DataFusion spills when the memory pool refuses a reservation, so
-    /// `sort_memory_bytes` only approximates that point. It is close for one
+    /// DataFusion spills when the memory pool refuses a reservation, so the
+    /// sort memory only approximates that point. It is close for one
     /// partition, and an input split across partitions spills later.
-    fn spillable_sort_cost(
-        self,
-        input: PlanEstimate,
-        keys: usize,
-        sort_memory_bytes: usize,
-    ) -> f64 {
+    fn spillable_sort_cost(self, input: PlanEstimate, keys: usize) -> f64 {
         let comparisons = self.sort_cost(input.rows, keys);
+        let Some(spill) = self.spill else {
+            return comparisons;
+        };
+        let sort_memory_bytes = spill.sort_memory_bytes;
         let bytes = input.byte_size();
         if bytes <= sort_memory_bytes as f64 {
             return comparisons;
@@ -283,6 +288,16 @@ impl<'a> QueryCostEstimator<'a> {
         fragment: &QueryFragment,
     ) -> Result<PlanEstimate, QueryCostError> {
         let estimate = self.estimate_node(fragment.root())?;
+        // TODO(setup-cost-calibration): PostgreSQL charges this startup again
+        // on every rescan of the path (`cost_rescan`), and a rescan with
+        // changed runtime values prepares the physical plan again
+        // (`PreparedQueryExecution::rebuild_plan_if_required`). Measure that
+        // preparation against `lagodb.query_offload_setup_cost` (default 40)
+        // in the non-assert benchmark environment: if it is underpriced,
+        // auto mode offloads parameterized inner sides whose outer loop has
+        // too many rows. This matters for the shapes that stay
+        // PostgreSQL-driven loops (TODO(residual-decorrelation) in
+        // `join_candidate.rs`).
         let cost = PlanCost::try_new(
             estimate.cost.startup + self.context.engine_setup_cost,
             estimate.cost.total + self.context.engine_setup_cost,
@@ -297,10 +312,27 @@ impl<'a> QueryCostEstimator<'a> {
         match node {
             QueryNode::Scan(scan) => self.estimate_scan(scan),
             QueryNode::Join(join) => self.estimate_join(join),
-            QueryNode::Aggregate(aggregate) => self.estimate_aggregate(aggregate),
-            QueryNode::Distinct(distinct) => self.estimate_distinct(distinct),
+            QueryNode::Aggregate(aggregate) => {
+                let input = self.estimate_node(aggregate.input())?;
+                AggregateCostStrategy::new(self.context, aggregate, input).estimate()
+            }
             QueryNode::Filter(filter) => self.estimate_filter(filter),
             QueryNode::Project(project) => self.estimate_project(project),
+            QueryNode::SetOperation(operation) => {
+                let inputs = operation
+                    .inputs()
+                    .iter()
+                    .map(|input| self.estimate_node(input))
+                    .collect::<Result<Vec<_>, _>>()?;
+                SetOperationCostStrategy::new(self.context, operation, inputs)
+                    .estimate()
+            }
+            QueryNode::Window(window) => {
+                let input = self.estimate_node(window.input())?;
+                WindowCostStrategy::new(self.context, window, input).estimate()
+            }
+            QueryNode::Cte(cte) => self.estimate_cte(cte),
+            QueryNode::CteScan(scan) => self.estimate_cte_scan(scan),
             QueryNode::Sort(sort) => self.estimate_sort(sort),
             QueryNode::Limit(limit) => self.estimate_limit(limit),
         }
@@ -345,74 +377,6 @@ impl<'a> QueryCostEstimator<'a> {
         JoinCostStrategy::new(self.context, join, left, right).estimate()
     }
 
-    fn estimate_aggregate(
-        &self,
-        aggregate: &AggregateNode,
-    ) -> Result<PlanEstimate, QueryCostError> {
-        let input = self.estimate_node(aggregate.input())?;
-        let expression_units = aggregate
-            .groups()
-            .iter()
-            .map(|group| group.expression().cost_units())
-            .chain(aggregate.aggregates().iter().map(|call| {
-                call.argument().map_or(0, |value| value.cost_units())
-                    + call.filter().map_or(0, |filter| filter.cost_units())
-                    + call
-                        .order_by()
-                        .iter()
-                        .map(|order| order.expression().cost_units())
-                        .sum::<usize>()
-            }))
-            .sum::<usize>();
-        let distinct_states = aggregate
-            .aggregates()
-            .iter()
-            .filter(|call| call.uses_distinct_state())
-            .count();
-        let transition_units =
-            aggregate.groups().len() + aggregate.aggregates().len() + distinct_states;
-        let aggregate_cost = self
-            .context
-            .expression_cost(input.rows, expression_units + transition_units);
-        let ordered_states = aggregate
-            .aggregates()
-            .iter()
-            .filter(|call| !call.order_by().is_empty())
-            .count();
-        let ordered_cost = self.context.sort_cost(input.rows, ordered_states);
-        let rows = aggregate.estimated_rows();
-        let startup = input.cost.total + aggregate_cost + ordered_cost;
-        let total = startup + rows * self.context.cpu_tuple_cost;
-        PlanEstimate::try_new(
-            rows,
-            self.context.batches(rows),
-            aggregate.estimated_width(),
-            PlanCost::try_new(startup, total)?,
-        )
-    }
-
-    fn estimate_distinct(
-        &self,
-        distinct: &DistinctNode,
-    ) -> Result<PlanEstimate, QueryCostError> {
-        let input = self.estimate_node(distinct.input())?;
-        let key_units = distinct
-            .keys()
-            .iter()
-            .map(|key| 1 + key.expression().cost_units())
-            .sum::<usize>();
-        let work = self.context.expression_cost(input.rows, key_units);
-        let rows = distinct.estimated_rows();
-        let startup = input.cost.total + work;
-        let total = startup + rows * self.context.cpu_tuple_cost;
-        PlanEstimate::try_new(
-            rows,
-            self.context.batches(rows),
-            input.width,
-            PlanCost::try_new(startup, total)?,
-        )
-    }
-
     fn estimate_filter(
         &self,
         filter: &FilterNode,
@@ -447,14 +411,14 @@ impl<'a> QueryCostEstimator<'a> {
         PlanEstimate::try_new(
             input.rows,
             input.batches,
-            input.width,
+            project.estimated_width(),
             PlanCost::try_new(input.cost.startup, total)?,
         )
     }
 
     fn estimate_sort(&self, sort: &SortNode) -> Result<PlanEstimate, QueryCostError> {
         let input = self.estimate_node(sort.input())?;
-        let sort_cost = self.context.sort_cost(input.rows, sort.keys().len());
+        let sort_cost = self.context.spillable_sort_cost(input, sort.keys().len());
         let startup = input.cost.total + sort_cost;
         let total = startup + input.rows * self.context.cpu_tuple_cost;
         PlanEstimate::try_new(
@@ -462,6 +426,28 @@ impl<'a> QueryCostEstimator<'a> {
             input.batches,
             input.width,
             PlanCost::try_new(startup, total)?,
+        )
+    }
+
+    /// The relation reading the CTEs. PostgreSQL charges each CTE's plan
+    /// once to every path of its query level alike (`SS_charge_for_initplans`),
+    /// and every alternative to this path reads the same CTEs, so a path
+    /// pays only for its CTE scans.
+    fn estimate_cte(&self, cte: &CteNode) -> Result<PlanEstimate, QueryCostError> {
+        self.estimate_node(cte.input())
+    }
+
+    /// Reading the stored rows, as PostgreSQL's `cost_ctescan`.
+    fn estimate_cte_scan(
+        &self,
+        scan: &CteScanNode,
+    ) -> Result<PlanEstimate, QueryCostError> {
+        let rows = scan.estimated_rows();
+        PlanEstimate::try_new(
+            rows,
+            self.context.batches(rows),
+            scan.estimated_width(),
+            PlanCost::try_new(0.0, rows * self.context.cpu_tuple_cost)?,
         )
     }
 

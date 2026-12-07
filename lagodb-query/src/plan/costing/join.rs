@@ -97,7 +97,8 @@ impl<'join> JoinCostStrategy<'join> {
                 .expression_cost(self.join.estimated_key_rows(), filter.cost_units())
         });
         let pairwise_cost = if pairwise_join {
-            // DataFusion lowers filter-only SEMI/ANTI to NestedLoopJoin.
+            // DataFusion lowers filter-only SEMI/ANTI and a filtered cross
+            // product to NestedLoopJoin, an unfiltered one to CrossJoin.
             // Account for candidate-pair traversal even when no hash-key work
             // is performed.
             self.context
@@ -216,14 +217,8 @@ impl<'join> JoinCostStrategy<'join> {
                 }
             }
             HashJoinFallback::SortMerge => {
-                let memory = spill.sort_memory_bytes;
-                let sorts =
-                    self.context.spillable_sort_cost(inputs.build, keys, memory)
-                        + self.context.spillable_sort_cost(
-                            inputs.probe,
-                            keys,
-                            memory,
-                        );
+                let sorts = self.context.spillable_sort_cost(inputs.build, keys)
+                    + self.context.spillable_sort_cost(inputs.probe, keys);
                 (PlanCost::try_new(sorts, sorts)?, true)
             }
         };

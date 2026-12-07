@@ -1,21 +1,50 @@
 //! Planner relation-tree nodes and late scan materialization.
 
 use lagodb_core::expr::ColumnRef;
-use lagodb_core::query_contract::{OutputId, ScanId};
+use lagodb_core::query_contract::{CteId, OutputId, RelationInstanceId, ScanId};
 use lagodb_query::plan::{
-    AggCall, AggregateNode, ExecutionExpr, FilterNode, GroupExpr, JoinKey, JoinNode,
-    JoinType, QueryNode, RelationValueRef, ScanNode,
+    CteDefinition, CteNode, CteScanNode, ExecutionExpr, FilterNode, JoinKey,
+    JoinNode, JoinType, ProjectExpr, ProjectNode, QueryNode, RelationValueRef,
+    ScanNode, SetOperationKind, SetOperationNode, WindowCall, WindowNode,
 };
 use pgrx::pg_sys;
 
+use super::super::aggregate_stage::AggregateParts;
 use super::super::candidate::ScannableRelation;
-use super::super::expression::QueryExpressionPlanner;
-use super::super::planned_query::PlannedScanInput;
+use super::super::expression::{OutputValue, QueryExpressionPlanner};
+use super::super::planned_query::{PlannedScanInput, PostgresInitPlans};
 use super::super::table_scan_filter::TableScanFilter;
 
 pub(in crate::query_host::planning) struct PlannedRelationInput {
     pub(super) root: RelationNode,
     pub(super) scan_count: usize,
+    /// The CTEs the tree reads, each before the ones whose bodies read it.
+    pub(super) ctes: Vec<PlannedCte>,
+    /// PostgreSQL's plan ids of the InitPlans the tree computes for every
+    /// reader (`RelationTreePlanner::absorbed_init_plans`).
+    pub(super) absorbed_init_plans: Box<[i32]>,
+    pub(super) postgres_init_plans: PostgresInitPlans,
+    /// PostgreSQL's plan ids of every CTE and InitPlan whose query the tree
+    /// computes (`RelationTreePlanner::computed_plans`).
+    pub(super) computed_plans: Box<[i32]>,
+}
+
+/// The relation input's query IR and what PostgreSQL's plan no longer
+/// needs once the CustomScan computes it.
+pub(in crate::query_host::planning) struct MaterializedRelation {
+    pub(in crate::query_host::planning) node: QueryNode,
+    pub(in crate::query_host::planning) scans: Box<[PlannedScanInput]>,
+    pub(in crate::query_host::planning) absorbed_init_plans: Box<[i32]>,
+    pub(in crate::query_host::planning) postgres_init_plans: PostgresInitPlans,
+    pub(in crate::query_host::planning) computed_plans: Box<[i32]>,
+}
+
+/// One CTE definition: its body, ending in its columns' outputs.
+pub(in crate::query_host::planning) struct PlannedCte {
+    pub(super) body: RelationNode,
+    pub(super) columns: Box<[OutputValue]>,
+    pub(super) estimated_rows: f64,
+    pub(super) estimated_width: i32,
 }
 
 impl PlannedRelationInput {
@@ -23,18 +52,42 @@ impl PlannedRelationInput {
         self.scan_count
     }
 
+    /// The relation tree's IR, under a Cte node computing the CTEs it reads.
     pub(in crate::query_host::planning) fn materialize(
         self,
         expressions: &QueryExpressionPlanner,
-    ) -> Option<(QueryNode, Box<[PlannedScanInput]>)> {
+    ) -> Option<MaterializedRelation> {
         let mut scans = Vec::with_capacity(self.scan_count);
         scans.resize_with(self.scan_count, || None);
-        let root = self.root.materialize(expressions, &mut scans)?;
+        let definitions = self
+            .ctes
+            .into_iter()
+            .map(|cte| {
+                let outputs = cte.columns.iter().map(OutputValue::output).collect();
+                CteDefinition::try_new(
+                    cte.body.materialize(expressions, &mut scans)?,
+                    outputs,
+                    cte.estimated_rows,
+                    cte.estimated_width,
+                )
+                .ok()
+            })
+            .collect::<Option<Box<[_]>>>()?;
+        let mut node = self.root.materialize(expressions, &mut scans)?;
+        if !definitions.is_empty() {
+            node = QueryNode::Cte(CteNode::try_new(definitions, node).ok()?);
+        }
         let scans = scans
             .into_iter()
             .collect::<Option<Vec<_>>>()?
             .into_boxed_slice();
-        Some((root, scans))
+        Some(MaterializedRelation {
+            node,
+            scans,
+            absorbed_init_plans: self.absorbed_init_plans,
+            postgres_init_plans: self.postgres_init_plans,
+            computed_plans: self.computed_plans,
+        })
     }
 }
 
@@ -47,7 +100,7 @@ pub(super) enum RelationNode {
         keys: Vec<JoinKey>,
         on_filters: Vec<ExecutionExpr>,
         null_aware: bool,
-        mark_filter: Option<RelationMarkFilter>,
+        mark: Option<RelationMark>,
         estimated_key_rows: f64,
         estimated_rows: f64,
     },
@@ -56,30 +109,77 @@ pub(super) enum RelationNode {
         predicates: Vec<ExecutionExpr>,
         estimated_rows: f64,
     },
-    /// An aggregate over another planner scope's relation tree: a decorrelated
-    /// scalar subquery grouped by its correlation columns, or a grouped
-    /// subquery in FROM. Ancestors read only its outputs; its scans belong to
-    /// the subquery's planner scope and are emitted to no ancestor.
+    /// A query level's HAVING over its grouping Aggregate, or over that
+    /// Aggregate joined with the scalar subqueries it reads.
+    Having {
+        input: Box<Self>,
+        predicate: ExecutionExpr,
+        estimated_rows: f64,
+    },
+    /// A query level's grouping or DISTINCT stage, or a decorrelated scalar
+    /// subquery grouped by its correlation columns. Ancestors read only its
+    /// outputs; its scans belong to the level's planner scope and are
+    /// emitted to no ancestor.
     Aggregate {
         input: Box<Self>,
-        groups: Box<[GroupExpr]>,
-        aggregates: Box<[AggCall]>,
+        parts: AggregateParts,
         estimated_rows: f64,
         estimated_width: i32,
     },
-    /// The boundary of a subquery RTE of this tree's planner scope. It names
+    /// A query level's windows over its grouped or relation rows. Like the
+    /// aggregate, it belongs to the level's planner scope; ancestors read
+    /// only its outputs, or its exit's.
+    Window {
+        input: Box<Self>,
+        calls: Box<[WindowCall]>,
+        estimated_rows: f64,
+        estimated_width: i32,
+    },
+    /// The exit of a derived relation whose outer columns read values
+    /// computed over its outputs. Ancestors read only its outputs, so an
+    /// outer join NULL-extends the computed values with the subquery's row.
+    Project {
+        input: Box<Self>,
+        expressions: Box<[ProjectExpr]>,
+        estimated_width: i32,
+    },
+    /// A set operation over derived relations: exit projections of their
+    /// own planner scopes, or nested set operations. Ancestors read only its
+    /// outputs, one per column.
+    SetOperation {
+        kind: SetOperationKind,
+        inputs: Vec<Self>,
+        outputs: Box<[OutputId]>,
+        estimated_rows: f64,
+        estimated_width: i32,
+    },
+    /// One reference to a CTE definition of the tree, with an output per
+    /// CTE column. Ancestors read only its outputs.
+    CteScan {
+        cte: CteId,
+        instance: RelationInstanceId,
+        outputs: Box<[OutputId]>,
+        estimated_rows: f64,
+        estimated_width: i32,
+    },
+    /// The boundary of a subquery or CTE RTE of this tree's planner scope. It names
     /// the RTE for the outer scope's selectivity estimation and is no
     /// operator of its own.
     Subquery {
+        /// The planner of the scope whose range table has the RTE.
+        root: *mut pg_sys::PlannerInfo,
         range_table_index: pg_sys::Index,
         input: Box<Self>,
     },
 }
 
+/// What a LeftMark join does with its mark.
 #[derive(Clone, Copy)]
-pub(super) struct RelationMarkFilter {
-    pub(super) null_test: ColumnRef,
-    pub(super) anti: bool,
+pub(super) enum RelationMark {
+    /// `x IS NULL OR [NOT] x IN (subquery)`, which the join applies.
+    Filter { null_test: ColumnRef, anti: bool },
+    /// The mark as an output, read by a predicate above.
+    Output(OutputId),
 }
 
 pub(super) struct RelationScan {
@@ -101,30 +201,32 @@ impl RelationNode {
             Self::Scan(node) => node.estimated_rows,
             Self::Join { estimated_rows, .. } => *estimated_rows,
             Self::Filter { estimated_rows, .. }
-            | Self::Aggregate { estimated_rows, .. } => *estimated_rows,
-            Self::Subquery { input, .. } => input.estimated_rows(),
+            | Self::Having { estimated_rows, .. }
+            | Self::Aggregate { estimated_rows, .. }
+            | Self::Window { estimated_rows, .. } => *estimated_rows,
+            Self::Project { input, .. } | Self::Subquery { input, .. } => {
+                input.estimated_rows()
+            }
+            Self::SetOperation { estimated_rows, .. }
+            | Self::CteScan { estimated_rows, .. } => *estimated_rows,
         }
     }
 
     /// An Aggregate over `input`, whose width is that of its outputs.
     pub(super) fn aggregate(
         input: Self,
-        groups: Box<[GroupExpr]>,
-        aggregates: Box<[AggCall]>,
+        parts: AggregateParts,
         estimated_rows: f64,
     ) -> Self {
-        let estimated_width = groups
-            .iter()
-            .map(GroupExpr::result_type)
-            .chain(aggregates.iter().map(AggCall::result_type))
+        let estimated_width = parts
+            .output_types()
             .map(|value_type| unsafe {
                 pg_sys::get_typavgwidth(value_type.type_oid, value_type.typmod)
             })
             .sum();
         Self::Aggregate {
             input: Box::new(input),
-            groups,
-            aggregates,
+            parts,
             estimated_rows,
             estimated_width,
         }
@@ -132,11 +234,17 @@ impl RelationNode {
 
     pub(super) fn contains_join(&self) -> bool {
         match self {
-            Self::Scan(_) => false,
+            Self::Scan(_) | Self::CteScan { .. } => false,
             Self::Join { .. } => true,
             Self::Filter { input, .. }
+            | Self::Having { input, .. }
             | Self::Aggregate { input, .. }
+            | Self::Window { input, .. }
+            | Self::Project { input, .. }
             | Self::Subquery { input, .. } => input.contains_join(),
+            Self::SetOperation { inputs, .. } => {
+                inputs.iter().any(Self::contains_join)
+            }
         }
     }
 
@@ -151,7 +259,41 @@ impl RelationNode {
                 ..
             } => left.emits(scan) || (join_type.emits_right() && right.emits(scan)),
             Self::Filter { input, .. } => input.emits(scan),
-            Self::Aggregate { .. } | Self::Subquery { .. } => false,
+            Self::Having { .. }
+            | Self::Aggregate { .. }
+            | Self::Window { .. }
+            | Self::Project { .. }
+            | Self::SetOperation { .. }
+            | Self::CteScan { .. }
+            | Self::Subquery { .. } => false,
+        }
+    }
+
+    /// Whether an outer join in this subtree NULL-extends the columns of
+    /// `scan` it emits.
+    pub(super) fn null_extends(&self, scan: ScanId) -> bool {
+        match self {
+            Self::Join {
+                join_type,
+                left,
+                right,
+                ..
+            } => {
+                (join_type.null_extends_left() && left.emits(scan))
+                    || (join_type.null_extends_right() && right.emits(scan))
+                    || left.null_extends(scan)
+                    || right.null_extends(scan)
+            }
+            Self::Filter { input, .. } => input.null_extends(scan),
+            // Columns of a scan pass through joins and filters only.
+            Self::Scan(_)
+            | Self::Having { .. }
+            | Self::Aggregate { .. }
+            | Self::Window { .. }
+            | Self::Project { .. }
+            | Self::SetOperation { .. }
+            | Self::CteScan { .. }
+            | Self::Subquery { .. } => false,
         }
     }
 
@@ -163,21 +305,26 @@ impl RelationNode {
                 join_type,
                 left,
                 right,
+                mark,
                 ..
             } => {
-                left.emits_output(output)
+                matches!(mark, Some(RelationMark::Output(mark)) if *mark == output)
+                    || left.emits_output(output)
                     || (join_type.emits_right() && right.emits_output(output))
             }
-            Self::Filter { input, .. } | Self::Subquery { input, .. } => {
-                input.emits_output(output)
+            Self::Filter { input, .. }
+            | Self::Having { input, .. }
+            | Self::Subquery { input, .. } => input.emits_output(output),
+            Self::Aggregate { parts, .. } => parts.defines(output),
+            Self::Window { input, calls, .. } => {
+                calls.iter().any(|call| call.output() == output)
+                    || input.emits_output(output)
             }
-            Self::Aggregate {
-                groups, aggregates, ..
-            } => {
-                groups.iter().any(|group| group.output() == output)
-                    || aggregates
-                        .iter()
-                        .any(|aggregate| aggregate.output() == output)
+            Self::Project { expressions, .. } => expressions
+                .iter()
+                .any(|expression| expression.output() == output),
+            Self::SetOperation { outputs, .. } | Self::CteScan { outputs, .. } => {
+                outputs.contains(&output)
             }
         }
     }
@@ -190,24 +337,40 @@ impl RelationNode {
         }
     }
 
+    /// `relids` with the RTIs of `root`'s range table this subtree reads.
+    /// A SubPlan the tree lifts joins its own planner's relations, whose
+    /// RTIs name another range table.
     pub(super) unsafe fn add_relids(
         &self,
+        root: *mut pg_sys::PlannerInfo,
         mut relids: *mut pg_sys::Bitmapset,
     ) -> *mut pg_sys::Bitmapset {
         match self {
-            Self::Scan(node) => unsafe {
+            Self::Scan(node) if node.root == root => unsafe {
                 pg_sys::bms_add_member(relids, node.relation.range_table_index as i32)
             },
             Self::Join { left, right, .. } => {
-                relids = unsafe { left.add_relids(relids) };
-                unsafe { right.add_relids(relids) }
+                relids = unsafe { left.add_relids(root, relids) };
+                unsafe { right.add_relids(root, relids) }
             }
-            Self::Filter { input, .. } => unsafe { input.add_relids(relids) },
-            // The subquery's relids name its own planner's range table.
-            Self::Aggregate { .. } => relids,
+            Self::Filter { input, .. } | Self::Having { input, .. } => unsafe {
+                input.add_relids(root, relids)
+            },
             Self::Subquery {
-                range_table_index, ..
-            } => unsafe { pg_sys::bms_add_member(relids, *range_table_index as i32) },
+                root: scope,
+                range_table_index,
+                ..
+            } if *scope == root => unsafe {
+                pg_sys::bms_add_member(relids, *range_table_index as i32)
+            },
+            // The subquery's relids name its own planner's range table.
+            Self::Scan(_)
+            | Self::Subquery { .. }
+            | Self::Aggregate { .. }
+            | Self::Window { .. }
+            | Self::Project { .. }
+            | Self::SetOperation { .. }
+            | Self::CteScan { .. } => relids,
         }
     }
 
@@ -264,50 +427,62 @@ impl RelationNode {
                 keys,
                 on_filters,
                 null_aware,
-                mark_filter,
+                mark,
                 estimated_key_rows,
                 estimated_rows,
             } => {
                 let left = left.materialize(expressions, scans)?;
                 let right = right.materialize(expressions, scans)?;
-                let join = if let Some(mark_filter) = mark_filter {
-                    let [key] = keys.as_slice() else {
-                        return None;
+                let join =
+                    if let Some(RelationMark::Filter { null_test, anti }) = mark {
+                        let [key] = keys.as_slice() else {
+                            return None;
+                        };
+                        JoinNode::new_filtered_mark_subplan(
+                            left,
+                            right,
+                            *key,
+                            null_test,
+                            anti,
+                            estimated_key_rows,
+                            estimated_rows,
+                        )
+                        .ok()?
+                    } else if let Some(RelationMark::Output(output)) = mark {
+                        JoinNode::new_mark_output(
+                            left,
+                            right,
+                            keys.into_boxed_slice(),
+                            Self::and(on_filters),
+                            output,
+                            estimated_key_rows,
+                            estimated_rows,
+                        )
+                        .ok()?
+                    } else if null_aware {
+                        let [key] = keys.as_slice() else {
+                            return None;
+                        };
+                        JoinNode::new_null_aware_anti(
+                            left,
+                            right,
+                            *key,
+                            estimated_key_rows,
+                            estimated_rows,
+                        )
+                        .ok()?
+                    } else {
+                        JoinNode::new(
+                            join_type,
+                            left,
+                            right,
+                            keys.into_boxed_slice(),
+                            Self::and(on_filters),
+                            estimated_key_rows,
+                            estimated_rows,
+                        )
+                        .ok()?
                     };
-                    JoinNode::new_filtered_mark_subplan(
-                        left,
-                        right,
-                        *key,
-                        mark_filter.null_test,
-                        mark_filter.anti,
-                        estimated_key_rows,
-                        estimated_rows,
-                    )
-                    .ok()?
-                } else if null_aware {
-                    let [key] = keys.as_slice() else {
-                        return None;
-                    };
-                    JoinNode::new_null_aware_anti(
-                        left,
-                        right,
-                        *key,
-                        estimated_key_rows,
-                        estimated_rows,
-                    )
-                    .ok()?
-                } else {
-                    JoinNode::new(
-                        join_type,
-                        left,
-                        right,
-                        keys.into_boxed_slice(),
-                        Self::and(on_filters),
-                        estimated_key_rows,
-                        estimated_rows,
-                    )
-                    .ok()?
-                };
                 Some(QueryNode::Join(join))
             }
             Self::Filter {
@@ -323,17 +498,84 @@ impl RelationNode {
                     None => Some(input),
                 }
             }
+            Self::Having {
+                input,
+                predicate,
+                estimated_rows,
+            } => Some(QueryNode::Filter(
+                FilterNode::having(
+                    input.materialize(expressions, scans)?,
+                    predicate,
+                    estimated_rows,
+                )
+                .ok()?,
+            )),
             Self::Aggregate {
                 input,
-                groups,
-                aggregates,
+                parts,
                 estimated_rows,
                 estimated_width,
-            } => Some(QueryNode::Aggregate(
-                AggregateNode::new(
+            } => Some(QueryNode::Aggregate(parts.into_node(
+                input.materialize(expressions, scans)?,
+                estimated_rows,
+                estimated_width,
+            )?)),
+            Self::Window {
+                input,
+                calls,
+                estimated_rows,
+                estimated_width,
+            } => Some(QueryNode::Window(
+                WindowNode::try_new(
                     input.materialize(expressions, scans)?,
-                    groups,
-                    aggregates,
+                    calls,
+                    estimated_rows,
+                    estimated_width,
+                )
+                .ok()?,
+            )),
+            Self::Project {
+                input,
+                expressions: projected,
+                estimated_width,
+            } => Some(QueryNode::Project(ProjectNode::new(
+                input.materialize(expressions, scans)?,
+                projected,
+                estimated_width,
+            ))),
+            Self::SetOperation {
+                kind,
+                inputs,
+                outputs,
+                estimated_rows,
+                estimated_width,
+            } => {
+                let inputs = inputs
+                    .into_iter()
+                    .map(|input| input.materialize(expressions, scans))
+                    .collect::<Option<Box<[_]>>>()?;
+                Some(QueryNode::SetOperation(
+                    SetOperationNode::try_new(
+                        kind,
+                        inputs,
+                        outputs,
+                        estimated_rows,
+                        estimated_width,
+                    )
+                    .ok()?,
+                ))
+            }
+            Self::CteScan {
+                cte,
+                instance,
+                outputs,
+                estimated_rows,
+                estimated_width,
+            } => Some(QueryNode::CteScan(
+                CteScanNode::try_new(
+                    cte,
+                    instance,
+                    outputs,
                     estimated_rows,
                     estimated_width,
                 )

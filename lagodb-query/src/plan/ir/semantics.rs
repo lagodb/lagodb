@@ -2,8 +2,7 @@
 
 use lagodb_core::expr::ExprType;
 use lagodb_core::expr::{
-    PgBpcharSemantics, PgComparisonOp, PgComparisonSignature,
-    PgTextComparisonSemantics,
+    PgBpcharSemantics, PgComparisonOp, PgTextComparisonSemantics,
 };
 use pgrx::pg_sys;
 
@@ -360,12 +359,15 @@ impl ScalarSemantics {
             .is_some()
     }
 
-    /// Prove that a GROUP BY key of `value_type` uses PostgreSQL's built-in
-    /// hashable equality for that type. The lowered key's execution type must
-    /// separately be a supported hash key
-    /// ([`GroupExpr::try_new`](super::GroupExpr::try_new)): a NUMERIC key may
-    /// execute as a fixed decimal or an integer. The optional GROUP BY sort
-    /// operator is deliberately not part of this proof: it describes
+    /// Prove that a GROUP BY, DISTINCT or window partition key of
+    /// `value_type` uses PostgreSQL's hashable default equality for that
+    /// type: the clause's operator is the type cache's `eq_opr`, from which
+    /// `get_sort_group_operators` (parse_oper.c) takes every such clause's
+    /// equality unless an ORDER BY `USING` operator names another family.
+    /// The lowered key's execution type must separately be a supported hash
+    /// key ([`GroupExpr::try_new`](super::GroupExpr::try_new)): a NUMERIC key
+    /// may execute as a fixed decimal or an integer. The optional GROUP BY
+    /// sort operator is deliberately not part of this proof: it describes
     /// ordering, which hash grouping does not use.
     pub fn supports_group_equality(
         self,
@@ -373,20 +375,16 @@ impl ScalarSemantics {
         equality_operator: pg_sys::Oid,
         hashable: bool,
     ) -> bool {
-        let equality_type = if value_type.type_oid == pg_sys::VARCHAROID {
-            // VARCHAR is binary-coercible to TEXT and uses text_ops for GROUP
-            // BY equality and hashing.
-            pg_sys::TEXTOID
-        } else {
-            value_type.type_oid
-        };
         hashable
             && self == Self::Exact
-            && PgComparisonSignature::for_types(
-                equality_type,
-                equality_type,
-                ComparisonKind::Equal,
-            )
-            .is_some_and(|signature| signature.operator_oid() == equality_operator)
+            // SAFETY: `value_type` is the type of a planned expression, which
+            // the type cache resolves; the entry lives for the backend.
+            && unsafe {
+                (*pg_sys::lookup_type_cache(
+                    value_type.type_oid,
+                    pg_sys::TYPECACHE_EQ_OPR as i32,
+                ))
+                .eq_opr
+            } == equality_operator
     }
 }

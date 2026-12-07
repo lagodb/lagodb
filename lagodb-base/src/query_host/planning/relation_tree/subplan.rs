@@ -1,5 +1,6 @@
 //! Base-restriction classification and exact SubPlan lifting.
 
+mod boolean;
 mod correlation;
 mod extraction;
 mod scalar;
@@ -9,12 +10,14 @@ use std::ptr;
 use lagodb_query::plan::JoinType;
 use pgrx::pg_sys;
 
-use super::node::{RelationScan, RelationScanFilter};
+use super::cte::ScopeRole;
+use super::node::{RelationMark, RelationScan, RelationScanFilter};
 use super::{RelationNode, RelationTreePlanner, ScanBinding};
 use crate::query_host::planning::candidate::SingleRelationCandidate;
 use crate::query_host::planning::expression::{ExpressionScope, PredicateDomain};
+use boolean::LiftedBooleanSubPlans;
 pub(super) use correlation::ScopeCorrelation;
-pub(super) use scalar::LiftedScalarSubPlan;
+use scalar::LiftedScalarSubPlan;
 
 #[derive(Clone, Copy)]
 struct LiftedSubPlan {
@@ -34,12 +37,46 @@ struct LiftedMarkSubPlan {
     anti: bool,
 }
 
+/// A restriction over SubPlans the tree evaluates through joins to their
+/// subqueries, then as a Filter over the joined values.
+pub(super) enum LiftedPredicate {
+    /// A comparison with a correlated scalar subquery.
+    Scalar(LiftedScalarSubPlan),
+    /// Boolean SubPlans in AND, OR and NOT.
+    Boolean(LiftedBooleanSubPlans),
+}
+
+impl LiftedPredicate {
+    /// The lifted form of `restriction`. A count comparison is boolean, so
+    /// that form is tried first.
+    pub(super) unsafe fn extract(
+        root: *mut pg_sys::PlannerInfo,
+        restriction: *mut pg_sys::RestrictInfo,
+    ) -> Option<Self> {
+        unsafe { RelationTreePlanner::extract_boolean_subplans(root, restriction) }
+            .map(Self::Boolean)
+            .or_else(|| {
+                unsafe {
+                    RelationTreePlanner::extract_scalar_subplan(root, restriction)
+                }
+                .map(Self::Scalar)
+            })
+    }
+
+    pub(super) fn restriction(&self) -> *mut pg_sys::RestrictInfo {
+        match self {
+            Self::Scalar(lifted) => lifted.restriction(),
+            Self::Boolean(lifted) => lifted.restriction(),
+        }
+    }
+}
+
 struct ClassifiedRestrictions {
     ordinary_clauses: *mut pg_sys::List,
     ordinary_restrictions: *mut pg_sys::List,
     top_level: Vec<LiftedSubPlan>,
     mark: Vec<LiftedMarkSubPlan>,
-    scalar: Vec<LiftedScalarSubPlan>,
+    predicates: Vec<LiftedPredicate>,
 }
 
 impl ClassifiedRestrictions {
@@ -49,12 +86,25 @@ impl ClassifiedRestrictions {
             ordinary_restrictions: ptr::null_mut(),
             top_level: Vec::new(),
             mark: Vec::new(),
-            scalar: Vec::new(),
+            predicates: Vec::new(),
         }
     }
 }
 
 impl RelationTreePlanner {
+    /// The SubPlan PostgreSQL evaluates per row for `node`: an
+    /// AlternativeSubPlan's first alternative, the per-row plan beside its
+    /// hashed one (`make_subplan`, subselect.c), whose value it shares;
+    /// otherwise `node` itself.
+    unsafe fn per_row_subplan(node: *mut pg_sys::Node) -> *mut pg_sys::Node {
+        if unsafe { (*node).type_ } != pg_sys::NodeTag::T_AlternativeSubPlan {
+            return node;
+        }
+        let alternatives =
+            unsafe { (*node.cast::<pg_sys::AlternativeSubPlan>()).subplans };
+        unsafe { pg_sys::list_nth(alternatives, 0) }.cast()
+    }
+
     /// Build the scan of `binding` under its base restrictions. In a scope
     /// read without its correlation, the correlation equalities are taken
     /// out first.
@@ -113,7 +163,7 @@ impl RelationTreePlanner {
 
         let has_lifted = !restrictions.top_level.is_empty()
             || !restrictions.mark.is_empty()
-            || !restrictions.scalar.is_empty();
+            || !restrictions.predicates.is_empty();
         let scan_rows = if has_lifted || partial {
             unsafe {
                 Self::estimate_scan_rows(
@@ -154,7 +204,7 @@ impl RelationTreePlanner {
         for lifted in restrictions.mark {
             current = unsafe { self.wrap_mark_subplan(root, current, lifted) }?;
         }
-        for lifted in restrictions.scalar {
+        for lifted in restrictions.predicates {
             let estimated_rows = unsafe {
                 Self::estimate_restriction_rows(
                     root,
@@ -163,10 +213,28 @@ impl RelationTreePlanner {
                 )
             };
             current = unsafe {
-                self.wrap_scalar_subplan(root, current, lifted, estimated_rows)
+                self.wrap_lifted_predicate(root, current, lifted, estimated_rows)
             }?;
         }
         Some(current)
+    }
+
+    /// Evaluate `lifted` over `left`'s rows, `estimated_rows` of which pass.
+    pub(super) unsafe fn wrap_lifted_predicate(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        left: RelationNode,
+        lifted: LiftedPredicate,
+        estimated_rows: f64,
+    ) -> Option<RelationNode> {
+        match lifted {
+            LiftedPredicate::Scalar(lifted) => unsafe {
+                self.wrap_scalar_subplan(root, left, lifted, estimated_rows)
+            },
+            LiftedPredicate::Boolean(lifted) => unsafe {
+                self.wrap_boolean_subplans(root, left, lifted, estimated_rows)
+            },
+        }
     }
 
     unsafe fn classify_restrictions(
@@ -179,8 +247,10 @@ impl RelationTreePlanner {
             let restriction = unsafe { pg_sys::list_nth(restrictions, index) }
                 .cast::<pg_sys::RestrictInfo>();
             let clause = unsafe { (*restriction).clause.cast::<pg_sys::Node>() };
+            // A correlated SubPlan is lifted as a boolean one below.
             if let Some((subplan, anti, inner_root)) =
                 unsafe { Self::extract_subplan(root, clause) }
+                && unsafe { (*subplan).parParam.is_null() }
             {
                 classified.top_level.push(LiftedSubPlan {
                     restriction,
@@ -201,10 +271,10 @@ impl RelationTreePlanner {
                 classified.mark.push(mark);
                 continue;
             }
-            if let Some(scalar) =
-                unsafe { Self::extract_scalar_subplan(root, restriction) }
+            if let Some(lifted) =
+                unsafe { LiftedPredicate::extract(root, restriction) }
             {
-                classified.scalar.push(scalar);
+                classified.predicates.push(lifted);
                 continue;
             }
             // An unrecognized SubPlan cannot be left for PostgreSQL after the
@@ -212,7 +282,7 @@ impl RelationTreePlanner {
             if unsafe { pg_sys::contain_subplans(clause) } {
                 return None;
             }
-            if !unsafe { SingleRelationCandidate::expression_is_safe(root, clause) } {
+            if !unsafe { SingleRelationCandidate::expression_is_safe(clause) } {
                 return None;
             }
             classified.ordinary_clauses = unsafe {
@@ -280,7 +350,7 @@ impl RelationTreePlanner {
             keys,
             on_filters: Vec::new(),
             null_aware,
-            mark_filter: None,
+            mark: None,
             estimated_key_rows,
             estimated_rows,
         })
@@ -328,13 +398,30 @@ impl RelationTreePlanner {
             keys: vec![key],
             on_filters: Vec::new(),
             null_aware: false,
-            mark_filter: Some(super::node::RelationMarkFilter {
+            mark: Some(RelationMark::Filter {
                 null_test,
                 anti: lifted.anti,
             }),
             estimated_key_rows,
             estimated_rows,
         })
+    }
+
+    /// The relation tree of an uncorrelated SubPlan's query. PostgreSQL may
+    /// also evaluate the SubPlan where the tree does not, so a volatile
+    /// query would run twice.
+    pub(super) unsafe fn build_uncorrelated_subplan(
+        &mut self,
+        inner_root: *mut pg_sys::PlannerInfo,
+        allow_mark: bool,
+    ) -> Option<RelationNode> {
+        if unsafe { pg_sys::contain_volatile_functions((*inner_root).parse.cast()) } {
+            return None;
+        }
+        let role = self.enter_role(ScopeRole::SubPlan);
+        let input = unsafe { self.build_scope_subtree(inner_root, None, allow_mark) };
+        self.role = role;
+        input
     }
 
     unsafe fn build_subplan_input(
@@ -351,7 +438,7 @@ impl RelationTreePlanner {
             return None;
         }
         let inner =
-            unsafe { self.build_scope_subtree(inner_root, None, allow_mark) }?;
+            unsafe { self.build_uncorrelated_subplan(inner_root, allow_mark) }?;
         let output = if unsafe { (*subplan).testexpr.is_null() } {
             None
         } else {

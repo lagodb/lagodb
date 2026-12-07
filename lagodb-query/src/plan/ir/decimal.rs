@@ -38,7 +38,8 @@
 
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType};
 use lagodb_core::datum::{
-    NumericCoefficientWidth, NumericScaledDomain, numeric_typmod,
+    NumericCoefficientWidth, NumericScaledDomain, numeric_precision_scale,
+    numeric_typmod,
 };
 use lagodb_core::expr::ExprType;
 use pgrx::pg_sys;
@@ -101,6 +102,37 @@ impl DecimalOperator {
             Self::Subtract => "-",
             Self::Multiply => "*",
             Self::Divide => "/",
+        }
+    }
+}
+
+/// How a NUMERIC value is rounded to a fixed scale. Both round half away
+/// from zero (`round_var`, numeric.c), as Arrow's decimal rescale does
+/// (`make_downscaler`, arrow-cast).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecimalRounding {
+    /// `numeric(value, typmod)`, the length coercion to `numeric(p, s)`: the
+    /// value type keeps the typmod, and a rounded value of more than `p`
+    /// digits raises, as Arrow's precision check does.
+    Typmod,
+    /// `round(value [, s])`: the value type is unconstrained `numeric`, and
+    /// the execution type holds every rounded value ([`FixedDecimalType::rounded`]).
+    Round,
+}
+
+impl DecimalRounding {
+    pub(crate) const fn wire_id(self) -> i32 {
+        match self {
+            Self::Typmod => 1,
+            Self::Round => 2,
+        }
+    }
+
+    pub(crate) const fn from_wire_id(id: i32) -> Option<Self> {
+        match id {
+            1 => Some(Self::Typmod),
+            2 => Some(Self::Round),
+            _ => None,
         }
     }
 }
@@ -197,6 +229,31 @@ impl FixedDecimalType {
                 .with_coefficient_width(NumericCoefficientWidth::I256),
             _ => self.domain,
         }
+    }
+
+    /// Whether a value of this type may hold any coefficient of its width,
+    /// beyond the type's precision ([`Self::value_domain`]).
+    #[inline]
+    pub const fn holds_width_coefficients(self) -> bool {
+        matches!(
+            self.precision(),
+            DECIMAL128_MAX_PRECISION | DECIMAL256_MAX_PRECISION
+        )
+    }
+
+    /// The result type of a `numeric(p, s)` length coercion: the typmod's
+    /// own, which PostgreSQL rounds to and checks against (`apply_typmod`,
+    /// numeric.c). `None` for a negative scale, which rounds integer digits,
+    /// or a scale above the precision, which bounds values below
+    /// `10^(p - s)`: no decimal rescale computes either.
+    #[must_use]
+    pub fn for_typmod_coercion(typmod: i32) -> Option<Self> {
+        let typmod = numeric_precision_scale(typmod)?;
+        let precision = u8::try_from(typmod.precision).ok()?;
+        let scale = u8::try_from(typmod.scale)
+            .ok()
+            .filter(|&scale| scale <= precision)?;
+        Self::new(precision, scale)
     }
 
     /// Whether this type executes as `Decimal256`, which only DataFusion's
@@ -372,6 +429,25 @@ impl FixedDecimalType {
     /// holds every sum of fewer than 2^64 values of this type.
     const fn has_native_sum(self) -> bool {
         self.precision() + Self::SUM_COUNT_DIGITS <= self.max_precision()
+    }
+
+    /// The type of `round(value, scale)` over values of this type, in the
+    /// same width: rounding away fractional digits can carry into one more
+    /// integer digit, within the input's precision, whose type at the
+    /// width's precision holds every coefficient of the width
+    /// ([`Self::value_domain`]). `round` to more digits than the value has
+    /// pads zeros, which PostgreSQL shows in the result's display scale;
+    /// `None` when the integer digits and the padded scale exceed the width.
+    #[must_use]
+    pub fn rounded(self, scale: u8) -> Option<Self> {
+        let precision = if scale < self.scale() {
+            self.integer_digits() + scale + 1
+        } else {
+            self.integer_digits()
+                .checked_add(scale)
+                .filter(|&precision| precision <= self.max_precision())?
+        };
+        Self::new(precision, scale)
     }
 
     /// The largest precision of this type's width.

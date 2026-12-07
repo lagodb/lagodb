@@ -1,4 +1,4 @@
-//! Producer width derived from the finished distributed plan, before launch.
+//! Producer width derived from the finished distributed plans, before launch.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -7,20 +7,23 @@ use datafusion::common::Result;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::NetworkBoundaryExt;
 
-/// The producer width the plan implies.
+/// The producer width the plans of one run imply: its CTE pre-stages and its
+/// main plan, which run one after another over the same workers.
 ///
 /// Upstream routes tasks across the URLs it is given, so the leader only needs
-/// this width from the plan: to cap the launch and to size the DSM rings.
+/// this width from the plans: to cap the launch and to size the DSM rings.
 pub(in crate::datafusion) struct ParallelStageCatalog {
     maximum_producer_tasks: u32,
 }
 
 impl ParallelStageCatalog {
-    pub(in crate::datafusion) fn discover(
-        plan: &Arc<dyn ExecutionPlan>,
+    pub(in crate::datafusion) fn discover<'a>(
+        plans: impl IntoIterator<Item = &'a Arc<dyn ExecutionPlan>>,
     ) -> Result<Self> {
         let mut maximum_producer_tasks = 0_u32;
-        Self::visit(plan, &mut maximum_producer_tasks)?;
+        for plan in plans {
+            Self::visit(plan, &mut maximum_producer_tasks)?;
+        }
         Ok(Self {
             maximum_producer_tasks,
         })

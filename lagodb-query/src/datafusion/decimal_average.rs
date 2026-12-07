@@ -165,8 +165,11 @@ impl AggregateUDFImpl for DecimalAverage {
         AggregateOrderSensitivity::Insensitive
     }
 
+    /// A reversed window frame no longer starts at the partition's first
+    /// row, so DataFusion would evaluate it by retracting rows, which this
+    /// accumulator does not support.
     fn reverse_expr(&self) -> ReversedUDAF {
-        ReversedUDAF::Identical
+        ReversedUDAF::NotSupported
     }
 }
 

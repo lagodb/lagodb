@@ -7,6 +7,7 @@
 //! deletion. It reports I/O the way `buffile.c` does, because `FileRead` and
 //! `FileWrite` leave the `temp_blks_*` counters to their caller.
 
+use std::ffi::CStr;
 #[cfg(feature = "pg15")]
 use std::ffi::c_long;
 use std::io::{self, ErrorKind};
@@ -24,8 +25,10 @@ use crate::resource::pg_cleanup_suppressed;
 
 /// One temporary file owned by the current ResourceOwner.
 ///
-/// `FD_DELETE_AT_CLOSE` makes closing the file delete it, and PostgreSQL holds
-/// no fsync obligation for temporary files.
+/// A private file is `FD_DELETE_AT_CLOSE`: closing it deletes it. A file of a
+/// `SharedFileSet` outlives its handle for the other participants, and the
+/// set deletes it on the last detach. PostgreSQL holds no fsync obligation
+/// for temporary files.
 pub struct PgTempFile {
     file: pg_sys::File,
     _backend_thread: PhantomData<Rc<()>>,
@@ -44,6 +47,53 @@ impl PgTempFile {
             file,
             _backend_thread: PhantomData,
         })
+    }
+
+    /// Create a named temporary file inside an initialized [`pg_sys::SharedFileSet`].
+    ///
+    /// Files created through a `SharedFileSet` count against `temp_file_limit`
+    /// and remain on disk when closed so cooperating backends can open them;
+    /// the last participant detaching from the owning DSM segment deletes the
+    /// directory.
+    ///
+    /// # Safety
+    ///
+    /// `fileset` must point to a live `SharedFileSet` initialized or attached
+    /// by this backend on the main backend thread.
+    pub unsafe fn create_in_shared(
+        fileset: *mut pg_sys::SharedFileSet,
+        name: &CStr,
+    ) -> Result<Self, PgReportError> {
+        let file = PgReportError::capture(|| unsafe {
+            pg_sys::FileSetCreate(&raw mut (*fileset).fs, name.as_ptr())
+        })?;
+        Ok(Self {
+            file,
+            _backend_thread: PhantomData,
+        })
+    }
+
+    /// Open an existing named temporary file read-only from an attached
+    /// [`pg_sys::SharedFileSet`], returning `Ok(None)` when `name` is absent.
+    ///
+    /// # Safety
+    ///
+    /// `fileset` must point to a live `SharedFileSet` initialized or attached
+    /// by this backend on the main backend thread.
+    pub unsafe fn open_in_shared(
+        fileset: *mut pg_sys::SharedFileSet,
+        name: &CStr,
+    ) -> Result<Option<Self>, PgReportError> {
+        let file = PgReportError::capture(|| unsafe {
+            pg_sys::FileSetOpen(&raw mut (*fileset).fs, name.as_ptr(), libc::O_RDONLY)
+        })?;
+        if file <= 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            file,
+            _backend_thread: PhantomData,
+        }))
     }
 
     /// Read up to `buffer.len()` bytes at `offset`, returning the count read.

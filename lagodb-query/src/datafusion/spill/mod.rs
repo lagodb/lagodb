@@ -7,7 +7,8 @@
 //! Interrupts are checked once per chunk because a merge phase can run for a
 //! long time without polling a table scan.
 //!
-//! [`indexed`] stores LagoDB's own bucketed runs in the same files.
+//! [`indexed`] stores LagoDB's own bucketed runs in the same files, and in
+//! the named files of a parallel run's [`SharedFiles`].
 
 mod indexed;
 
@@ -15,9 +16,11 @@ pub(in crate::datafusion) use indexed::{
     BucketChunks, BucketRun, BucketRunFormat, BucketRunWriter,
 };
 
+use std::ffi::CStr;
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
@@ -60,6 +63,31 @@ impl TempFileFactory for PgTempFileFactory {
     }
 }
 
+/// The `SharedFileSet` of one parallel run, which every participant
+/// initialized or attached (`SharedFileSetInit`, `SharedFileSetAttach`): a
+/// named file one participant writes, another reads, and PostgreSQL deletes
+/// every file when the last participant detaches from the run's DSM segment.
+#[derive(Clone, Copy)]
+pub(in crate::datafusion) struct SharedFiles(NonNull<pg_sys::SharedFileSet>);
+
+// SAFETY: as for `BackendTempFile`, the set is only used on the backend
+// thread of the participant that attached it.
+unsafe impl Send for SharedFiles {}
+// SAFETY: as above.
+unsafe impl Sync for SharedFiles {}
+
+impl SharedFiles {
+    /// # Safety
+    ///
+    /// `set` must be a `SharedFileSet` this backend initialized or attached,
+    /// live while any file of it is in use.
+    pub(in crate::datafusion) const unsafe fn new(
+        set: NonNull<pg_sys::SharedFileSet>,
+    ) -> Self {
+        Self(set)
+    }
+}
+
 struct BackendTempFile {
     file: PgTempFile,
     written: AtomicU64,
@@ -80,6 +108,37 @@ impl BackendTempFile {
         Ok(Self {
             file,
             written: AtomicU64::new(0),
+        })
+    }
+
+    /// Create `name` in `files`; closing it keeps it for the other
+    /// participants.
+    fn create_shared(files: SharedFiles, name: &CStr) -> Result<Self> {
+        Self::check_interrupts()?;
+        // SAFETY: `SharedFiles::new` holds the set live on this thread.
+        let file = unsafe { PgTempFile::create_in_shared(files.0.as_ptr(), name) }
+            .map_err(Self::external)?;
+        Ok(Self {
+            file,
+            written: AtomicU64::new(0),
+        })
+    }
+
+    /// Open `name` of `files`, which another participant wrote and closed
+    /// with `bytes` bytes.
+    fn open_shared(files: SharedFiles, name: &CStr, bytes: u64) -> Result<Self> {
+        Self::check_interrupts()?;
+        // SAFETY: as above.
+        let file = unsafe { PgTempFile::open_in_shared(files.0.as_ptr(), name) }
+            .map_err(Self::external)?
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "shared file {name:?} of a committed run is missing"
+                ))
+            })?;
+        Ok(Self {
+            file,
+            written: AtomicU64::new(bytes),
         })
     }
 

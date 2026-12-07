@@ -270,6 +270,19 @@ FROM query_offload_aggregate_basic
 GROUP BY value_bool, value_date
 ORDER BY value_bool, value_date;
 
+-- A time key groups on the engine's time values, as DISTINCT does; the two
+-- NULL times form one group.
+EXPLAIN (COSTS OFF)
+SELECT value_time, count(*) AS rows
+FROM query_offload_aggregate_basic
+GROUP BY value_time
+ORDER BY value_time;
+
+SELECT value_time, count(*) AS rows
+FROM query_offload_aggregate_basic
+GROUP BY value_time
+ORDER BY value_time;
+
 -- extract(year from date) groups on the engine's integer year; the output
 -- converts it to NUMERIC.
 EXPLAIN (COSTS OFF)

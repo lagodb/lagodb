@@ -67,7 +67,8 @@ impl<'a> QuerySessionRules<'a> {
         // that tree (`plan::costing::join`). The rule's own purpose, turning a
         // comma-join cross product into joins, never arises: inner join keys
         // are planned as join conditions, which `extract_equijoin_predicate`
-        // turns into equijoin keys before this rule runs.
+        // turns into equijoin keys before this rule runs, and a keyless inner
+        // join is a cross product PostgreSQL chose with no clause to join on.
         //
         // `push_down_filter` moves a conjunct below Aggregate whenever every
         // column it reads is a grouping column, with no check for volatility
@@ -91,6 +92,19 @@ impl<'a> QuerySessionRules<'a> {
             .collect();
         let physical_rules = has_join.then(|| self.physical_rules(&state));
 
+        // TODO(piecewise-merge-join): a join whose only condition is one
+        // `<`, `<=`, `>` or `>=` comparison runs as NestedLoopJoinExec, which
+        // evaluates the comparison for every pair of rows. DataFusion's
+        // PiecewiseMergeJoinExec sorts the buffered side and each streamed
+        // batch, binary-searches each streamed row's first match and emits
+        // the remaining suffix without comparing every pair. It is
+        // experimental and off by default
+        // (`optimizer.enable_piecewise_merge_join`). Enabling it needs: the
+        // engine's sort order to match PostgreSQL's comparison for the key
+        // types (collations, NaN, NULLs; `OrderingSemantics` decides this for
+        // sort keys), and the IR, cost model and EXPLAIN to know the join
+        // runs as a merge, not a nested loop. It pays off most when few
+        // pairs match; an output of most pairs costs the same either way.
         let mut builder = SessionStateBuilder::new_from_existing(state)
             .with_optimizer_rules(optimizer_rules);
         if let Some(rules) = physical_rules {

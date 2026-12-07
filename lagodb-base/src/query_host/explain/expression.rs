@@ -5,9 +5,10 @@ use std::fmt::{self, Write};
 
 use lagodb_core::expr::{ColumnRef, ExprType, PgComparisonSignature, RuntimeValueId};
 use lagodb_query::plan::{
-    AggCall, AggregateArguments, AggregateKind, ComparisonKind, ExecutionExpr,
-    FixedDecimalType, OutputId, PostgresExprVolatility, QueryNode,
-    ScalarFunctionNotation, SortDirection,
+    AggCall, AggregateArguments, AggregateKind, ComparisonKind, CteDefinition,
+    DecimalRounding, ExecutionExpr, FixedDecimalType, OutputId,
+    PostgresExprVolatility, QueryNode, ScalarFunctionNotation, SetOperationNode,
+    SortDirection, WindowCall, WindowFrame, WindowFunction,
 };
 use pgrx::pg_sys;
 
@@ -15,12 +16,22 @@ use super::plan::ScanExplainMetadata;
 
 pub(super) struct ExpressionFormatter<'a> {
     scans: &'a [ScanExplainMetadata],
+    /// The fragment's CTE definitions, which a CTE scan's outputs read.
+    ctes: &'a [CteDefinition],
     verbose: bool,
 }
 
 impl<'a> ExpressionFormatter<'a> {
-    pub(super) const fn new(scans: &'a [ScanExplainMetadata], verbose: bool) -> Self {
-        Self { scans, verbose }
+    pub(super) const fn new(
+        scans: &'a [ScanExplainMetadata],
+        ctes: &'a [CteDefinition],
+        verbose: bool,
+    ) -> Self {
+        Self {
+            scans,
+            ctes,
+            verbose,
+        }
     }
 
     pub(super) fn column(&self, column: ColumnRef) -> ColumnExplain<'_> {
@@ -99,18 +110,11 @@ impl<'a> ExpressionFormatter<'a> {
                 .order_by()
                 .iter()
                 .map(|order| {
-                    let direction = match order.direction() {
-                        SortDirection::Ascending => "ASC",
-                        SortDirection::Descending => "DESC",
-                    };
-                    let nulls = if order.nulls_first() {
-                        "NULLS FIRST"
-                    } else {
-                        "NULLS LAST"
-                    };
-                    format!(
-                        "{} {direction} {nulls}",
-                        self.expression_from(order.expression(), input)
+                    self.order_key(
+                        order.expression(),
+                        order.direction(),
+                        order.nulls_first(),
+                        input,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -121,6 +125,76 @@ impl<'a> ExpressionFormatter<'a> {
             format!(" FILTER (WHERE {})", self.expression_from(predicate, input))
         });
         format!("{name}({distinct}{arguments}{order_by}){filter}")
+    }
+
+    fn order_key(
+        &self,
+        expression: &ExecutionExpr,
+        direction: SortDirection,
+        nulls_first: bool,
+        input: &QueryNode,
+    ) -> String {
+        let direction = match direction {
+            SortDirection::Ascending => "ASC",
+            SortDirection::Descending => "DESC",
+        };
+        let nulls = if nulls_first {
+            "NULLS FIRST"
+        } else {
+            "NULLS LAST"
+        };
+        format!(
+            "{} {direction} {nulls}",
+            self.expression_from(expression, input)
+        )
+    }
+
+    pub(super) fn window_call(&self, call: &WindowCall, input: &QueryNode) -> String {
+        let function = match call.function() {
+            WindowFunction::RowNumber => "row_number()".to_owned(),
+            WindowFunction::Rank => "rank()".to_owned(),
+            WindowFunction::DenseRank => "dense_rank()".to_owned(),
+            WindowFunction::Aggregate(aggregate) => self.aggregate(aggregate, input),
+        };
+        let mut window = Vec::new();
+        if !call.partition_by().is_empty() {
+            let keys = call
+                .partition_by()
+                .iter()
+                .map(|key| self.expression_from(key, input).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            window.push(format!("PARTITION BY {keys}"));
+        }
+        if !call.order_by().is_empty() {
+            let keys = call
+                .order_by()
+                .iter()
+                .map(|order| {
+                    self.order_key(
+                        order.expression(),
+                        order.direction(),
+                        order.nulls_first(),
+                        input,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            window.push(format!("ORDER BY {keys}"));
+        }
+        if call.function().uses_frame() {
+            match call.frame() {
+                WindowFrame::ThroughPeers => {}
+                WindowFrame::ThroughRow => {
+                    window.push("ROWS UNBOUNDED PRECEDING".to_owned())
+                }
+                WindowFrame::Partition => window.push(
+                    "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+                        .to_owned(),
+                ),
+            }
+        }
+        format!("{function} OVER ({})", window.join(" "))
     }
 }
 
@@ -214,6 +288,22 @@ impl fmt::Display for ExpressionExplain<'_, '_, '_> {
                 result_type.precision(),
                 result_type.scale()
             ),
+            ExecutionExpr::DecimalRound {
+                value,
+                rounding: DecimalRounding::Typmod,
+                result_type,
+            } => write!(
+                output,
+                "({})::numeric({}, {})",
+                nested(value),
+                result_type.precision(),
+                result_type.scale()
+            ),
+            ExecutionExpr::DecimalRound {
+                value,
+                rounding: DecimalRounding::Round,
+                result_type,
+            } => write!(output, "round({}, {})", nested(value), result_type.scale()),
             ExecutionExpr::DecimalBoundComparison {
                 kind,
                 operand,
@@ -277,7 +367,8 @@ impl fmt::Display for ExpressionExplain<'_, '_, '_> {
             ExecutionExpr::Or(children) => self.list(output, children, " OR "),
             ExecutionExpr::Not(value) => write!(output, "NOT ({})", nested(value)),
             ExecutionExpr::Relabel { value, result_type }
-            | ExecutionExpr::WidenInteger { value, result_type } => {
+            | ExecutionExpr::WidenInteger { value, result_type }
+            | ExecutionExpr::DecimalToInteger { value, result_type } => {
                 self.write_cast(output, value, *result_type)
             }
             ExecutionExpr::Case {
@@ -465,24 +556,38 @@ impl ExpressionFormatter<'_> {
                         self.expression_from(group.expression(), aggregate.input())
                     );
                 }
-                let call = aggregate
+                if let Some(call) = aggregate
                     .aggregates()
                     .iter()
                     .find(|call| call.output() == output)
+                {
+                    return target
+                        .write_str(&self.aggregate(call, aggregate.input()));
+                }
+                let call = aggregate
+                    .grouping_sets()
+                    .and_then(|grouping_sets| {
+                        grouping_sets
+                            .calls()
+                            .iter()
+                            .find(|call| call.output() == output)
+                    })
                     .expect("validated aggregate output has a producer");
-                target.write_str(&self.aggregate(call, aggregate.input()))
-            }
-            QueryNode::Distinct(distinct) => {
-                let key = distinct
-                    .keys()
-                    .iter()
-                    .find(|key| key.output() == output)
-                    .expect("validated distinct output has a producer");
-                write!(
-                    target,
-                    "{}",
-                    self.expression_from(key.expression(), distinct.input())
-                )
+                target.write_str("GROUPING(")?;
+                for (position, index) in call.groups().iter().enumerate() {
+                    if position > 0 {
+                        target.write_str(", ")?;
+                    }
+                    write!(
+                        target,
+                        "{}",
+                        self.expression_from(
+                            aggregate.groups()[usize::from(*index)].expression(),
+                            aggregate.input(),
+                        )
+                    )?;
+                }
+                target.write_str(")")
             }
             QueryNode::Project(project) => {
                 let expression = project
@@ -503,6 +608,10 @@ impl ExpressionFormatter<'_> {
             QueryNode::Limit(limit) => {
                 self.write_output(target, limit.input(), output)
             }
+            // A LeftMark join's mark, named where the join defines it.
+            QueryNode::Join(join) if join.mark_output() == Some(output) => {
+                write!(target, "mark{}", output.index())
+            }
             QueryNode::Join(join) => {
                 let input = if Self::defines_output(join.left(), output) {
                     join.left()
@@ -511,6 +620,41 @@ impl ExpressionFormatter<'_> {
                 };
                 self.write_output(target, input, output)
             }
+            // A set operation's column reads as its first input's.
+            QueryNode::SetOperation(operation) => {
+                let position = operation
+                    .outputs()
+                    .iter()
+                    .position(|candidate| *candidate == output)
+                    .expect("validated set operation output has a producer");
+                let first = &operation.inputs()[0];
+                let column = SetOperationNode::input_columns(first)
+                    .expect("validated set operation input has columns")[position];
+                self.write_output(target, first, column)
+            }
+            QueryNode::Window(window) => {
+                match window.calls().iter().find(|call| call.output() == output) {
+                    Some(call) => {
+                        target.write_str(&self.window_call(call, window.input()))
+                    }
+                    None => self.write_output(target, window.input(), output),
+                }
+            }
+            QueryNode::Cte(cte) => self.write_output(target, cte.input(), output),
+            // A CTE scan's column reads as the CTE body's.
+            QueryNode::CteScan(scan) => {
+                let position = scan
+                    .outputs()
+                    .iter()
+                    .position(|candidate| *candidate == output)
+                    .expect("validated CTE scan output has a producer");
+                let definition = &self.ctes[scan.cte().index()];
+                self.write_output(
+                    target,
+                    definition.body(),
+                    definition.outputs()[position],
+                )
+            }
             QueryNode::Scan(_) => {
                 unreachable!("validated output reference has no semantic producer")
             }
@@ -518,25 +662,35 @@ impl ExpressionFormatter<'_> {
     }
 
     /// Whether the relation tree under `node` defines `output`: an
-    /// aggregate joined as a relation, possibly below further joins.
+    /// aggregate or a derived relation's exit joined as a relation, possibly
+    /// below further joins.
     fn defines_output(node: &QueryNode, output: OutputId) -> bool {
         match node {
+            QueryNode::Project(project) => project
+                .expressions()
+                .iter()
+                .any(|expression| expression.output() == output),
             QueryNode::Aggregate(aggregate) => {
-                aggregate
-                    .groups()
-                    .iter()
-                    .any(|group| group.output() == output)
-                    || aggregate
-                        .aggregates()
-                        .iter()
-                        .any(|aggregate| aggregate.output() == output)
+                aggregate.outputs().any(|candidate| candidate == output)
             }
             QueryNode::Join(join) => {
-                Self::defines_output(join.left(), output)
+                join.mark_output() == Some(output)
+                    || Self::defines_output(join.left(), output)
                     || Self::defines_output(join.right(), output)
             }
             QueryNode::Filter(filter) => Self::defines_output(filter.input(), output),
-            _ => false,
+            QueryNode::SetOperation(operation) => {
+                operation.outputs().contains(&output)
+            }
+            QueryNode::Window(window) => {
+                window.calls().iter().any(|call| call.output() == output)
+                    || Self::defines_output(window.input(), output)
+            }
+            QueryNode::Cte(cte) => Self::defines_output(cte.input(), output),
+            QueryNode::CteScan(scan) => scan.outputs().contains(&output),
+            // A scan defines no output; Sort and Limit shape the fragment's
+            // output only, outside the relation tree.
+            QueryNode::Scan(_) | QueryNode::Sort(_) | QueryNode::Limit(_) => false,
         }
     }
 }

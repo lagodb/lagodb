@@ -112,3 +112,40 @@ impl OutputId {
         self.0
     }
 }
+
+/// Identity of one relation leaf instance (`ScanNode` or `CteScanNode`) inside
+/// a query fragment.
+///
+/// Unlike [`ScanId`], which indexes only physical provider table scans, every
+/// scan or CTE-scan leaf occurrence receives a distinct `RelationInstanceId` so
+/// subtree cardinality estimates remain unambiguous across self-joined CTEs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelationInstanceId(usize);
+
+impl RelationInstanceId {
+    #[inline]
+    pub const fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Dense zero-based identity of one materialized CTE inside a query fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CteId(usize);
+
+impl CteId {
+    #[inline]
+    pub const fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}

@@ -11,6 +11,7 @@ use super::{PgComparisonIdentity, PgComparisonKind, PgComparisonSignature};
 
 unsafe extern "C-unwind" {
     fn lagodb_collation_is_c(collation: pg_sys::Oid) -> bool;
+    fn lagodb_collation_ctype_is_c(collation: pg_sys::Oid) -> bool;
 }
 
 /// Raw UTF-8 string comparison semantics implemented by Arrow-backed engines.
@@ -88,5 +89,18 @@ impl PgTextComparisonSemantics {
         // adapter handles InvalidOid uniformly and borrows cached locale state
         // only for the duration of the call.
         unsafe { pg_guard_ffi_boundary(|| lagodb_collation_is_c(collation)) }
+    }
+
+    /// Whether PostgreSQL classifies characters under this collation as the
+    /// C locale does, so that `upper` and `lower` map ASCII letters only
+    /// (`asc_toupper`, formatting.c).
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::is_byte_ordered`].
+    #[inline]
+    pub unsafe fn has_c_ctype(collation: pg_sys::Oid) -> bool {
+        // SAFETY: as in `is_byte_ordered`.
+        unsafe { pg_guard_ffi_boundary(|| lagodb_collation_ctype_is_c(collation)) }
     }
 }

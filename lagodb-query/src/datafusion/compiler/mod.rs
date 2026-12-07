@@ -2,20 +2,24 @@
 
 mod aggregate;
 mod arithmetic;
+mod cte;
 mod decimal;
 mod expression;
 mod logical;
 mod null_sensitive;
 mod plan;
 mod runtime_value;
+mod set_operation;
+mod window;
 
 use arrow_schema::DataType;
 use datafusion::common::DataFusionError;
 use pgrx::pg_sys;
 
+pub(super) use cte::{CteScanInstance, CteSegmentScan, CteWrite};
 pub(super) use logical::DataFusionLogicalPlanCompiler;
 pub(super) use null_sensitive::NullSensitiveAntiJoin;
-pub(super) use plan::DataFusionPlanCompiler;
+pub(super) use plan::{CompiledParallelPlan, CtePreStage, DataFusionPlanCompiler};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DataFusionPlanError {

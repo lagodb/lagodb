@@ -449,6 +449,63 @@ FROM query_offload_expression_arithmetic_edge;
 
 DROP TABLE query_offload_expression_arithmetic_edge;
 
+-- Date arithmetic counts days, computed under aggregates: date + integer
+-- over columns or a constant, the integer + date PostgreSQL inlines into
+-- it, date - integer and date - date. Row 3's NULL date with the largest
+-- day count is NULL, not out of range. Past the first and the last
+-- PostgreSQL date both raise.
+CREATE TABLE query_offload_expression_date (
+    id integer,
+    value_date date,
+    days integer
+) USING iceberg;
+
+INSERT INTO query_offload_expression_date VALUES
+    (1, DATE '2000-02-27', 3),
+    (2, DATE '2000-01-01', -1),
+    (3, NULL, 2147483647),
+    (4, DATE '4714-11-24 BC', 0),
+    (5, DATE '5874897-12-31', 0);
+
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT id, min(value_date + days) AS plus_days,
+       min(value_date - 30) AS minus_constant,
+       min(DATE '2000-01-01' + id) AS constant_plus,
+       min(id + value_date) AS integer_plus,
+       min(value_date - DATE '2000-01-01') AS days_between
+FROM query_offload_expression_date
+WHERE id <= 3
+GROUP BY id
+ORDER BY id;
+
+SELECT id, min(value_date + days) AS plus_days,
+       min(value_date - 30) AS minus_constant,
+       min(DATE '2000-01-01' + id) AS constant_plus,
+       min(id + value_date) AS integer_plus,
+       min(value_date - DATE '2000-01-01') AS days_between
+FROM query_offload_expression_date
+WHERE id <= 3
+GROUP BY id
+ORDER BY id;
+
+SET lagodb.query_offload_mode = 'off';
+SELECT id, min(value_date + days) AS plus_days,
+       min(value_date - 30) AS minus_constant,
+       min(DATE '2000-01-01' + id) AS constant_plus,
+       min(id + value_date) AS integer_plus,
+       min(value_date - DATE '2000-01-01') AS days_between
+FROM query_offload_expression_date
+WHERE id <= 3
+GROUP BY id
+ORDER BY id;
+
+SET lagodb.query_offload_mode = 'force';
+SELECT max(value_date - 1) FROM query_offload_expression_date WHERE id = 4;
+SELECT max(value_date + 1) FROM query_offload_expression_date WHERE id = 5;
+
+DROP TABLE query_offload_expression_date;
+
 CREATE TABLE query_offload_expression_numeric (
     id integer,
     qty integer,

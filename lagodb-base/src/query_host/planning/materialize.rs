@@ -191,7 +191,79 @@ unsafe fn materialize_plan(
         (*custom_scan).methods = methods::tables().scan();
     }
     unsafe { CoveredSubqueries::of(root, rel).mark_omitted() };
+    let init_plans = path.init_plans();
+    unsafe { AbsorbedInitPlans::drop_plans(root, init_plans.absorbed) };
+    unsafe { adopt_init_plans(root, init_plans.adopted) };
     Ok(custom_scan.cast())
+}
+
+/// The InitPlans PostgreSQL computes for the levels the CustomScan omits
+/// (`RelationTreePlanner::postgres_init_plans`) join the InitPlans of its
+/// level, which `create_plan` attaches to the level's topmost plan node
+/// once this callback returns (`SS_attach_initplans`): at or above the
+/// CustomScan, which reads their Params as runtime values. Each one's plan
+/// stays a subplan of the statement (`glob->subplans`), finalized and
+/// initialized as any other; the omitted level never attaches it.
+unsafe fn adopt_init_plans(
+    root: *mut pg_sys::PlannerInfo,
+    subplans: &[*mut pg_sys::SubPlan],
+) {
+    for &subplan in subplans {
+        unsafe {
+            (*root).init_plans = pg_sys::lappend((*root).init_plans, subplan.cast());
+        }
+    }
+}
+
+/// The InitPlans a CustomScan computes for every reader
+/// (`RelationTreePlanner::absorbed_init_plans`): the CTEs whose every
+/// reference it absorbed and the scalar InitPlans it joins under a HAVING,
+/// so that no PostgreSQL plan reads their plans any more.
+///
+/// `set_plan_references` drops an AlternativeSubPlan's unused plan by
+/// emptying its `glob->subplans` entry; the subroot's range table is still
+/// flattened (`add_rtes_to_flat_rtable`), so its relations keep their
+/// permission checks, executor locks and plan invalidation, and the executor
+/// initializes nothing for it. An absorbed InitPlan is dropped the same way,
+/// before its query level attaches its InitPlans (`SS_attach_initplans` at
+/// the end of `create_plan`), with the InitPlan removed and its query's
+/// subqueries in FROM marked omitted as a covered subquery's are.
+struct AbsorbedInitPlans;
+
+impl AbsorbedInitPlans {
+    unsafe fn drop_plans(root: *mut pg_sys::PlannerInfo, plan_ids: &[i32]) {
+        let global = unsafe { &*(*root).glob };
+        for &plan_id in plan_ids {
+            let cell = unsafe { pg_sys::list_nth_cell(global.subplans, plan_id - 1) };
+            // Another CustomScan of the statement already dropped it.
+            if unsafe { (*cell).ptr_value }.is_null() {
+                continue;
+            }
+            unsafe { (*cell).ptr_value = ptr::null_mut() };
+            // A CTE or a HAVING's scalar InitPlan belongs to this level or one
+            // below (`absorbs_every_cte`); a level below is covered and never
+            // attaches its InitPlans.
+            unsafe { Self::remove_init_plan(root, plan_id) };
+            let subroot = unsafe { pg_sys::list_nth(global.subroots, plan_id - 1) }
+                .cast::<pg_sys::PlannerInfo>();
+            unsafe { CoveredSubqueries::of_query(subroot).mark_omitted() };
+        }
+    }
+
+    unsafe fn remove_init_plan(level: *mut pg_sys::PlannerInfo, plan_id: i32) {
+        let init_plans = unsafe { (*level).init_plans };
+        for index in 0..unsafe { pg_sys::list_length(init_plans) } {
+            let subplan = unsafe { pg_sys::list_nth(init_plans, index) }
+                .cast::<pg_sys::SubPlan>();
+            if unsafe { (*subplan).plan_id } == plan_id {
+                unsafe {
+                    (*level).init_plans =
+                        pg_sys::list_delete_ptr(init_plans, subplan.cast());
+                }
+                return;
+            }
+        }
+    }
 }
 
 /// The subquery relations in FROM a CustomScan covers.
@@ -224,8 +296,24 @@ impl CoveredSubqueries {
         Self { root, relids }
     }
 
+    /// Every subquery relation of `root`'s query, whose plan is dropped.
+    unsafe fn of_query(root: *mut pg_sys::PlannerInfo) -> Self {
+        let size = unsafe { (*root).simple_rel_array_size };
+        let relids = if size > 1 {
+            unsafe { pg_sys::bms_add_range(ptr::null_mut(), 1, size - 1) }
+        } else {
+            ptr::null_mut()
+        };
+        Self { root, relids }
+    }
+
     /// Runs once the CustomScan is complete, at the selected path's
     /// PlanCustomPath, after which only `set_plan_references` reads it.
+    ///
+    /// A UNION ALL appendrel parent has no subroot; `set_plan_references`
+    /// skips it and reads each member RTE on its own, so each member
+    /// subquery is marked instead. A pulled-up member is a relation of this
+    /// range table already.
     unsafe fn mark_omitted(&self) {
         let planner = unsafe { &*self.root };
         let mut member = -1;
@@ -241,13 +329,35 @@ impl CoveredSubqueries {
             {
                 continue;
             }
-            unsafe {
-                pg_sys::mark_dummy_rel(pg_sys::fetch_upper_rel(
-                    (*relation).subroot,
-                    pg_sys::UpperRelationKind::UPPERREL_FINAL,
-                    ptr::null_mut(),
-                ));
+            if unsafe { (*relation).subroot }.is_null() {
+                unsafe { self.mark_append_members_omitted(member as pg_sys::Index) };
+            } else {
+                unsafe { Self::mark_subquery_omitted(relation) };
             }
+        }
+    }
+
+    unsafe fn mark_append_members_omitted(&self, parent: pg_sys::Index) {
+        let members =
+            unsafe { (*self.root).append_members(parent) }.unwrap_or_default();
+        for member in members {
+            // A member never planned has no subroot; `set_plan_references`
+            // flattens its RTEs itself.
+            if unsafe { (*member.relation).rtekind } == pg_sys::RTEKind::RTE_SUBQUERY
+                && !unsafe { (*member.relation).subroot }.is_null()
+            {
+                unsafe { Self::mark_subquery_omitted(member.relation) };
+            }
+        }
+    }
+
+    unsafe fn mark_subquery_omitted(relation: *mut pg_sys::RelOptInfo) {
+        unsafe {
+            pg_sys::mark_dummy_rel(pg_sys::fetch_upper_rel(
+                (*relation).subroot,
+                pg_sys::UpperRelationKind::UPPERREL_FINAL,
+                ptr::null_mut(),
+            ));
         }
     }
 }

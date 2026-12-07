@@ -163,11 +163,10 @@ impl AggCall {
     /// Floating MIN/MAX are included because PostgreSQL returns the second
     /// operand on equal comparisons, making signed zero and NaN payloads
     /// order-dependent even though their comparison values are equal.
+    /// A floating argument is read from the call's argument type, which
+    /// [`Self::try_new`] proved its function accepts.
     pub fn result_depends_on_input_order(&self) -> bool {
-        let float_argument = self
-            .argument()
-            .and_then(|argument| argument.result_type_hint())
-            .is_some_and(Self::supports_float);
+        let float_argument = self.argument_type().is_some_and(Self::supports_float);
         match self.kind() {
             AggregateKind::ArrayAgg | AggregateKind::StringAgg => true,
             AggregateKind::Min
@@ -186,7 +185,7 @@ impl AggCall {
         }
     }
 
-    pub(in crate::plan::ir) fn validate_argument_type(
+    pub(super) fn validate_argument_type(
         &self,
         argument_type: Option<ExprType>,
     ) -> Result<(), QueryPlanError> {

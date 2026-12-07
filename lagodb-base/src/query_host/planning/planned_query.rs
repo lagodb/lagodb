@@ -26,10 +26,30 @@ pub(super) struct PlannedQuery {
     pub(super) runtime_exprs: Vec<ScopedRuntimeBinding>,
     pub(super) scan_target_exprs: Vec<*mut pg_sys::Expr>,
     pub(super) scans: Box<[PlannedScanInput]>,
+    /// PostgreSQL's plan ids of the InitPlans the query computes for every
+    /// reader, absorbed CTEs and HAVING scalar subqueries, dropped from
+    /// PostgreSQL's plan with the path's CustomScan.
+    pub(super) absorbed_init_plans: Box<[i32]>,
+    pub(super) postgres_init_plans: PostgresInitPlans,
+    /// PostgreSQL's plan ids of every CTE and InitPlan whose query the
+    /// engine computes, whose safety its parallel workers need.
+    pub(super) computed_plans: Box<[i32]>,
     /// PostgreSQL's cost of projecting the path target over the scan slots,
     /// in PostgreSQL's own cost units. Zero when the engine computes every
     /// target expression.
     pub(super) postgres_projection_cost: pg_sys::QualCost,
+}
+
+/// The InitPlans PostgreSQL still computes for query levels the CustomScan
+/// omits (`RelationTreePlanner::postgres_init_plans`). Their SubPlans join
+/// the InitPlans of the CustomScan's own level, as `set_plan_references`
+/// hands a removed level's InitPlans to the plan replacing it
+/// (`clean_up_removed_plan_level`).
+pub(super) struct PostgresInitPlans {
+    pub(super) subplans: Box<[*mut pg_sys::SubPlan]>,
+    /// The part of their cost the paths the CustomScan replaces already
+    /// carried, charged as `SS_charge_for_initplans` charges a level's.
+    pub(super) cost: pg_sys::Cost,
 }
 
 impl PlannedQuery {

@@ -15,6 +15,7 @@ use prost::Message;
 use super::bootstrap::ParallelBootstrap;
 use super::catalog::WorkerSourceCatalog;
 use super::codec::LagoPhysicalCodec;
+use super::cte::CteStore;
 use super::host::{ParallelExecutionHost, ParallelWorkerHost};
 use super::source_inventory::MappedSourceInventory;
 use super::transport::{
@@ -26,6 +27,7 @@ use crate::datafusion::memory::{
     ParticipantMemoryRecorder, QueryExecutionLimits, TaskMemoryPool,
 };
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
+use crate::datafusion::spill::SharedFiles;
 use crate::{ExecutionProfile, HashJoinFallback};
 
 /// Drive a restored PG parallel worker through the upstream gRPC service.
@@ -73,6 +75,11 @@ pub unsafe fn run_parallel_worker<H: ParallelWorkerHost + 'static>(
     let sources = WorkerRun::resolve_sources(&host, &bootstrap, &inventory)?;
     let source_host: Arc<dyn ParallelWorkerHost> = host.clone();
     let sources = WorkerSourceCatalog::new(sources, source_host);
+    // SAFETY: the host attached the run's file set with its mapping, which
+    // outlives every task plan of this run.
+    let ctes = host
+        .shared_files()
+        .map(|files| CteStore::attached(unsafe { SharedFiles::new(files) }));
     let live = Arc::new(AtomicBool::new(true));
     host.watch_mapping(Arc::clone(&live))
         .map_err(QueryExecutionError::ParallelHost)?;
@@ -83,6 +90,7 @@ pub unsafe fn run_parallel_worker<H: ParallelWorkerHost + 'static>(
         limits,
         collect_metrics: bootstrap.collect_metrics,
         sources: &sources,
+        ctes,
     };
     let result = run.serve();
     // Every task plan and stream has dropped before sources are released.
@@ -107,6 +115,8 @@ struct WorkerRun<'a, H: ParallelWorkerHost> {
     limits: QueryExecutionLimits,
     collect_metrics: bool,
     sources: &'a WorkerSourceCatalog,
+    /// The run's CTE files, when its plan has CTEs.
+    ctes: Option<Arc<CteStore>>,
 }
 
 impl<H: ParallelWorkerHost + 'static> WorkerRun<'_, H> {
@@ -170,6 +180,7 @@ impl<H: ParallelWorkerHost + 'static> WorkerRun<'_, H> {
             .then(|| Arc::new(ParticipantMemoryRecorder::default()));
         let worker = Worker::from_session_builder(TaskSessionBuilder {
             sources: self.sources.clone(),
+            ctes: self.ctes.clone(),
             limits: self.limits,
             target_partitions: self.transport.workers() as usize,
             resolver,
@@ -214,6 +225,7 @@ enum Served {
 /// appends rather than replaces.
 struct TaskSessionBuilder {
     sources: WorkerSourceCatalog,
+    ctes: Option<Arc<CteStore>>,
     limits: QueryExecutionLimits,
     /// Partitions this worker sized its stage plans for.
     target_partitions: usize,
@@ -245,6 +257,7 @@ impl WorkerSessionBuilder for TaskSessionBuilder {
             .with_distributed_channel_resolver(Arc::clone(&self.resolver))
             .with_distributed_user_codec(LagoPhysicalCodec::worker(
                 self.sources.clone(),
+                self.ctes.clone(),
             ))
             // The plan arrives after the session exists: the rewrite hook publishes
             // the task's memory limit, the finished hook reports its peaks.

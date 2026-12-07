@@ -161,14 +161,14 @@ ORDER BY value_bool NULLS LAST,
          value_i4 NULLS LAST,
          value_f8 NULLS LAST,
          value_numeric NULLS LAST;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
+                               QUERY PLAN                               
+------------------------------------------------------------------------
  Sort
    Sort Key: value_bool, value_i4, value_f8, value_numeric
    ->  Custom Scan (LagoDB Query Offload)
          Engine: DataFusion
-         ->  Distinct
-               Distinct Key: value_bool, value_i4, value_f8, value_numeric
+         ->  Aggregate
+               Group Key: value_bool, value_i4, value_f8, value_numeric
                ->  Table Scan on query_offload_distinct_basic
                      Access Method: iceberg
 (8 rows)
@@ -227,14 +227,14 @@ ORDER BY value_text NULLS LAST,
          value_timestamptz NULLS LAST,
          value_uuid NULLS LAST,
          value_bytea NULLS LAST;
-                                                         QUERY PLAN                                                          
------------------------------------------------------------------------------------------------------------------------------
+                                                        QUERY PLAN                                                        
+--------------------------------------------------------------------------------------------------------------------------
  Sort
    Sort Key: value_text, value_date, value_time, value_timestamp, value_timestamptz, value_uuid, value_bytea
    ->  Custom Scan (LagoDB Query Offload)
          Engine: DataFusion
-         ->  Distinct
-               Distinct Key: value_text, value_date, value_time, value_timestamp, value_timestamptz, value_uuid, value_bytea
+         ->  Aggregate
+               Group Key: value_text, value_date, value_time, value_timestamp, value_timestamptz, value_uuid, value_bytea
                ->  Table Scan on query_offload_distinct_basic
                      Access Method: iceberg
 (8 rows)
@@ -308,8 +308,8 @@ ORDER BY value_i4 NULLS LAST;
          Sort Key: value_i4 ASC NULLS LAST
          ->  Projection
                Output: value_i4
-               ->  Distinct
-                     Distinct Key: value_i4
+               ->  Aggregate
+                     Group Key: value_i4
                      ->  Table Scan on public.query_offload_distinct_basic
                            Access Method: iceberg
                            Scan ID: 0
@@ -406,8 +406,8 @@ ORDER BY value_char NULLS LAST;
    Sort Key: value_char
    ->  Custom Scan (LagoDB Query Offload)
          Engine: DataFusion
-         ->  Distinct
-               Distinct Key: value_char
+         ->  Aggregate
+               Group Key: value_char
                ->  Table Scan on query_offload_distinct_text_keys
                      Access Method: iceberg
 (8 rows)

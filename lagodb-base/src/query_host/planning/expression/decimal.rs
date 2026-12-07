@@ -138,7 +138,7 @@ impl QueryExpressionPlanner {
                 unsafe { self.lower_decimal_arithmetic(expression.cast(), scope) }?
             }
             pg_sys::NodeTag::T_FuncExpr => {
-                unsafe { self.lower_integer_to_decimal(expression.cast(), scope) }?
+                unsafe { self.lower_decimal_function(expression.cast(), scope) }?
             }
             pg_sys::NodeTag::T_CaseExpr => {
                 unsafe { self.lower_decimal_case(expression.cast(), scope) }?
@@ -167,10 +167,11 @@ impl QueryExpressionPlanner {
         Ok((value, decimal))
     }
 
-    /// `operand <op> $initplan` over a NUMERIC InitPlan result. The value is
-    /// placed in the operand's fixed type when the plan is bound, so the
-    /// comparison stays native; any other NUMERIC parameter has no value
-    /// during planning and stays on the scalar path. An operand without a
+    /// `operand <op> $initplan` over a NUMERIC result of an InitPlan
+    /// PostgreSQL computes. The value is placed in the operand's fixed type
+    /// when the plan is bound, so the comparison stays native; any other
+    /// NUMERIC parameter has no value during planning and stays on the
+    /// scalar path. An operand without a
     /// fixed type leaves the comparison to the other comparison paths.
     pub(super) unsafe fn lower_decimal_bound_comparison(
         &mut self,
@@ -182,8 +183,15 @@ impl QueryExpressionPlanner {
     ) -> Option<ExecutionExpr> {
         let kind = domain.numeric_comparison(operator)?;
         let root = scope.source_root();
-        let left_bound = unsafe { Self::is_initplan_numeric(root, left.as_ptr()) };
-        let right_bound = unsafe { Self::is_initplan_numeric(root, right.as_ptr()) };
+        // An InitPlan the tree computes is read as its output instead.
+        let is_bound = |expression: *mut pg_sys::Expr| unsafe {
+            Self::is_initplan_numeric(root, expression)
+                && self
+                    .resolve_output(Self::unwrap_relabel(expression), scope)
+                    .is_none()
+        };
+        let left_bound = is_bound(left.as_ptr());
+        let right_bound = is_bound(right.as_ptr());
         let (operand, bound, kind) = match (left_bound, right_bound) {
             (false, true) => (left, right, kind),
             (true, false) => (right, left, kind.commuted()),
@@ -321,30 +329,6 @@ impl QueryExpressionPlanner {
             operator,
             left: Box::new(left),
             right: Box::new(right),
-            result_type,
-        })
-    }
-
-    /// The built-in `numeric(int2/int4/int8)` casts, exact in the integer's
-    /// own digits.
-    unsafe fn lower_integer_to_decimal(
-        &mut self,
-        expression: *mut pg_sys::FuncExpr,
-        scope: ExpressionScope<'_>,
-    ) -> ExpressionPlanResult<ExecutionExpr> {
-        let input_type = match unsafe { (*expression).funcid }.to_u32() {
-            pg_sys::F_NUMERIC_INT2 => pg_sys::INT2OID,
-            pg_sys::F_NUMERIC_INT4 => pg_sys::INT4OID,
-            pg_sys::F_NUMERIC_INT8 => pg_sys::INT8OID,
-            _ => return Err(ExpressionDecline::UnsupportedSemantics),
-        };
-        let [value] = unsafe { Self::list_nodes((*expression).args) }[..] else {
-            return Err(ExpressionDecline::InvalidShape);
-        };
-        let result_type = FixedDecimalType::for_integer(input_type)
-            .expect("PostgreSQL integer types have a decimal image");
-        Ok(ExecutionExpr::IntegerToDecimal {
-            value: Box::new(unsafe { self.lower(value, scope.as_scalar()) }?),
             result_type,
         })
     }

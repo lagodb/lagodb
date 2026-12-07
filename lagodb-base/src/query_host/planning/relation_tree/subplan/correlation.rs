@@ -1,10 +1,11 @@
-//! A correlated scalar subquery's planner scope read without its correlation.
+//! A correlated subquery's planner scope read without its correlation.
 //!
 //! PostgreSQL plans the subquery once, with each correlated outer value as a
 //! PARAM_EXEC Param that the SubPlan sets per outer row (`build_subplan`,
 //! subselect.c). The decorrelated scope reads the subquery's relations
-//! without the equalities `inner_column = Param`; their inner columns become
-//! grouping columns joined to the outer arguments. The Params then have no
+//! without the equalities `inner_column = Param`; their inner columns are
+//! joined to the outer arguments, as the grouping columns of a scalar
+//! subquery's aggregate or the keys of a boolean one's mark join. The Params then have no
 //! setter, so expression lowering declines every other reference to them,
 //! wherever PostgreSQL placed it: in this scope or in a subquery nested in it
 //! (`subquery_push_qual` pushes `s.c = $n` into a subquery in FROM).
@@ -16,18 +17,19 @@ use lagodb_core::expr::pg::{PgExprRef, PgOpExpr};
 use lagodb_query::plan::RelationValueRef;
 use pgrx::pg_sys;
 
-use super::super::RelationTreePlanner;
+use super::super::cte::ScopeRole;
+use super::super::{RelationNode, RelationTreePlanner};
 use crate::query_host::planning::expression::QueryExpressionPlanner;
 
 pub(in crate::query_host::planning::relation_tree) struct ScopeCorrelation {
     outer_root: *mut pg_sys::PlannerInfo,
     subplan: *mut pg_sys::SubPlan,
-    correlations: Vec<Correlation>,
+    correlations: Vec<ParamCorrelation>,
     decorrelated_relations: Vec<DecorrelatedRelation>,
 }
 
 /// Completed correlation extraction and decorrelated base-relation row counts
-/// for one scalar subquery scope.
+/// for one correlated subquery scope.
 pub(super) struct CompletedCorrelationScope {
     correlations: Vec<Correlation>,
     decorrelated_relations: Box<[DecorrelatedRelation]>,
@@ -53,12 +55,22 @@ impl Drop for DecorrelatedRowsGuard {
     }
 }
 
-/// One inner equality `inner = Param` and the outer value setting Param.
+/// One inner equality `inner = Param` taken out of a scan's restrictions,
+/// and the outer value setting Param.
+struct ParamCorrelation {
+    inner: *mut pg_sys::Expr,
+    comparison: PgComparisonOp,
+    outer: RelationValueRef,
+    parameter: i32,
+}
+
+/// A correlation of a completed scope: the inner column, the value the
+/// decorrelated input emits for it, the comparison and the outer value.
 pub(super) struct Correlation {
     pub(super) inner: *mut pg_sys::Expr,
+    pub(super) inner_value: RelationValueRef,
     pub(super) comparison: PgComparisonOp,
     pub(super) outer: RelationValueRef,
-    parameter: i32,
 }
 
 impl ScopeCorrelation {
@@ -118,6 +130,44 @@ impl CompletedCorrelationScope {
 }
 
 impl RelationTreePlanner {
+    /// The relation tree of `subplan`'s subquery, planned in `inner_root`,
+    /// read without its correlation, and the correlations, each comparing an
+    /// inner column with a value `left` emits.
+    ///
+    /// PostgreSQL re-executes the subquery per outer row, while the tree
+    /// reads it once for all of them; like its sublink pull-up
+    /// (`convert_EXISTS_sublink_to_join`), a volatile subquery declines. The
+    /// walker descends the whole Query.
+    pub(super) unsafe fn build_decorrelated_subquery(
+        &mut self,
+        outer_root: *mut pg_sys::PlannerInfo,
+        left: &RelationNode,
+        subplan: *mut pg_sys::SubPlan,
+        inner_root: *mut pg_sys::PlannerInfo,
+    ) -> Option<(RelationNode, CompletedCorrelationScope)> {
+        if unsafe { (*subplan).parParam.is_null() }
+            || unsafe {
+                pg_sys::contain_volatile_functions((*inner_root).parse.cast())
+            }
+        {
+            return None;
+        }
+        // PostgreSQL may also evaluate this SubPlan where the tree does not.
+        let role = self.enter_role(ScopeRole::SubPlan);
+        let input = unsafe {
+            self.build_scope_subtree(
+                inner_root,
+                Some(ScopeCorrelation::new(outer_root, subplan)),
+                false,
+            )
+        };
+        self.role = role;
+        let input = input?;
+        let completed =
+            unsafe { self.finish_correlations(inner_root, left, &input) }?;
+        Some((input, completed))
+    }
+
     /// Take the correlation equalities out of `restrictions` of a relation in
     /// `root`'s decorrelated scope, returning the other restrictions. A
     /// restriction reading a correlated Param in any other form declines.
@@ -151,7 +201,7 @@ impl RelationTreePlanner {
             let outer =
                 unsafe { self.expressions.inspect_join_value(outer_root, argument) }
                     .ok()?;
-            correlations.push(Correlation {
+            correlations.push(ParamCorrelation {
                 inner,
                 comparison,
                 outer,
@@ -181,11 +231,21 @@ impl RelationTreePlanner {
         Some(())
     }
 
-    /// The completed correlation state of `root`'s decorrelated scope, once its
-    /// relation tree is built and every correlated Param has an equality.
-    pub(super) fn finish_correlations(
+    /// The completed correlation state of `root`'s decorrelated scope, once
+    /// its relation tree `input` is built: every correlated Param has an
+    /// equality, whose outer value `left` emits and whose inner value
+    /// `input` emits, so both consumers join on values their inputs have.
+    ///
+    /// The equalities come from every scan the scope builds, including the
+    /// members of an appendrel, which PostgreSQL gives each a translated
+    /// copy of the parent's restriction (`set_append_rel_size`); a member's
+    /// columns are not the appendrel's outputs. The scope's joins are inner
+    /// (`build_join_level`), so they emit every scan below them.
+    unsafe fn finish_correlations(
         &mut self,
         root: *mut pg_sys::PlannerInfo,
+        left: &RelationNode,
+        input: &RelationNode,
     ) -> Option<CompletedCorrelationScope> {
         let correlation = self.scope_mut(root)?.correlation.as_mut()?;
         let parameters = correlation.parameters();
@@ -197,12 +257,32 @@ impl RelationTreePlanner {
                     .iter()
                     .any(|correlation| correlation.parameter == parameter)
             });
-        covered.then(|| CompletedCorrelationScope {
-            correlations: mem::take(&mut correlation.correlations),
-            decorrelated_relations: mem::take(
-                &mut correlation.decorrelated_relations,
-            )
-            .into_boxed_slice(),
+        if !covered {
+            return None;
+        }
+        let taken = mem::take(&mut correlation.correlations);
+        let decorrelated_relations =
+            mem::take(&mut correlation.decorrelated_relations).into_boxed_slice();
+        let correlations = taken
+            .into_iter()
+            .map(|correlation| {
+                let inner_value = unsafe {
+                    self.expressions.inspect_join_value(root, correlation.inner)
+                }
+                .ok()?;
+                (left.emits_value(correlation.outer)
+                    && input.emits_value(inner_value))
+                .then_some(Correlation {
+                    inner: correlation.inner,
+                    inner_value,
+                    comparison: correlation.comparison,
+                    outer: correlation.outer,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(CompletedCorrelationScope {
+            correlations,
+            decorrelated_relations,
         })
     }
 

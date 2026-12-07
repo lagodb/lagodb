@@ -8,7 +8,7 @@ use lagodb_core::expr::{
     RuntimeValueSpec,
 };
 use lagodb_core::query_contract::{OutputId, ScanId};
-use lagodb_query::plan::ExecutionExpr;
+use lagodb_query::plan::{ExecutionExpr, FixedDecimalType};
 use pgrx::pg_sys;
 
 use super::{
@@ -125,6 +125,20 @@ impl<'a> ExpressionScope<'a> {
             input: ExpressionInput::Relation { extra: None },
             predicate: Some(domain),
             scalar_domain: domain,
+        }
+    }
+
+    /// A scalar over a relation-tree row that also reads `extra`'s values,
+    /// such as a target over a window's input row and its calls.
+    pub(in crate::query_host::planning) const fn relation_scalar(
+        source_root: *mut pg_sys::PlannerInfo,
+        extra: &'a dyn OutputCatalog,
+    ) -> Self {
+        Self {
+            source_root,
+            input: ExpressionInput::Relation { extra: Some(extra) },
+            predicate: None,
+            scalar_domain: PredicateDomain::Exact,
         }
     }
 
@@ -317,5 +331,21 @@ impl QueryExpressionPlanner {
             typmod: unsafe { pg_sys::exprTypmod(expression.cast()) },
             collation: unsafe { pg_sys::exprCollation(expression.cast()) },
         }
+    }
+
+    /// The type an aggregate call carries for its primary argument
+    /// `expression`, lowered to `value`: PostgreSQL's, a NUMERIC one's fixed
+    /// decimal type where the value has one, as plan validation proves it.
+    pub(in crate::query_host::planning) fn aggregate_argument_type(
+        expression: *mut pg_sys::Expr,
+        value: &ExecutionExpr,
+    ) -> ExprType {
+        let value_type = Self::expr_type(expression);
+        if value_type.type_oid != pg_sys::NUMERICOID {
+            return value_type;
+        }
+        value
+            .decimal_type()
+            .map_or(value_type, FixedDecimalType::value_type)
     }
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use lagodb_core::backend::SignalWakeup;
 use lagodb_core::diag::PgReportError;
 use lagodb_core::query_contract::TableScanRoute;
+use pgrx::pg_sys;
 
 use crate::datafusion::scan_callbacks::WorkerTableScanCallbacks;
 
@@ -42,10 +43,13 @@ pub enum ParallelInterrupt {
 /// not transfer PostgreSQL calls to another thread.
 pub trait ParallelExecutionHost: Send + Sync {
     fn worker_cap(&self) -> u32;
+    /// Launch `workers` over a region of `region_bytes`, with a
+    /// `SharedFileSet` every participant attaches when `shared_files`.
     fn launch(
         &self,
         workers: u32,
         region_bytes: usize,
+        shared_files: bool,
     ) -> Result<Option<Box<dyn ParallelWorkers>>, PgReportError>;
     fn receiver_token(&self) -> u64;
     fn wake(&self, token: u64);
@@ -113,6 +117,8 @@ impl<H: ParallelExecutionHost + ?Sized> Drop for ParallelInterruptGuard<'_, H> {
 /// publish a durable state that a later entrant can observe.
 pub trait ParallelWorkers {
     fn region(&self) -> NonNull<c_void>;
+    /// The `SharedFileSet` the launch initialized, when it asked for one.
+    fn shared_files(&self) -> Option<NonNull<pg_sys::SharedFileSet>>;
     fn attached_workers(&self) -> u32;
     fn watch_mapping(&self, alive: Arc<AtomicBool>) -> Result<(), PgReportError>;
     fn activate(&mut self, region_bytes: usize);
@@ -125,6 +131,9 @@ pub trait ParallelWorkers {
 /// Worker-local adapter around the restored PG parallel context.
 pub trait ParallelWorkerHost: ParallelExecutionHost {
     fn region(&self) -> NonNull<c_void>;
+    /// The leader's `SharedFileSet`, which this worker attached, when the
+    /// run has one.
+    fn shared_files(&self) -> Option<NonNull<pg_sys::SharedFileSet>>;
     /// Mapped bytes published by the leader: prefix plus inventory tail.
     fn region_bytes(&self) -> usize;
     fn process_index(&self) -> u32;

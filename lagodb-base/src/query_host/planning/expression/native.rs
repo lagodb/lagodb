@@ -53,8 +53,12 @@ impl NativeScalarCall {
         if function.funcretset || function.funcvariadic {
             return None;
         }
-        if u32::from(function.funcid) == pg_sys::F_EXTRACT_TEXT_DATE {
-            return unsafe { Self::classify_extract(expression) };
+        match u32::from(function.funcid) {
+            pg_sys::F_EXTRACT_TEXT_DATE => {
+                return unsafe { Self::classify_extract(expression) };
+            }
+            pg_sys::F_CONCAT => return unsafe { Self::classify_concat(expression) },
+            _ => {}
         }
         unsafe {
             Self::classify_call(
@@ -105,6 +109,28 @@ impl NativeScalarCall {
             kind,
             arguments: vec![date],
             input_collation: pg_sys::InvalidOid,
+        })
+    }
+
+    /// `concat(...)`, whose `"any"` arguments PostgreSQL leaves uncoerced:
+    /// each must be a string type whose output text is its stored value.
+    unsafe fn classify_concat(expression: *mut pg_sys::FuncExpr) -> Option<Self> {
+        let arguments = unsafe { Self::arguments((*expression).args) };
+        let argument_types = arguments
+            .iter()
+            .map(|argument| QueryExpressionPlanner::expr_type((*argument).cast()))
+            .collect::<Vec<_>>();
+        let input_collation = unsafe { (*expression).inputcollid };
+        let kind = ScalarFunctionKind::Concat;
+        kind.supports_signature(
+            &argument_types,
+            input_collation,
+            QueryExpressionPlanner::expr_type(expression.cast()),
+        )
+        .then_some(Self {
+            kind,
+            arguments,
+            input_collation,
         })
     }
 
@@ -280,6 +306,21 @@ impl FunctionSignature {
                 ScalarFunctionKind::Strpos,
                 &[pg_sys::TEXTOID, pg_sys::TEXTOID][..],
                 pg_sys::INT4OID,
+            ),
+            pg_sys::F_TEXTCAT => (
+                ScalarFunctionKind::TextConcat,
+                &[pg_sys::TEXTOID, pg_sys::TEXTOID][..],
+                pg_sys::TEXTOID,
+            ),
+            pg_sys::F_UPPER_TEXT => (
+                ScalarFunctionKind::Upper,
+                &[pg_sys::TEXTOID][..],
+                pg_sys::TEXTOID,
+            ),
+            pg_sys::F_LOWER_TEXT => (
+                ScalarFunctionKind::Lower,
+                &[pg_sys::TEXTOID][..],
+                pg_sys::TEXTOID,
             ),
             REVERSE_TEXT_FUNCTION_OID => (
                 ScalarFunctionKind::Reverse,

@@ -853,9 +853,10 @@ ORDER BY s.id;
 RESET join_collapse_limit;
 
 -- ============================================================================
--- Negative capability gates: forcing query offload cannot bypass an
--- unsupported timestamp equality key or invent an equi key for a non-equi
--- join. Both plans and results must remain PostgreSQL-native.
+-- Join keys and pairs: forcing query offload hash joins a timestamp equality
+-- key, whose microseconds the engine compares exactly. A non-equi join gets
+-- no invented equi key: it compares every pair, as PostgreSQL's nested loop
+-- does.
 -- ============================================================================
 
 SET lagodb.query_offload_mode = 'force';

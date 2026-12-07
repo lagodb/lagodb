@@ -13,8 +13,8 @@ use pgrx::pg_sys;
 
 use super::{NodeFacts, PlanExpressionValidator};
 use crate::plan::ir::{
-    DecimalOperator, ExecutionExpr, FixedDecimalType, NumericRepr, QueryPlanError,
-    ScalarFunctionKind, ScalarSemantics,
+    DecimalOperator, DecimalRounding, ExecutionExpr, FixedDecimalType, NumericRepr,
+    QueryPlanError, ScalarFunctionKind, ScalarSemantics,
 };
 
 impl PlanExpressionValidator<'_> {
@@ -64,6 +64,69 @@ impl PlanExpressionValidator<'_> {
             return Err(QueryPlanError::TupleLayoutTypeMismatch);
         }
         Ok(Self::numeric_type())
+    }
+
+    /// A `numeric(p, s)` coercion may round any fixed decimal value to its
+    /// type; `round(value, s)` takes the type that holds every rounded value.
+    pub(super) fn validate_decimal_round(
+        &self,
+        value: &ExecutionExpr,
+        rounding: DecimalRounding,
+        result_type: FixedDecimalType,
+        facts: &NodeFacts,
+        domain: ScalarSemantics,
+    ) -> Result<ExprType, QueryPlanError> {
+        self.validate_numeric(value, facts, domain)?;
+        let input = value
+            .decimal_type()
+            .ok_or(QueryPlanError::UnsupportedPredicate)?;
+        Ok(match rounding {
+            DecimalRounding::Typmod => result_type.value_type(),
+            DecimalRounding::Round => {
+                if input.rounded(result_type.scale()) != Some(result_type) {
+                    return Err(QueryPlanError::TupleLayoutTypeMismatch);
+                }
+                Self::numeric_type()
+            }
+        })
+    }
+
+    pub(super) fn validate_decimal_to_integer(
+        &self,
+        value: &ExecutionExpr,
+        result_type: ExprType,
+        facts: &NodeFacts,
+        domain: ScalarSemantics,
+    ) -> Result<ExprType, QueryPlanError> {
+        self.validate_numeric(value, facts, domain)?;
+        if value
+            .decimal_type()
+            .is_none_or(|decimal| decimal.scale() != 0)
+            || FixedDecimalType::for_integer(result_type.type_oid).is_none()
+            || result_type.typmod != -1
+            || result_type.collation != pg_sys::InvalidOid
+        {
+            return Err(QueryPlanError::UnsupportedPredicate);
+        }
+        Ok(result_type)
+    }
+
+    /// `abs(numeric)` keeps its argument's fixed type.
+    pub(super) fn validate_decimal_abs(
+        &self,
+        arguments: &[ExecutionExpr],
+        result_type: ExprType,
+        facts: &NodeFacts,
+        domain: ScalarSemantics,
+    ) -> Result<ExprType, QueryPlanError> {
+        let [value] = arguments else {
+            return Err(QueryPlanError::UnsupportedPredicate);
+        };
+        self.validate_numeric(value, facts, domain)?;
+        if value.decimal_type().is_none() || result_type != Self::numeric_type() {
+            return Err(QueryPlanError::UnsupportedPredicate);
+        }
+        Ok(result_type)
     }
 
     /// HAVING `+ - *` computed in Float64 because an operand is an

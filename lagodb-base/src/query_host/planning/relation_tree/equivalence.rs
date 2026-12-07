@@ -197,7 +197,9 @@ impl RelationTreePlanner {
                     value_type,
                 }))
             }
-            RelationBinding::AggregateSubquery(_) => {
+            RelationBinding::Subquery(_)
+            | RelationBinding::Append(_)
+            | RelationBinding::Cte(_) => {
                 unsafe { self.expressions.inspect_join_value(root, var.cast()) }.ok()
             }
         }

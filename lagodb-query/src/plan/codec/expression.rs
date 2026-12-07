@@ -12,9 +12,9 @@ use lagodb_core::query_contract::OutputId;
 use super::QueryPlanDataError;
 use super::expression_leaf::ExecutionLeafCodec;
 use crate::plan::ir::{
-    BooleanTestKind, CaseWhen, ComparisonKind, DecimalOperator, ExecutionExpr,
-    FixedDecimalType, PostgresEvalExpr, PostgresEvalInput, PostgresExprVolatility,
-    QueryPlanError, RelationValueRef, ScalarFunctionKind,
+    BooleanTestKind, CaseWhen, ComparisonKind, DecimalOperator, DecimalRounding,
+    ExecutionExpr, FixedDecimalType, PostgresEvalExpr, PostgresEvalInput,
+    PostgresExprVolatility, QueryPlanError, RelationValueRef, ScalarFunctionKind,
 };
 
 const SCALAR: i32 = 1;
@@ -41,6 +41,8 @@ const DECIMAL_ARITHMETIC: i32 = 21;
 const INTEGER_TO_DECIMAL: i32 = 22;
 const DECIMAL_BOUND_COMPARISON: i32 = 23;
 const DECIMAL_OUTPUT: i32 = 24;
+const DECIMAL_ROUND: i32 = 25;
+const DECIMAL_TO_INTEGER: i32 = 26;
 const IMMUTABLE: i32 = 1;
 const STABLE: i32 = 2;
 const VOLATILE: i32 = 3;
@@ -92,6 +94,22 @@ impl ExecutionExprCodec {
             ExecutionExpr::IntegerToDecimal { value, result_type } => {
                 writer.append_i32(INTEGER_TO_DECIMAL);
                 Self::encode_decimal_type(*result_type, writer);
+                writer.append_nested(|record| Self::encode(value, record));
+            }
+            ExecutionExpr::DecimalRound {
+                value,
+                rounding,
+                result_type,
+            } => {
+                writer
+                    .append_i32(DECIMAL_ROUND)
+                    .append_i32(rounding.wire_id());
+                Self::encode_decimal_type(*result_type, writer);
+                writer.append_nested(|record| Self::encode(value, record));
+            }
+            ExecutionExpr::DecimalToInteger { value, result_type } => {
+                writer.append_i32(DECIMAL_TO_INTEGER);
+                result_type.encode_plan_data(writer);
                 writer.append_nested(|record| Self::encode(value, record));
             }
             ExecutionExpr::DecimalBoundComparison {
@@ -431,6 +449,31 @@ impl ExecutionExprCodec {
             INTEGER_TO_DECIMAL => {
                 let result_type = Self::decode_decimal_type(reader)?;
                 ExecutionExpr::IntegerToDecimal {
+                    value: Box::new(reader.read_nested(|record| {
+                        Self::decode(record, runtime_value_count)
+                    })?),
+                    result_type,
+                }
+            }
+            DECIMAL_ROUND => {
+                let raw_rounding = reader.read_i32()?;
+                let rounding = DecimalRounding::from_wire_id(raw_rounding).ok_or(
+                    QueryPlanDataError::UnknownExpressionKind {
+                        found: raw_rounding,
+                    },
+                )?;
+                let result_type = Self::decode_decimal_type(reader)?;
+                ExecutionExpr::DecimalRound {
+                    value: Box::new(reader.read_nested(|record| {
+                        Self::decode(record, runtime_value_count)
+                    })?),
+                    rounding,
+                    result_type,
+                }
+            }
+            DECIMAL_TO_INTEGER => {
+                let result_type = ExprType::decode_plan_data(reader, ())?;
+                ExecutionExpr::DecimalToInteger {
                     value: Box::new(reader.read_nested(|record| {
                         Self::decode(record, runtime_value_count)
                     })?),

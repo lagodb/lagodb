@@ -21,6 +21,7 @@ use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator};
 use lagodb_core::datum::Utf8ServerEncoding;
 
 use super::AdmissionDeclineReason;
+use crate::datafusion::compiler::NullSensitiveAntiJoin;
 
 pub(super) struct RepresentationSemantics {
     /// Whether Arrow strings represent PostgreSQL text in this database.
@@ -53,12 +54,28 @@ impl RepresentationSemantics {
             return Err(AdmissionDeclineReason::NonUtf8String);
         }
         let schema = merge_schema(&inputs);
-        // Query DISTINCT lowers to Aggregate grouping keys. Check these at the
-        // relational boundary; a bare column expression performs no comparison.
-        if let LogicalPlan::Aggregate(aggregate) = plan {
-            for key in &aggregate.group_expr {
-                Self::check_equality_key(key, &schema)?;
+        // Query DISTINCT lowers to Aggregate grouping keys, and a
+        // NULL-sensitive anti join hashes its two keys. Check these at the
+        // relational boundary; a bare column expression performs no
+        // comparison. An ordinary join's keys are still `=` comparisons in
+        // its filter here: `extract_equijoin_predicate` moves them later.
+        match plan {
+            LogicalPlan::Aggregate(aggregate) => {
+                for key in &aggregate.group_expr {
+                    Self::check_equality_key(key, &schema)?;
+                }
             }
+            LogicalPlan::Extension(extension) => {
+                if let Some(anti) = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<NullSensitiveAntiJoin>()
+                {
+                    Self::check_equality_key(anti.outer_key(), &schema)?;
+                    Self::check_equality_key(anti.subquery_key(), &schema)?;
+                }
+            }
+            _ => {}
         }
         let mut result = Ok(());
         plan.apply_expressions(|expression| {

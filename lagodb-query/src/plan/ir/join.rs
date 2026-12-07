@@ -20,8 +20,9 @@ pub enum JoinType {
     Full,
     LeftSemi,
     LeftAnti,
-    /// Synthetic mark join used to preserve NULL-sensitive SubPlan semantics.
-    /// The compiler consumes the mark before producing the query output.
+    /// Every left row with a boolean mark: whether any right row matches.
+    /// The mark is either consumed by the join's NULL-sensitive SubPlan
+    /// filter or emitted as an output (`JoinNode::mark_output`).
     LeftMark,
 }
 
@@ -49,6 +50,13 @@ impl JoinType {
             7 => Some(Self::LeftMark),
             _ => None,
         }
+    }
+
+    /// Whether a join of this type may have no key: a cross product, or an
+    /// EXISTS / NOT EXISTS over an uncorrelated or filter-only subquery.
+    #[inline]
+    pub const fn allows_keyless(self) -> bool {
+        matches!(self, Self::Inner | Self::LeftSemi | Self::LeftAnti)
     }
 
     #[inline]
@@ -212,12 +220,20 @@ impl JoinKey {
             | pg_sys::INT8OID
             | pg_sys::DATEOID
             | pg_sys::UUIDOID
+            // Equal values have equal bytes, as in a hash group key.
+            | pg_sys::BYTEAOID
             // For floats, DataFusion's hash and key comparator fold -0 into
             // +0 and keep NaN payloads apart, an accepted engine difference
             // from PostgreSQL's float4eq/float8eq.
             | pg_sys::FLOAT4OID
             | pg_sys::FLOAT8OID => {
                 value_type.typmod == -1 && value_type.collation == pg_sys::InvalidOid
+            }
+            // Both keys have one type, typmod included, and every precision
+            // stores microseconds since the epoch, so equal values are equal
+            // microseconds, as `OrderingSemantics` compares a sort key.
+            pg_sys::TIMESTAMPOID | pg_sys::TIMESTAMPTZOID => {
+                value_type.typmod >= -1 && value_type.collation == pg_sys::InvalidOid
             }
             pg_sys::TEXTOID => {
                 value_type.typmod == -1
@@ -285,6 +301,7 @@ pub struct JoinNode {
     on_filter: Option<ExecutionExpr>,
     null_aware: bool,
     mark_filter: Option<MarkFilter>,
+    mark_output: Option<OutputId>,
     estimated_key_rows: RowEstimate,
     estimated_rows: RowEstimate,
 }
@@ -299,9 +316,11 @@ impl JoinNode {
         estimated_key_rows: f64,
         estimated_rows: f64,
     ) -> Result<Self, QueryPlanError> {
-        let keyless_semi_anti = keys.is_empty()
-            && matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
-        if join_type == JoinType::LeftMark || (keys.is_empty() && !keyless_semi_anti)
+        // A keyless inner join is a cross product, filtered by `on_filter`
+        // if any; keyless SEMI/ANTI joins are EXISTS and NOT EXISTS. An outer
+        // join always has a key.
+        if join_type == JoinType::LeftMark
+            || (keys.is_empty() && !join_type.allows_keyless())
         {
             return Err(QueryPlanError::EmptyJoinKeys);
         }
@@ -313,6 +332,7 @@ impl JoinNode {
             on_filter,
             null_aware: false,
             mark_filter: None,
+            mark_output: None,
             estimated_key_rows: RowEstimate::try_new(estimated_key_rows)?,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
         })
@@ -333,6 +353,7 @@ impl JoinNode {
             on_filter: None,
             null_aware: true,
             mark_filter: None,
+            mark_output: None,
             estimated_key_rows: RowEstimate::try_new(estimated_key_rows)?,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
         })
@@ -364,6 +385,37 @@ impl JoinNode {
             on_filter: None,
             null_aware: false,
             mark_filter: Some(filter),
+            mark_output: None,
+            estimated_key_rows: RowEstimate::try_new(estimated_key_rows)?,
+            estimated_rows: RowEstimate::try_new(estimated_rows)?,
+        })
+    }
+
+    /// A boolean SubPlan as a join: every left row, with `mark_output`
+    /// true when some right row matches the keys and `on_filter`, else
+    /// false. It is EXISTS over the matching rows; `x IN (subquery)` only
+    /// where neither side can be NULL.
+    pub fn new_mark_output(
+        left: QueryNode,
+        right: QueryNode,
+        keys: Box<[JoinKey]>,
+        on_filter: Option<ExecutionExpr>,
+        mark_output: OutputId,
+        estimated_key_rows: f64,
+        estimated_rows: f64,
+    ) -> Result<Self, QueryPlanError> {
+        if keys.is_empty() && on_filter.is_none() {
+            return Err(QueryPlanError::EmptyJoinKeys);
+        }
+        Ok(Self {
+            join_type: JoinType::LeftMark,
+            left: Box::new(left),
+            right: Box::new(right),
+            keys,
+            on_filter,
+            null_aware: false,
+            mark_filter: None,
+            mark_output: Some(mark_output),
             estimated_key_rows: RowEstimate::try_new(estimated_key_rows)?,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
         })
@@ -404,6 +456,21 @@ impl JoinNode {
         self.mark_filter
     }
 
+    /// The output a LeftMark join emits its non-null mark as.
+    #[inline]
+    pub const fn mark_output(&self) -> Option<OutputId> {
+        self.mark_output
+    }
+
+    /// The type of a mark output.
+    pub const fn mark_type() -> ExprType {
+        ExprType {
+            type_oid: pg_sys::BOOLOID,
+            typmod: -1,
+            collation: pg_sys::InvalidOid,
+        }
+    }
+
     /// The NULL-sensitive anti SubPlan this join implements, if any: a
     /// null-aware anti join, or an anti Mark join, whose validated filter ORs
     /// the inverted mark with the outer key's NULL test.
@@ -434,6 +501,8 @@ impl JoinNode {
     pub const fn output_width(&self, left: i32, right: i32) -> i32 {
         if self.join_type.emits_right() {
             left.saturating_add(right)
+        } else if self.mark_output.is_some() {
+            left.saturating_add(1)
         } else {
             left
         }

@@ -28,11 +28,19 @@ const ARROW_END_DATE: i32 = PG_END_DATE + PG_EPOCH_DAYS_DIFF;
 const ARROW_MIN_TIMESTAMP_MICROS: i64 = pg_sys::MIN_TIMESTAMP + PG_EPOCH_USECS_DIFF;
 const _: () = assert!(i64::MAX - PG_EPOCH_USECS_DIFF < pg_sys::END_TIMESTAMP);
 
+/// Whether `arrow_days`, a date in Arrow's Unix-epoch days, is a finite
+/// PostgreSQL date (`IS_VALID_DATE`). Day arithmetic does not depend on the
+/// epoch, so a sum of Arrow days is checked here as PostgreSQL checks its own.
+#[inline]
+pub const fn is_pg_finite_date(arrow_days: i32) -> bool {
+    ARROW_MIN_DATE <= arrow_days && arrow_days < ARROW_END_DATE
+}
+
 #[inline]
 pub(crate) fn pg_date_from_arrow_days(
     arrow_days: i32,
 ) -> ArrowConversionResult<pg_sys::DateADT> {
-    if !(ARROW_MIN_DATE..ARROW_END_DATE).contains(&arrow_days) {
+    if !is_pg_finite_date(arrow_days) {
         return Err(ArrowConversionError::datetime_out_of_range(format!(
             "date value {arrow_days} days is outside PostgreSQL date range"
         )));

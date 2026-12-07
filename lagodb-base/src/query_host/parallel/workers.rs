@@ -5,6 +5,12 @@
 //! so workers cannot observe the transport region before the leader publishes
 //! it, without duplicating PostgreSQL's worker lifecycle with a second
 //! entrypoint-ready protocol.
+//!
+//! A run whose plan has CTEs also places a `SharedFileSet` in the segment,
+//! as parallel hash join does (`ExecHashJoinInitializeDSM`): the leader
+//! initializes it and each worker attaches it, so every participant opens
+//! the files another wrote, and PostgreSQL deletes them when the last one
+//! detaches from the segment, whether the run succeeded or not.
 
 use std::ffi::c_void;
 use std::mem::{self, size_of};
@@ -20,6 +26,7 @@ use super::PgParallelHost;
 
 const CONTROL_KEY: u64 = 1;
 const REGION_KEY: u64 = 2;
+const FILESET_KEY: u64 = 3;
 const WAIT: u32 = 0;
 const RUN: u32 = 1;
 const ABORT: u32 = 2;
@@ -35,14 +42,27 @@ pub(super) struct WorkerMapping {
     segment: *mut pg_sys::dsm_segment,
     control: NonNull<SharedControl>,
     pub(super) region: NonNull<c_void>,
+    /// The run's shared file set, initialized or attached by this
+    /// participant, when the run has one.
+    pub(super) shared_files: Option<NonNull<pg_sys::SharedFileSet>>,
 }
 
 impl WorkerMapping {
-    fn estimate(estimator: &mut pg_sys::shm_toc_estimator, region_bytes: usize) {
-        let chunks = [size_of::<SharedControl>(), region_bytes];
+    fn estimate(
+        estimator: &mut pg_sys::shm_toc_estimator,
+        region_bytes: usize,
+        shared_files: bool,
+    ) {
+        let fileset = size_of::<pg_sys::SharedFileSet>();
+        let chunks = [size_of::<SharedControl>(), region_bytes, fileset];
+        let chunks = if shared_files {
+            &chunks[..]
+        } else {
+            &chunks[..2]
+        };
         let alignment = pg_sys::ALIGNOF_BUFFER as usize;
 
-        for &bytes in &chunks {
+        for &bytes in chunks {
             // This is shm_toc_estimate_chunk: PostgreSQL's DSM allocator rounds
             // every chunk to BUFFERALIGN, whose target-specific value is exported
             // by pgrx as ALIGNOF_BUFFER.
@@ -63,6 +83,7 @@ impl WorkerMapping {
         segment: *mut pg_sys::dsm_segment,
         toc: *mut pg_sys::shm_toc,
         region_bytes: usize,
+        shared_files: bool,
     ) -> Self {
         let control = unsafe {
             pg_sys::shm_toc_allocate(toc, size_of::<SharedControl>())
@@ -84,6 +105,16 @@ impl WorkerMapping {
             pg_sys::shm_toc_insert(toc, CONTROL_KEY, control.cast());
             pg_sys::shm_toc_insert(toc, REGION_KEY, region);
         }
+        let shared_files = shared_files.then(|| unsafe {
+            let fileset =
+                pg_sys::shm_toc_allocate(toc, size_of::<pg_sys::SharedFileSet>())
+                    .cast::<pg_sys::SharedFileSet>();
+            // Registers the deletion of every file on the segment's detach.
+            pg_sys::SharedFileSetInit(fileset, segment);
+            pg_sys::shm_toc_insert(toc, FILESET_KEY, fileset.cast());
+            // SAFETY: shm_toc_allocate returns a valid chunk or raises PG ERROR.
+            NonNull::new_unchecked(fileset)
+        });
 
         Self {
             segment,
@@ -91,6 +122,7 @@ impl WorkerMapping {
             control: unsafe { NonNull::new_unchecked(control) },
             // SAFETY: shm_toc_allocate returns a valid chunk or raises PG ERROR.
             region: unsafe { NonNull::new_unchecked(region) },
+            shared_files,
         }
     }
 
@@ -100,8 +132,17 @@ impl WorkerMapping {
         segment: *mut pg_sys::dsm_segment,
         toc: *mut pg_sys::shm_toc,
     ) -> Self {
+        // A run without CTEs has no file set.
+        let fileset = unsafe { pg_sys::shm_toc_lookup(toc, FILESET_KEY, true) }
+            .cast::<pg_sys::SharedFileSet>();
+        let shared_files = NonNull::new(fileset).inspect(|fileset| {
+            // SAFETY: the leader initialized the set before launching; the
+            // attach registers this worker's detach.
+            unsafe { pg_sys::SharedFileSetAttach(fileset.as_ptr(), segment) };
+        });
         Self {
             segment,
+            shared_files,
             // SAFETY: PG lookup errors if a required key is absent.
             control: unsafe {
                 NonNull::new_unchecked(
@@ -220,6 +261,7 @@ impl PgParallelWorkers {
     pub(super) fn launch(
         workers: u32,
         region_bytes: usize,
+        shared_files: bool,
     ) -> Result<Option<Self>, PgReportError> {
         let mut owner = Self {
             context: None,
@@ -237,7 +279,11 @@ impl PgParallelWorkers {
                 workers as i32,
             );
             owner.context = Some(NonNull::new_unchecked(context));
-            WorkerMapping::estimate(&mut (*context).estimator, region_bytes);
+            WorkerMapping::estimate(
+                &mut (*context).estimator,
+                region_bytes,
+                shared_files,
+            );
             pg_sys::InitializeParallelDSM(context);
             if (*context).seg.is_null() {
                 return;
@@ -246,6 +292,7 @@ impl PgParallelWorkers {
                 (*context).seg,
                 (*context).toc,
                 region_bytes,
+                shared_files,
             ));
         })?;
         if let Some(mapping) = &owner.mapping {
@@ -312,6 +359,9 @@ impl PgParallelWorkers {
 impl ParallelWorkers for PgParallelWorkers {
     fn region(&self) -> NonNull<c_void> {
         self.mapping().region
+    }
+    fn shared_files(&self) -> Option<NonNull<pg_sys::SharedFileSet>> {
+        self.mapping().shared_files
     }
     fn attached_workers(&self) -> u32 {
         self.attached

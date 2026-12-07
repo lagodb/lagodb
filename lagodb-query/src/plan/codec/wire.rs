@@ -10,8 +10,7 @@ use lagodb_core::query_contract::{OutputId, ScanId};
 use super::expression::ExecutionExprCodec;
 use super::{QueryPlanData, QueryPlanDataError};
 use crate::plan::ir::{
-    AggCall, AggregateArguments, AggregateNode, AggregateOrderExpr, DistinctExpr,
-    DistinctNode, FilterNode, GroupExpr, JoinKey, JoinNode, JoinType, LimitEstimate,
+    AggregateNode, FilterNode, GroupExpr, JoinKey, JoinNode, JoinType, LimitEstimate,
     LimitNode, MarkFilter, ProjectExpr, ProjectNode, QueryNode, QueryPlanError,
     ScanNode, SortDirection, SortExpr, SortNode,
 };
@@ -21,14 +20,13 @@ const NODE_SCAN: i32 = 1;
 const NODE_AGGREGATE: i32 = 2;
 const NODE_FILTER: i32 = 3;
 const NODE_PROJECT: i32 = 4;
-const NODE_DISTINCT: i32 = 5;
 const NODE_JOIN: i32 = 6;
 const NODE_SORT: i32 = 7;
 const NODE_LIMIT: i32 = 8;
-
-const AGG_ARGUMENTS_NONE: i32 = 0;
-const AGG_ARGUMENTS_UNARY: i32 = 1;
-const AGG_ARGUMENTS_STRING_AGG: i32 = 2;
+const NODE_SET_OPERATION: i32 = 9;
+const NODE_WINDOW: i32 = 10;
+const NODE_CTE: i32 = 11;
+const NODE_CTE_SCAN: i32 = 12;
 
 impl QueryPlanData {
     pub(super) fn encode_node(node: &QueryNode, writer: &mut PlanDataWriter) {
@@ -75,6 +73,7 @@ impl QueryPlanData {
                         Self::encode_aggregate(aggregate, record)
                     });
                 }
+                Self::encode_grouping_sets(aggregate.grouping_sets(), writer);
             }
             QueryNode::Join(join) => {
                 writer
@@ -109,25 +108,16 @@ impl QueryPlanData {
                         record.append_bool(filter.anti());
                     });
                 }
-            }
-            QueryNode::Distinct(distinct) => {
-                writer
-                    .append_i32(NODE_DISTINCT)
-                    .append_i64(distinct.estimated_rows().to_bits() as i64)
-                    .append_nested(|input| Self::encode_node(distinct.input(), input))
-                    .append_count(distinct.keys().len());
-                for key in distinct.keys() {
-                    writer.append_nested(|record| {
-                        ExecutionExprCodec::encode(key.expression(), record);
-                        key.result_type().encode_plan_data(record);
-                        record.append_count(key.output().index());
-                    });
+                writer.append_bool(join.mark_output().is_some());
+                if let Some(output) = join.mark_output() {
+                    writer.append_count(output.index());
                 }
             }
             QueryNode::Filter(filter) => {
                 writer
                     .append_i32(NODE_FILTER)
                     .append_i64(filter.estimated_rows().to_bits() as i64)
+                    .append_bool(filter.is_having())
                     .append_nested(|input| Self::encode_node(filter.input(), input))
                     .append_nested(|record| {
                         ExecutionExprCodec::encode(filter.predicate(), record)
@@ -136,6 +126,7 @@ impl QueryPlanData {
             QueryNode::Project(project) => {
                 writer
                     .append_i32(NODE_PROJECT)
+                    .append_i32(project.estimated_width())
                     .append_nested(|input| Self::encode_node(project.input(), input))
                     .append_count(project.expressions().len());
                 for expression in project.expressions() {
@@ -147,6 +138,22 @@ impl QueryPlanData {
                             .append_bool(expression.nullable());
                     });
                 }
+            }
+            QueryNode::SetOperation(operation) => {
+                writer.append_i32(NODE_SET_OPERATION);
+                Self::encode_set_operation(operation, writer);
+            }
+            QueryNode::Window(window) => {
+                writer.append_i32(NODE_WINDOW);
+                Self::encode_window(window, writer);
+            }
+            QueryNode::Cte(cte) => {
+                writer.append_i32(NODE_CTE);
+                Self::encode_cte(cte, writer);
+            }
+            QueryNode::CteScan(scan) => {
+                writer.append_i32(NODE_CTE_SCAN);
+                Self::encode_cte_scan(scan, writer);
             }
             QueryNode::Sort(sort) => {
                 writer
@@ -244,13 +251,20 @@ impl QueryPlanData {
                         Self::decode_aggregate(record, runtime_value_count)
                     })?);
                 }
-                Ok(QueryNode::Aggregate(AggregateNode::new(
+                let grouping_sets = Self::decode_grouping_sets(reader, group_count)?;
+                let aggregate = AggregateNode::new(
                     input,
                     groups.into_boxed_slice(),
                     aggregates.into_boxed_slice(),
                     estimated_rows,
                     estimated_width,
-                )?))
+                )?;
+                Ok(QueryNode::Aggregate(match grouping_sets {
+                    Some(grouping_sets) => {
+                        aggregate.with_grouping_sets(grouping_sets)?
+                    }
+                    None => aggregate,
+                }))
             }
             NODE_JOIN => {
                 let raw_type = reader.read_i32()?;
@@ -296,6 +310,27 @@ impl QueryPlanData {
                         })
                     })
                     .transpose()?;
+                let mark_output = reader
+                    .read_bool()?
+                    .then(|| reader.read_count().map(OutputId::from_index))
+                    .transpose()?;
+                if let Some(output) = mark_output {
+                    if null_aware
+                        || mark_filter.is_some()
+                        || join_type != JoinType::LeftMark
+                    {
+                        return Err(QueryPlanError::UnsupportedTopology.into());
+                    }
+                    return Ok(QueryNode::Join(JoinNode::new_mark_output(
+                        left,
+                        right,
+                        keys.into_boxed_slice(),
+                        on_filter,
+                        output,
+                        estimated_key_rows,
+                        estimated_rows,
+                    )?));
+                }
                 let join = match (null_aware, mark_filter) {
                     (true, None)
                         if join_type == JoinType::LeftAnti && on_filter.is_none() =>
@@ -340,32 +375,10 @@ impl QueryPlanData {
                 };
                 Ok(QueryNode::Join(join))
             }
-            NODE_DISTINCT => {
-                let estimated_rows = f64::from_bits(reader.read_i64()? as u64);
-                let input = reader.read_nested(|record| {
-                    Self::decode_node(record, runtime_value_count)
-                })?;
-                let count = reader.read_count()?;
-                let mut keys = Vec::with_capacity(count);
-                for _ in 0..count {
-                    keys.push(reader.read_nested(|record| {
-                        DistinctExpr::try_new(
-                            ExecutionExprCodec::decode(record, runtime_value_count)?,
-                            ExprType::decode_plan_data(record, ())?,
-                            OutputId::from_index(record.read_count()?),
-                        )
-                        .map_err(QueryPlanDataError::from)
-                    })?);
-                }
-                Ok(QueryNode::Distinct(DistinctNode::new(
-                    input,
-                    keys.into_boxed_slice(),
-                    estimated_rows,
-                )?))
-            }
             NODE_FILTER => {
                 let estimated_rows = f64::from_bits(reader.read_i64()? as u64);
-                Ok(QueryNode::Filter(FilterNode::new(
+                let having = reader.read_bool()?;
+                Ok(QueryNode::Filter(FilterNode::with_role(
                     reader.read_nested(|record| {
                         Self::decode_node(record, runtime_value_count)
                     })?,
@@ -373,9 +386,11 @@ impl QueryPlanData {
                         ExecutionExprCodec::decode(record, runtime_value_count)
                     })?,
                     estimated_rows,
+                    having,
                 )?))
             }
             NODE_PROJECT => {
+                let estimated_width = reader.read_i32()?;
                 let input = reader.read_nested(|record| {
                     Self::decode_node(record, runtime_value_count)
                 })?;
@@ -394,6 +409,7 @@ impl QueryPlanData {
                 Ok(QueryNode::Project(ProjectNode::new(
                     input,
                     expressions.into_boxed_slice(),
+                    estimated_width,
                 )))
             }
             NODE_SORT => {
@@ -454,107 +470,33 @@ impl QueryPlanData {
                     )?,
                 )?))
             }
+            NODE_SET_OPERATION => {
+                Self::decode_set_operation(reader, runtime_value_count)
+            }
+            NODE_WINDOW => Self::decode_window(reader, runtime_value_count),
+            NODE_CTE => Self::decode_cte(reader, runtime_value_count),
+            NODE_CTE_SCAN => Self::decode_cte_scan(reader),
             found => Err(QueryPlanDataError::UnknownNodeKind { found }),
         }
     }
 
-    fn encode_aggregate(aggregate: &AggCall, writer: &mut PlanDataWriter) {
-        writer.append_oid(aggregate.function_oid());
-        match aggregate.arguments() {
-            AggregateArguments::None => {
-                writer.append_i32(AGG_ARGUMENTS_NONE);
-            }
-            AggregateArguments::Unary(argument) => {
-                writer
-                    .append_i32(AGG_ARGUMENTS_UNARY)
-                    .append_nested(|record| {
-                        ExecutionExprCodec::encode(argument, record)
-                    });
-            }
-            AggregateArguments::StringAgg { value, delimiter } => {
-                writer
-                    .append_i32(AGG_ARGUMENTS_STRING_AGG)
-                    .append_nested(|record| ExecutionExprCodec::encode(value, record))
-                    .append_cstr(delimiter);
-            }
+    /// A list of output identities.
+    pub(super) fn encode_outputs(outputs: &[OutputId], writer: &mut PlanDataWriter) {
+        writer.append_count(outputs.len());
+        for output in outputs {
+            writer.append_count(output.index());
         }
-        writer.append_bool(aggregate.is_distinct());
-        writer.append_count(aggregate.order_by().len());
-        for order in aggregate.order_by() {
-            writer.append_nested(|record| {
-                ExecutionExprCodec::encode(order.expression(), record);
-                record
-                    .append_bool(matches!(
-                        order.direction(),
-                        SortDirection::Ascending
-                    ))
-                    .append_bool(order.nulls_first());
-            });
-        }
-        writer.append_bool(aggregate.filter().is_some());
-        if let Some(filter) = aggregate.filter() {
-            writer.append_nested(|record| ExecutionExprCodec::encode(filter, record));
-        }
-        aggregate.result_type().encode_plan_data(writer);
-        writer.append_count(aggregate.output().index());
     }
 
-    fn decode_aggregate(
+    pub(super) fn decode_outputs(
         reader: &mut PlanDataReader<'_>,
-        runtime_value_count: usize,
-    ) -> Result<AggCall, QueryPlanDataError> {
-        let function_oid = reader.read_oid()?;
-        let arguments = match reader.read_i32()? {
-            AGG_ARGUMENTS_NONE => AggregateArguments::None,
-            AGG_ARGUMENTS_UNARY => {
-                AggregateArguments::Unary(reader.read_nested(|record| {
-                    ExecutionExprCodec::decode(record, runtime_value_count)
-                })?)
-            }
-            AGG_ARGUMENTS_STRING_AGG => AggregateArguments::StringAgg {
-                value: reader.read_nested(|record| {
-                    ExecutionExprCodec::decode(record, runtime_value_count)
-                })?,
-                delimiter: reader.read_cstr()?.to_owned(),
-            },
-            _ => return Err(QueryPlanError::UnsupportedAggregate.into()),
-        };
-        let distinct = reader.read_bool()?;
-        let order_count = reader.read_count()?;
-        let mut order_by = Vec::with_capacity(order_count);
-        for _ in 0..order_count {
-            order_by.push(reader.read_nested(|record| {
-                let expression =
-                    ExecutionExprCodec::decode(record, runtime_value_count)?;
-                let direction = if record.read_bool()? {
-                    SortDirection::Ascending
-                } else {
-                    SortDirection::Descending
-                };
-                AggregateOrderExpr::try_new(
-                    expression,
-                    direction,
-                    record.read_bool()?,
-                )
-                .map_err(QueryPlanDataError::from)
-            })?);
+    ) -> Result<Box<[OutputId]>, QueryPlanDataError> {
+        let count = reader.read_count()?;
+        let mut outputs = Vec::with_capacity(count);
+        for _ in 0..count {
+            outputs.push(OutputId::from_index(reader.read_count()?));
         }
-        let filter = if reader.read_bool()? {
-            Some(reader.read_nested(|record| {
-                ExecutionExprCodec::decode(record, runtime_value_count)
-            })?)
-        } else {
-            None
-        };
-        let aggregate = AggCall::try_new(
-            function_oid,
-            arguments,
-            distinct,
-            filter,
-            ExprType::decode_plan_data(reader, ())?,
-            OutputId::from_index(reader.read_count()?),
-        )?;
-        Ok(aggregate.try_with_order_by(order_by.into_boxed_slice())?)
+        Ok(outputs.into_boxed_slice())
     }
 
     pub(super) fn encode_layout(

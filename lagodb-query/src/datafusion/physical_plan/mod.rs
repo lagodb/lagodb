@@ -1,5 +1,6 @@
 //! DataFusion physical plan and execution-semantic metadata.
 
+mod cte_scan;
 mod metrics_accumulator;
 
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use datafusion::physical_expr::DynamicFilterTracking;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 
+pub(super) use cte_scan::{CteScanInstanceExec, CteScanInstancePlanner};
 pub(super) use metrics_accumulator::PhysicalPlanMetricsAccumulator;
 
 /// Statement-scoped executable plan and current-instance metrics source.

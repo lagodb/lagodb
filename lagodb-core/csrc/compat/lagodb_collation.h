@@ -4,5 +4,6 @@
 #include "lagodb_pg_compat.h"
 
 extern bool lagodb_collation_is_c(Oid collation);
+extern bool lagodb_collation_ctype_is_c(Oid collation);
 
 #endif

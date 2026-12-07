@@ -1971,7 +1971,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "6.0.0"
-source = "git+https://github.com/lagodb/datafusion-distributed.git?rev=bf26555d37201976e0cdc90e451284c6383987c8#bf26555d37201976e0cdc90e451284c6383987c8"
+source = "git+https://github.com/lagodb/datafusion-distributed.git?rev=e9636d7eb2343e585fdf3476373633cd769eefb9#e9636d7eb2343e585fdf3476373633cd769eefb9"
 dependencies = [
  "arrow-flight",
  "arrow-ipc",

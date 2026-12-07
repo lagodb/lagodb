@@ -8,4 +8,6 @@ mod estimate;
 mod identity;
 
 pub use estimate::{ScanCost, ScanCostError};
-pub use identity::{OutputId, ScanId, TableScanRoute, TableScanRouteKind};
+pub use identity::{
+    CteId, OutputId, RelationInstanceId, ScanId, TableScanRoute, TableScanRouteKind,
+};

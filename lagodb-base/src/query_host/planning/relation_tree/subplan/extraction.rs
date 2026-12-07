@@ -27,14 +27,7 @@ impl RelationTreePlanner {
                 anti = true;
             }
         }
-        if unsafe { (*current).type_ } == pg_sys::NodeTag::T_AlternativeSubPlan {
-            let alternatives =
-                unsafe { (*current.cast::<pg_sys::AlternativeSubPlan>()).subplans };
-            if unsafe { pg_sys::list_length(alternatives) } == 0 {
-                return None;
-            }
-            current = unsafe { pg_sys::list_nth(alternatives, 0) }.cast();
-        }
+        current = unsafe { Self::per_row_subplan(current) };
         if unsafe { (*current).type_ } != pg_sys::NodeTag::T_SubPlan {
             return None;
         }
@@ -194,8 +187,7 @@ impl RelationTreePlanner {
     pub(super) unsafe fn subquery_shape_is_supported(
         root: *mut pg_sys::PlannerInfo,
     ) -> bool {
-        let parse = unsafe { &*(*root).parse };
-        QueryShape::new(parse).supports_lifted_subquery()
+        unsafe { QueryShape::of_level(&*root) }.supports_lifted_subquery()
     }
 
     pub(in crate::query_host::planning::relation_tree) unsafe fn find_final_relation(
@@ -227,18 +219,10 @@ impl RelationTreePlanner {
     pub(super) unsafe fn subplan_output(
         inner_root: *mut pg_sys::PlannerInfo,
     ) -> Option<*mut pg_sys::Expr> {
-        let target_list = unsafe { (*(*inner_root).parse).targetList };
-        let count = unsafe { pg_sys::list_length(target_list) };
-        for index in 0..count {
-            let target = unsafe { pg_sys::list_nth(target_list, index) }
-                .cast::<pg_sys::TargetEntry>();
-            if !unsafe { (*target).resjunk } {
-                let expression =
-                    unsafe { QueryExpressionPlanner::unwrap_relabel((*target).expr) };
-                return (unsafe { (*expression).type_ } == pg_sys::NodeTag::T_Var)
-                    .then_some(unsafe { (*target).expr });
-            }
-        }
-        None
+        let (_, target) =
+            unsafe { Self::output_targets((*(*inner_root).parse).targetList) }
+                .next()?;
+        let expression = unsafe { QueryExpressionPlanner::unwrap_relabel(target) };
+        (unsafe { (*expression).type_ } == pg_sys::NodeTag::T_Var).then_some(target)
     }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use datafusion::logical_expr::AggregateUDF;
 
 mod admission;
+mod ascii_case;
 mod compiler;
 mod decimal_average;
 mod decimal_sum;
@@ -17,6 +18,7 @@ mod metrics;
 mod parallel;
 mod pg_arithmetic;
 mod pg_integer;
+mod pg_ranking;
 mod physical_plan;
 mod postgres_eval;
 mod postgres_string_agg;

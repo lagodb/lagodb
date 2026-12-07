@@ -148,6 +148,29 @@ impl PreparedQueryExecution {
         }
     }
 
+    // TODO(parameterized-rescan): a fragment PostgreSQL rescans with new
+    // PARAM_EXEC values, as the inner side of a parameterized Nested Loop or
+    // a correlated SubPlan the outer tree does not lift (under LIMIT/OFFSET,
+    // LATERAL, or with a correlation PostgreSQL derived into a nested
+    // grouped subquery), prepares its whole
+    // physical plan again for every changed value: the compiler writes each
+    // runtime value into the plan as a literal (`ExecutionExpr::Value`), and
+    // DataFusion's physical planner takes no placeholders. It also rescans
+    // and rebuilds every side, while PostgreSQL keeps its executor tree and
+    // reuses a single-batch hash table whose inner subtree reads no changed
+    // parameter (`ExecReScanHashJoin`).
+    //
+    // DataFusion has no parameterized re-execution: it removes correlation
+    // while planning, so the first fix is decorrelating these shapes into
+    // one fragment (TODO(residual-decorrelation) in `join_candidate.rs`).
+    // For a shape that stays a PostgreSQL-driven loop, two separate steps:
+    // - read new values without recompiling the plan, as
+    //   `ScalarSubqueryExpr` reads a shared result slot, including the scan
+    //   pruning they drive;
+    // - keep a parameter-independent build side across rescans.
+    // Until then the rescan cost is the full path cost per loop
+    // (`cost_rescan` charges a CustomScan's startup and total cost), so auto
+    // mode leaves a many-row outer loop to PostgreSQL.
     fn rebuild_plan_if_required(&mut self) -> Result<(), QueryExecutionError> {
         if !self.dynamic_rebind_required && !self.physical_plan_rebuild_required {
             if let Some(physical_metrics) = &mut self.physical_metrics {
@@ -228,7 +251,7 @@ impl PreparedQueryExecution {
                         },
                     )?;
                 }
-                let stream = self.prepared_plan.execute_serial()?;
+                let stream = self.prepared_plan.execute_serial(&self.runtime)?;
                 if let Some(metrics) = &self.metrics {
                     metrics.record_serial_run();
                 }

@@ -6,8 +6,11 @@ use lagodb_core::expr::ExprType;
 use lagodb_core::query_contract::OutputId;
 use pgrx::pg_sys;
 
+mod grouping_sets;
 mod row_count;
 mod semantics;
+
+pub use grouping_sets::{GroupingCall, GroupingSets};
 
 use super::ordering::{OrderingSemantics, SortDirection};
 use super::semantics::ScalarSemantics;
@@ -123,6 +126,7 @@ pub struct AggCall {
     function_oid: pg_sys::Oid,
     kind: AggregateKind,
     arguments: AggregateArguments,
+    argument_type: Option<ExprType>,
     distinct: bool,
     order_by: Box<[AggregateOrderExpr]>,
     filter: Option<ExecutionExpr>,
@@ -131,18 +135,30 @@ pub struct AggCall {
 }
 
 impl AggCall {
+    /// A call over `arguments`, whose primary argument has `argument_type`:
+    /// PostgreSQL's type, a NUMERIC one's fixed decimal type.
+    ///
+    /// An output of the aggregate's input carries no type, which only the
+    /// input's facts hold, so the call carries it as a group key does
+    /// ([`GroupExpr::try_new`]), and plan validation proves it against those
+    /// facts.
     pub fn try_new(
         function_oid: pg_sys::Oid,
         arguments: AggregateArguments,
+        argument_type: Option<ExprType>,
         distinct: bool,
         filter: Option<ExecutionExpr>,
         result_type: ExprType,
         output: OutputId,
     ) -> Result<Self, QueryPlanError> {
+        if argument_type.is_some() != arguments.primary().is_some() {
+            return Err(QueryPlanError::UnsupportedAggregate);
+        }
         let aggregate = Self {
             function_oid,
             kind: AggregateKind::classify(function_oid, &arguments)?,
             arguments,
+            argument_type,
             distinct,
             order_by: Box::new([]),
             filter,
@@ -162,9 +178,7 @@ impl AggCall {
         {
             return Err(QueryPlanError::UnsupportedAggregate);
         }
-        aggregate.validate_argument_type(
-            aggregate.arguments.primary().and_then(Self::scalar_type),
-        )?;
+        aggregate.validate_argument_type(argument_type)?;
         Ok(aggregate)
     }
 
@@ -178,10 +192,6 @@ impl AggCall {
         }
         self.order_by = order_by;
         Ok(self)
-    }
-
-    fn scalar_type(value: &ExecutionExpr) -> Option<ExprType> {
-        value.execution_type_hint()
     }
 
     #[inline]
@@ -202,6 +212,12 @@ impl AggCall {
     #[inline]
     pub const fn argument(&self) -> Option<&ExecutionExpr> {
         self.arguments.primary()
+    }
+
+    /// The primary argument's type, as [`Self::try_new`] received it.
+    #[inline]
+    pub const fn argument_type(&self) -> Option<ExprType> {
+        self.argument_type
     }
 
     #[inline]
@@ -411,6 +427,8 @@ pub struct AggregateNode {
     input: Box<QueryNode>,
     groups: Box<[GroupExpr]>,
     aggregates: Box<[AggCall]>,
+    /// Grouping sets, when the aggregate groups by more than its plain keys.
+    grouping_sets: Option<GroupingSets>,
     estimated_rows: RowEstimate,
     estimated_width: i32,
 }
@@ -430,9 +448,41 @@ impl AggregateNode {
             input: Box::new(input),
             groups,
             aggregates,
+            grouping_sets: None,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
             estimated_width,
         })
+    }
+
+    /// The aggregate grouping by `grouping_sets` of its keys instead.
+    pub fn with_grouping_sets(
+        mut self,
+        grouping_sets: GroupingSets,
+    ) -> Result<Self, QueryPlanError> {
+        if grouping_sets.group_count() != self.groups.len() {
+            return Err(QueryPlanError::UnsupportedAggregate);
+        }
+        self.grouping_sets = Some(grouping_sets);
+        Ok(self)
+    }
+
+    #[inline]
+    pub const fn grouping_sets(&self) -> Option<&GroupingSets> {
+        self.grouping_sets.as_ref()
+    }
+
+    /// Every output the node defines: its keys', its aggregates' and its
+    /// `GROUPING` calls'.
+    pub fn outputs(&self) -> impl Iterator<Item = OutputId> + '_ {
+        self.groups
+            .iter()
+            .map(GroupExpr::output)
+            .chain(self.aggregates.iter().map(AggCall::output))
+            .chain(
+                self.grouping_sets
+                    .iter()
+                    .flat_map(|sets| sets.calls().iter().map(GroupingCall::output)),
+            )
     }
 
     #[inline]

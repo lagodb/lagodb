@@ -708,6 +708,87 @@ FROM query_offload_expression_arithmetic_edge;
 (1 row)
 
 DROP TABLE query_offload_expression_arithmetic_edge;
+-- Date arithmetic counts days, computed under aggregates: date + integer
+-- over columns or a constant, the integer + date PostgreSQL inlines into
+-- it, date - integer and date - date. Row 3's NULL date with the largest
+-- day count is NULL, not out of range. Past the first and the last
+-- PostgreSQL date both raise.
+CREATE TABLE query_offload_expression_date (
+    id integer,
+    value_date date,
+    days integer
+) USING iceberg;
+INSERT INTO query_offload_expression_date VALUES
+    (1, DATE '2000-02-27', 3),
+    (2, DATE '2000-01-01', -1),
+    (3, NULL, 2147483647),
+    (4, DATE '4714-11-24 BC', 0),
+    (5, DATE '5874897-12-31', 0);
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT id, min(value_date + days) AS plus_days,
+       min(value_date - 30) AS minus_constant,
+       min(DATE '2000-01-01' + id) AS constant_plus,
+       min(id + value_date) AS integer_plus,
+       min(value_date - DATE '2000-01-01') AS days_between
+FROM query_offload_expression_date
+WHERE id <= 3
+GROUP BY id
+ORDER BY id;
+                                                                                 QUERY PLAN                                                                                  
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: id ASC NULLS LAST
+         ->  Aggregate
+               Group Key: id
+               Aggregates: MIN((value_date + days)), MIN((value_date - runtime value)), MIN((runtime value + id)), MIN((value_date + id)), MIN((value_date - runtime value))
+               ->  Table Scan on query_offload_expression_date
+                     Access Method: iceberg
+                     Filter: (id <= 3)
+                     Pushed Filter: (id <= 3)
+(11 rows)
+
+SELECT id, min(value_date + days) AS plus_days,
+       min(value_date - 30) AS minus_constant,
+       min(DATE '2000-01-01' + id) AS constant_plus,
+       min(id + value_date) AS integer_plus,
+       min(value_date - DATE '2000-01-01') AS days_between
+FROM query_offload_expression_date
+WHERE id <= 3
+GROUP BY id
+ORDER BY id;
+ id | plus_days  | minus_constant | constant_plus | integer_plus | days_between 
+----+------------+----------------+---------------+--------------+--------------
+  1 | 03-01-2000 | 01-28-2000     | 01-02-2000    | 02-28-2000   |           57
+  2 | 12-31-1999 | 12-02-1999     | 01-03-2000    | 01-03-2000   |            0
+  3 |            |                | 01-04-2000    |              |             
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT id, min(value_date + days) AS plus_days,
+       min(value_date - 30) AS minus_constant,
+       min(DATE '2000-01-01' + id) AS constant_plus,
+       min(id + value_date) AS integer_plus,
+       min(value_date - DATE '2000-01-01') AS days_between
+FROM query_offload_expression_date
+WHERE id <= 3
+GROUP BY id
+ORDER BY id;
+ id | plus_days  | minus_constant | constant_plus | integer_plus | days_between 
+----+------------+----------------+---------------+--------------+--------------
+  1 | 03-01-2000 | 01-28-2000     | 01-02-2000    | 02-28-2000   |           57
+  2 | 12-31-1999 | 12-02-1999     | 01-03-2000    | 01-03-2000   |            0
+  3 |            |                | 01-04-2000    |              |             
+(3 rows)
+
+SET lagodb.query_offload_mode = 'force';
+SELECT max(value_date - 1) FROM query_offload_expression_date WHERE id = 4;
+ERROR:  date out of range
+SELECT max(value_date + 1) FROM query_offload_expression_date WHERE id = 5;
+ERROR:  date out of range
+DROP TABLE query_offload_expression_date;
 CREATE TABLE query_offload_expression_numeric (
     id integer,
     qty integer,

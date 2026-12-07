@@ -49,6 +49,24 @@ pub enum ScalarFunctionKind {
     /// `textpos`: a byte search under a deterministic collation, reported as
     /// a 1-based character position.
     Strpos,
+    /// `concat(...)` over text, varchar and character(n) values: NULL
+    /// arguments are skipped and the result is never NULL. A character(n)
+    /// value is stored padded to its width, which is the text `bpcharout`
+    /// gives PostgreSQL's `concat`.
+    Concat,
+    /// `upper(text)` and `lower(text)` under a collation with a C
+    /// `LC_CTYPE`, which maps ASCII letters only.
+    Upper,
+    Lower,
+    /// `text || text` (`textcat`): strict, so a NULL operand gives NULL, as
+    /// Arrow's string concatenation does.
+    TextConcat,
+    /// `date + int4` (`date_pli`), and `int4 + date`, which PostgreSQL
+    /// inlines into it: a result beyond PostgreSQL's dates raises `date out
+    /// of range`.
+    DateAddDays,
+    /// `date - int4` (`date_mii`), checked as [`Self::DateAddDays`].
+    DateSubtractDays,
 }
 
 /// How EXPLAIN writes a call of a scalar function.
@@ -60,8 +78,42 @@ pub enum ScalarFunctionNotation {
 }
 
 impl ScalarFunctionKind {
+    /// The function's plan-data code, which [`Self::from_wire_id`] reads
+    /// back; it does not depend on the variants' order.
     pub(crate) const fn wire_id(self) -> i32 {
-        self as i32 + 1
+        match self {
+            Self::Ascii => 1,
+            Self::Repeat => 2,
+            Self::StartsWith => 3,
+            Self::Replace => 4,
+            Self::CharacterLength => 5,
+            Self::Substring => 6,
+            Self::Reverse => 7,
+            Self::Abs => 8,
+            Self::Ceil => 9,
+            Self::Floor => 10,
+            Self::Greatest => 11,
+            Self::Least => 12,
+            Self::Coalesce => 13,
+            Self::NullIf => 14,
+            Self::Rtrim => 15,
+            Self::Add => 16,
+            Self::Subtract => 17,
+            Self::Multiply => 18,
+            Self::Divide => 19,
+            Self::Modulo => 20,
+            Self::FloatCast => 21,
+            Self::ExtractYear => 22,
+            Self::Like => 23,
+            Self::OctetLength => 24,
+            Self::Strpos => 25,
+            Self::Concat => 26,
+            Self::Upper => 27,
+            Self::Lower => 28,
+            Self::TextConcat => 29,
+            Self::DateAddDays => 30,
+            Self::DateSubtractDays => 31,
+        }
     }
 
     pub(crate) const fn from_wire_id(id: i32) -> Option<Self> {
@@ -91,6 +143,12 @@ impl ScalarFunctionKind {
             23 => Self::Like,
             24 => Self::OctetLength,
             25 => Self::Strpos,
+            26 => Self::Concat,
+            27 => Self::Upper,
+            28 => Self::Lower,
+            29 => Self::TextConcat,
+            30 => Self::DateAddDays,
+            31 => Self::DateSubtractDays,
             _ => return None,
         })
     }
@@ -147,6 +205,25 @@ impl ScalarFunctionKind {
                     && text_result()
             }
             Self::Reverse => has_oids(&[pg_sys::TEXTOID]) && text_result(),
+            Self::Concat => {
+                !arguments.is_empty()
+                    && arguments.iter().all(|argument| {
+                        matches!(
+                            argument.type_oid,
+                            pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::BPCHAROID
+                        )
+                    })
+                    && text_result()
+            }
+            Self::TextConcat => {
+                has_oids(&[pg_sys::TEXTOID, pg_sys::TEXTOID]) && text_result()
+            }
+            Self::Upper | Self::Lower => {
+                has_oids(&[pg_sys::TEXTOID])
+                    && text_result()
+                    // SAFETY: as in `is_deterministic_collation`.
+                    && unsafe { PgTextComparisonSemantics::has_c_ctype(input_collation) }
+            }
             Self::OctetLength => {
                 matches!(
                     arguments,
@@ -164,6 +241,7 @@ impl ScalarFunctionKind {
             // PostgreSQL's `text(bpchar)` cast strips trailing blanks from any
             // character(n) or unconstrained bpchar value.
             Self::Rtrim => has_oids(&[pg_sys::BPCHAROID]) && text_result(),
+            // `abs(numeric)` validates through its argument's fixed type.
             Self::Abs => {
                 arguments.len() == 1
                     && matches!(
@@ -213,6 +291,15 @@ impl ScalarFunctionKind {
                 matches!(arguments, [left, right]
                     if Self::arithmetic_result(left.type_oid, right.type_oid)
                         .is_some_and(scalar_result))
+                    // `date - date` (`date_mi`): the days between two finite
+                    // dates, whose span fits int4, as integer subtraction.
+                    || (self == Self::Subtract
+                        && has_oids(&[pg_sys::DATEOID, pg_sys::DATEOID])
+                        && scalar_result(pg_sys::INT4OID))
+            }
+            Self::DateAddDays | Self::DateSubtractDays => {
+                has_oids(&[pg_sys::DATEOID, pg_sys::INT4OID])
+                    && scalar_result(pg_sys::DATEOID)
             }
             Self::Modulo => {
                 matches!(arguments, [left, right]
@@ -263,6 +350,9 @@ impl ScalarFunctionKind {
             Self::Modulo => ScalarFunctionNotation::Infix("%"),
             Self::FloatCast => ScalarFunctionNotation::Cast,
             Self::Like => ScalarFunctionNotation::Infix("~~"),
+            Self::TextConcat => ScalarFunctionNotation::Infix("||"),
+            Self::DateAddDays => ScalarFunctionNotation::Infix("+"),
+            Self::DateSubtractDays => ScalarFunctionNotation::Infix("-"),
             _ => ScalarFunctionNotation::Call,
         }
     }
@@ -332,6 +422,12 @@ impl fmt::Display for ScalarFunctionKind {
             Self::Like => "like",
             Self::OctetLength => "octet_length",
             Self::Strpos => "strpos",
+            Self::Concat => "concat",
+            Self::Upper => "upper",
+            Self::Lower => "lower",
+            Self::TextConcat => "textcat",
+            Self::DateAddDays => "date_pli",
+            Self::DateSubtractDays => "date_mii",
         })
     }
 }

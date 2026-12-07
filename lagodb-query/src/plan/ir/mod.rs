@@ -1,8 +1,8 @@
 //! Provider-neutral relational IR for query offload.
 
 mod aggregate;
+mod cte;
 mod decimal;
-mod distinct;
 mod expression;
 mod expression_validation;
 mod join;
@@ -11,14 +11,17 @@ mod ordering;
 mod postgres_fallback;
 mod project;
 mod semantics;
+mod set_operation;
 mod sort;
+mod topology;
+mod window;
 
 pub use aggregate::{
     AggCall, AggregateArguments, AggregateKind, AggregateNode, AggregateOrderExpr,
-    GroupExpr,
+    GroupExpr, GroupingCall, GroupingSets,
 };
-pub use decimal::{DecimalOperator, FixedDecimalType};
-pub use distinct::{DistinctExpr, DistinctNode};
+pub use cte::{CteDefinition, CteNode, CteScanNode};
+pub use decimal::{DecimalOperator, DecimalRounding, FixedDecimalType};
 pub use expression::{
     BooleanTestKind, CaseWhen, ExecutionExpr, ExecutionScalarRepr, PostgresEvalExpr,
     PostgresEvalInput, PostgresExprVolatility, ScalarFunctionKind,
@@ -34,7 +37,11 @@ pub use project::{ProjectExpr, ProjectNode};
 pub use semantics::{
     ComparisonKind, Decimal128Semantics, NumericRepr, ScalarSemantics,
 };
+pub use set_operation::{SetOperationKind, SetOperationNode};
 pub use sort::{SortExpr, SortNode};
+pub use window::{
+    WindowCall, WindowFrame, WindowFunction, WindowNode, WindowOrderExpr,
+};
 
 use lagodb_core::expr::ColumnRef;
 use lagodb_core::query_contract::ScanId;
@@ -61,8 +68,6 @@ pub enum QueryPlanError {
     InvalidOperatorRows,
     #[error("aggregate node must contain at least one group key or aggregate")]
     EmptyAggregate,
-    #[error("distinct node must contain at least one key")]
-    EmptyDistinct,
     #[error("sort node must contain at least one key")]
     EmptySort,
     #[error("sort key is outside the exact DataFusion ordering contract")]
@@ -87,8 +92,6 @@ pub enum QueryPlanError {
     UnsupportedAggregate,
     #[error("group key is outside the exact hash-grouping contract")]
     UnsupportedGroupKey,
-    #[error("DISTINCT key is outside the supported direct-column semantics")]
-    UnsupportedDistinctKey,
     #[error("query output layout differs from the fragment outputs")]
     TupleLayoutOutputMismatch,
     #[error("query fragment root must be a projection")]
@@ -160,19 +163,49 @@ pub struct FilterNode {
     input: Box<QueryNode>,
     predicate: ExecutionExpr,
     estimated_rows: RowEstimate,
+    having: bool,
 }
 
 impl FilterNode {
+    /// A filter of rows, comparing their values.
     pub fn new(
         input: QueryNode,
         predicate: ExecutionExpr,
         estimated_rows: f64,
     ) -> Result<Self, QueryPlanError> {
+        Self::with_role(input, predicate, estimated_rows, false)
+    }
+
+    /// A query level's HAVING, comparing its aggregate results in
+    /// PostgreSQL's declared types. Its input is the level's grouping
+    /// Aggregate, or that Aggregate joined with the scalar subqueries the
+    /// HAVING reads.
+    pub fn having(
+        input: QueryNode,
+        predicate: ExecutionExpr,
+        estimated_rows: f64,
+    ) -> Result<Self, QueryPlanError> {
+        Self::with_role(input, predicate, estimated_rows, true)
+    }
+
+    pub(crate) fn with_role(
+        input: QueryNode,
+        predicate: ExecutionExpr,
+        estimated_rows: f64,
+        having: bool,
+    ) -> Result<Self, QueryPlanError> {
         Ok(Self {
             input: Box::new(input),
             predicate,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
+            having,
         })
+    }
+
+    /// Whether this filter is a HAVING.
+    #[inline]
+    pub const fn is_having(&self) -> bool {
+        self.having
     }
 
     pub fn input(&self) -> &QueryNode {
@@ -211,9 +244,12 @@ pub enum QueryNode {
     Scan(ScanNode),
     Join(JoinNode),
     Aggregate(AggregateNode),
-    Distinct(DistinctNode),
     Filter(FilterNode),
     Project(ProjectNode),
+    SetOperation(SetOperationNode),
+    Window(WindowNode),
+    Cte(CteNode),
+    CteScan(CteScanNode),
     Sort(SortNode),
     Limit(LimitNode),
 }
@@ -251,11 +287,13 @@ impl QueryFragment {
         }
     }
 
-    /// Whether the validated operator tree contains a post-aggregate filter:
-    /// the query's HAVING, or that of an aggregate in its relation tree.
-    ///
-    /// Join post-filters are also standalone Filter nodes, so only a Filter
-    /// directly above Aggregate represents HAVING.
+    /// The relation tree the output projection reads.
+    pub(crate) fn relation_root(&self) -> Option<&QueryNode> {
+        Some(self.output_project()?.input())
+    }
+
+    /// Whether the validated operator tree contains a HAVING: the query's,
+    /// or that of a query level in its relation tree.
     pub(crate) fn has_having_filter(&self) -> bool {
         Self::contains_having_filter(&self.root)
     }
@@ -264,8 +302,7 @@ impl QueryFragment {
         match node {
             QueryNode::Scan(_) => false,
             QueryNode::Filter(filter) => {
-                matches!(filter.input(), QueryNode::Aggregate(_))
-                    || Self::contains_having_filter(filter.input())
+                filter.is_having() || Self::contains_having_filter(filter.input())
             }
             QueryNode::Join(join) => {
                 Self::contains_having_filter(join.left())
@@ -274,177 +311,22 @@ impl QueryFragment {
             QueryNode::Aggregate(aggregate) => {
                 Self::contains_having_filter(aggregate.input())
             }
-            QueryNode::Distinct(distinct) => {
-                Self::contains_having_filter(distinct.input())
-            }
             QueryNode::Sort(sort) => Self::contains_having_filter(sort.input()),
             QueryNode::Limit(limit) => Self::contains_having_filter(limit.input()),
             QueryNode::Project(project) => {
                 Self::contains_having_filter(project.input())
             }
-        }
-    }
-
-    pub(crate) fn validate(
-        &self,
-        scan_count: usize,
-        output_count: usize,
-    ) -> Result<(), QueryPlanError> {
-        self.validate_topology()?;
-        let mut used_scans = vec![false; scan_count];
-        let _ = Self::validate_node(&self.root, &mut used_scans, output_count)?;
-        if let Some(index) = used_scans.iter().position(|used| !used) {
-            return Err(QueryPlanError::UnusedScan { index });
-        }
-        Ok(())
-    }
-
-    fn validate_topology(&self) -> Result<(), QueryPlanError> {
-        let Some(project) = self.output_project() else {
-            return Err(QueryPlanError::RootNotProjection);
-        };
-        match project.input() {
-            QueryNode::Aggregate(aggregate) => {
-                Self::validate_aggregate_input(aggregate.input())
+            QueryNode::SetOperation(operation) => {
+                operation.inputs().iter().any(Self::contains_having_filter)
             }
-            QueryNode::Distinct(distinct) => {
-                Self::validate_relation_tree(distinct.input())
-            }
-            QueryNode::Filter(filter) => match filter.input() {
-                QueryNode::Aggregate(aggregate) => {
-                    Self::validate_aggregate_input(aggregate.input())
-                }
-                QueryNode::Join(join) => Self::validate_join(join),
-                _ => Err(QueryPlanError::UnsupportedTopology),
-            },
-            QueryNode::Join(join) => Self::validate_join(join),
-            _ => Err(QueryPlanError::UnsupportedTopology),
-        }
-    }
-
-    fn validate_aggregate_input(input: &QueryNode) -> Result<(), QueryPlanError> {
-        // Join-type capability belongs to the shared relation tree. The node
-        // validator below separately proves that aggregate expressions only
-        // reference columns emitted by that tree.
-        Self::validate_relation_tree(input)
-    }
-
-    fn validate_join(join: &JoinNode) -> Result<(), QueryPlanError> {
-        Self::validate_relation_tree(join.left())?;
-        Self::validate_relation_tree(join.right())
-    }
-
-    /// A relation tree: scans, filters and joins, with grouped aggregates as
-    /// inputs (a decorrelated scalar subquery, or a grouped subquery in
-    /// FROM). Their outputs are scoped by the node validator below.
-    fn validate_relation_tree(node: &QueryNode) -> Result<(), QueryPlanError> {
-        match node {
-            QueryNode::Scan(_) => Ok(()),
-            QueryNode::Filter(filter) => Self::validate_relation_tree(filter.input()),
-            QueryNode::Join(join) => Self::validate_join(join),
-            QueryNode::Aggregate(aggregate) => {
-                Self::validate_relation_tree(aggregate.input())
-            }
-            _ => Err(QueryPlanError::UnsupportedTopology),
-        }
-    }
-
-    fn validate_node(
-        node: &QueryNode,
-        used_scans: &mut [bool],
-        output_count: usize,
-    ) -> Result<Vec<bool>, QueryPlanError> {
-        match node {
-            QueryNode::Scan(scan) => {
-                let index = scan.scan().index();
-                let used = used_scans
-                    .get_mut(index)
-                    .ok_or(QueryPlanError::ScanOutOfBounds { index })?;
-                if *used {
-                    return Err(QueryPlanError::DuplicateScanReference { index });
-                }
-                *used = true;
-                Ok(vec![false; output_count])
-            }
-            QueryNode::Join(join) => {
-                // Outputs are scoped to the node defining them; a join emits
-                // those of both inputs, which must therefore be disjoint.
-                let mut outputs =
-                    Self::validate_node(join.left(), used_scans, output_count)?;
-                let right =
-                    Self::validate_node(join.right(), used_scans, output_count)?;
-                for (index, (defined, right)) in
-                    outputs.iter_mut().zip(right).enumerate()
-                {
-                    if *defined && right {
-                        return Err(QueryPlanError::DuplicateOutput { index });
-                    }
-                    *defined |= right;
-                }
-                Ok(outputs)
-            }
-            QueryNode::Aggregate(aggregate) => {
-                let _ =
-                    Self::validate_node(aggregate.input(), used_scans, output_count)?;
-                let mut outputs = vec![false; output_count];
-                for output in aggregate
-                    .groups()
+            QueryNode::Window(window) => Self::contains_having_filter(window.input()),
+            QueryNode::Cte(cte) => {
+                cte.definitions()
                     .iter()
-                    .map(GroupExpr::output)
-                    .chain(aggregate.aggregates().iter().map(AggCall::output))
-                {
-                    let index = output.index();
-                    let defined = outputs
-                        .get_mut(index)
-                        .ok_or(QueryPlanError::OutputOutOfBounds { index })?;
-                    if *defined {
-                        return Err(QueryPlanError::DuplicateOutput { index });
-                    }
-                    *defined = true;
-                }
-                Ok(outputs)
+                    .any(|definition| Self::contains_having_filter(definition.body()))
+                    || Self::contains_having_filter(cte.input())
             }
-            QueryNode::Distinct(distinct) => {
-                let _ =
-                    Self::validate_node(distinct.input(), used_scans, output_count)?;
-                let mut outputs = vec![false; output_count];
-                for output in distinct.keys().iter().map(DistinctExpr::output) {
-                    let index = output.index();
-                    let defined = outputs
-                        .get_mut(index)
-                        .ok_or(QueryPlanError::OutputOutOfBounds { index })?;
-                    if *defined {
-                        return Err(QueryPlanError::DuplicateOutput { index });
-                    }
-                    *defined = true;
-                }
-                Ok(outputs)
-            }
-            QueryNode::Filter(filter) => {
-                Self::validate_node(filter.input(), used_scans, output_count)
-            }
-            QueryNode::Project(project) => {
-                let _ =
-                    Self::validate_node(project.input(), used_scans, output_count)?;
-                let mut outputs = vec![false; output_count];
-                for expression in project.expressions() {
-                    let index = expression.output().index();
-                    let defined = outputs
-                        .get_mut(index)
-                        .ok_or(QueryPlanError::OutputOutOfBounds { index })?;
-                    if *defined {
-                        return Err(QueryPlanError::DuplicateOutput { index });
-                    }
-                    *defined = true;
-                }
-                Ok(outputs)
-            }
-            QueryNode::Sort(sort) => {
-                Self::validate_node(sort.input(), used_scans, output_count)
-            }
-            QueryNode::Limit(limit) => {
-                Self::validate_node(limit.input(), used_scans, output_count)
-            }
+            QueryNode::CteScan(_) => false,
         }
     }
 
@@ -458,11 +340,21 @@ impl QueryFragment {
             QueryNode::Join(node) => Self::find_scan(node.left(), scan)
                 .or_else(|| Self::find_scan(node.right(), scan)),
             QueryNode::Aggregate(node) => Self::find_scan(node.input(), scan),
-            QueryNode::Distinct(node) => Self::find_scan(node.input(), scan),
             QueryNode::Filter(node) => Self::find_scan(node.input(), scan),
             QueryNode::Project(node) => Self::find_scan(node.input(), scan),
             QueryNode::Sort(node) => Self::find_scan(node.input(), scan),
             QueryNode::Limit(node) => Self::find_scan(node.input(), scan),
+            QueryNode::SetOperation(node) => node
+                .inputs()
+                .iter()
+                .find_map(|input| Self::find_scan(input, scan)),
+            QueryNode::Window(node) => Self::find_scan(node.input(), scan),
+            QueryNode::Cte(node) => node
+                .definitions()
+                .iter()
+                .find_map(|definition| Self::find_scan(definition.body(), scan))
+                .or_else(|| Self::find_scan(node.input(), scan)),
+            QueryNode::CteScan(_) => None,
         }
     }
 }

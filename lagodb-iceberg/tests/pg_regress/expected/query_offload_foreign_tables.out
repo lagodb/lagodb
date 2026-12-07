@@ -220,8 +220,8 @@ LIMIT 3 OFFSET 1;
    ->  Limit
          ->  Sort
                Sort Key: payload ASC NULLS LAST
-               ->  Distinct
-                     Distinct Key: payload
+               ->  Aggregate
+                     Group Key: payload
                      ->  Table Scan on left_source
                            Foreign Data Wrapper: lagodb_iceberg
 (9 rows)

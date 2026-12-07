@@ -9,11 +9,13 @@
 //! Floating-point operators keep DataFusion's IEEE arithmetic, a documented
 //! engine semantic. Both operands arrive in the operator's result type, the
 //! type a cross-type operator such as `int48pl` computes in.
+//! `date + int4` and `date - int4` add days in the same single pass, also
+//! flagging a result outside PostgreSQL's dates (`date_pli`, `date_mii`).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int32Type, Int64Type};
+use arrow_array::types::{Date32Type, Int32Type, Int64Type};
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, Datum, Int32Array, PrimitiveArray,
 };
@@ -21,12 +23,15 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::{ArrowError, DataType};
 use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::compute::try_binary;
-use datafusion::common::{DataFusionError, Result as DataFusionResult};
+use datafusion::common::{DataFusionError, Result as DataFusionResult, ScalarValue};
 use datafusion::logical_expr::{
     ColumnarValue, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
 };
 use datafusion::physical_expr_common::datum::apply;
+use lagodb_arrow::is_pg_finite_date;
+use lagodb_core::diag::PgReportError;
+use pgrx::prelude::PgSqlErrorCode;
 
 use super::error::QueryExecutionError;
 use super::pg_integer::PgIntegerKind;
@@ -419,5 +424,160 @@ impl ScalarUDFImpl for PgIntegerArithmeticUdf {
             self.operator.evaluate(self.kind, left, right)
         })
         .map_err(|error| self.postgres_error(error))
+    }
+}
+
+static DATE_ADD_DAYS: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| PgDateArithmeticUdf::udf(DateDayOperator::Add));
+static DATE_SUBTRACT_DAYS: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| PgDateArithmeticUdf::udf(DateDayOperator::Subtract));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DateDayOperator {
+    Add,
+    Subtract,
+}
+
+/// PostgreSQL's `date + int4` and `date - int4` over Arrow dates. A date is
+/// a count of days, so the result is the days' wrapping sum or difference,
+/// flagged when it overflowed or left PostgreSQL's finite dates, whichever
+/// epoch counts them. The days operand shares the date's `i32` buffer, so it
+/// is read as a date without a copy.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct PgDateArithmeticUdf {
+    operator: DateDayOperator,
+    signature: Signature,
+}
+
+impl PgDateArithmeticUdf {
+    const ADD_DAYS: &str = "lagodb_date_add_days";
+    const SUBTRACT_DAYS: &str = "lagodb_date_subtract_days";
+
+    pub(super) fn add_days() -> Arc<ScalarUDF> {
+        Arc::clone(&DATE_ADD_DAYS)
+    }
+
+    pub(super) fn subtract_days() -> Arc<ScalarUDF> {
+        Arc::clone(&DATE_SUBTRACT_DAYS)
+    }
+
+    /// The UDF a physical plan names, which carries no other state.
+    pub(super) fn by_name(name: &str) -> Option<Arc<ScalarUDF>> {
+        match name {
+            Self::ADD_DAYS => Some(Self::add_days()),
+            Self::SUBTRACT_DAYS => Some(Self::subtract_days()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_instance(udf: &ScalarUDF) -> bool {
+        udf.inner().downcast_ref::<Self>().is_some()
+    }
+
+    fn udf(operator: DateDayOperator) -> Arc<ScalarUDF> {
+        Arc::new(ScalarUDF::from(Self {
+            operator,
+            signature: Signature::exact(
+                vec![DataType::Date32, DataType::Int32],
+                Volatility::Immutable,
+            ),
+        }))
+    }
+
+    fn evaluate(
+        &self,
+        date: &dyn Datum,
+        days: &dyn Datum,
+    ) -> Result<ArrayRef, ArrowError> {
+        match self.operator {
+            DateDayOperator::Add => {
+                flagged_kernel::<Date32Type>(date, days, |date, days| {
+                    let (result, overflowed) = date.flagged_add(days);
+                    (result, overflowed | !is_pg_finite_date(result))
+                })
+            }
+            DateDayOperator::Subtract => {
+                flagged_kernel::<Date32Type>(date, days, |date, days| {
+                    let (result, overflowed) = date.flagged_sub(days);
+                    (result, overflowed | !is_pg_finite_date(result))
+                })
+            }
+        }
+    }
+
+    /// The days operand as dates: the same `i32` values under the date type.
+    fn days_as_dates(days: &ColumnarValue) -> DataFusionResult<ColumnarValue> {
+        Ok(match days {
+            ColumnarValue::Array(array) => ColumnarValue::Array(Arc::new(
+                array
+                    .as_primitive::<Int32Type>()
+                    .reinterpret_cast::<Date32Type>(),
+            )),
+            ColumnarValue::Scalar(ScalarValue::Int32(days)) => {
+                ColumnarValue::Scalar(ScalarValue::Date32(*days))
+            }
+            ColumnarValue::Scalar(other) => {
+                return Err(DataFusionError::Internal(format!(
+                    "PostgreSQL date arithmetic received days of type {}",
+                    other.data_type()
+                )));
+            }
+        })
+    }
+
+    /// `date_pli`'s error for a flagged result.
+    #[cold]
+    #[inline(never)]
+    fn postgres_error(error: DataFusionError) -> DataFusionError {
+        match &error {
+            DataFusionError::ArrowError(source, _)
+                if matches!(source.as_ref(), ArrowError::ArithmeticOverflow(_)) =>
+            {
+                // 22008, which PostgreSQL also names
+                // ERRCODE_DATETIME_VALUE_OUT_OF_RANGE; pgrx keeps one name per
+                // code.
+                DataFusionError::External(Box::new(PgReportError::from_message(
+                    PgSqlErrorCode::ERRCODE_DATETIME_FIELD_OVERFLOW,
+                    "date out of range",
+                )))
+            }
+            _ => error,
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgDateArithmeticUdf {
+    fn name(&self) -> &str {
+        match self.operator {
+            DateDayOperator::Add => Self::ADD_DAYS,
+            DateDayOperator::Subtract => Self::SUBTRACT_DAYS,
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(
+        &self,
+        _argument_types: &[DataType],
+    ) -> DataFusionResult<DataType> {
+        Ok(DataType::Date32)
+    }
+
+    fn is_strict(&self) -> bool {
+        true
+    }
+
+    fn invoke_with_args(
+        &self,
+        arguments: ScalarFunctionArgs,
+    ) -> DataFusionResult<ColumnarValue> {
+        // `Signature::exact` admits exactly a Date32 and an Int32.
+        let days = Self::days_as_dates(&arguments.args[1])?;
+        apply(&arguments.args[0], &days, |date, days| {
+            self.evaluate(date, days)
+        })
+        .map_err(Self::postgres_error)
     }
 }

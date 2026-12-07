@@ -276,6 +276,24 @@ SELECT key, sum(value * 2 - id % 3) AS adjusted
 FROM query_offload_parallel_left
 WHERE id * 2 >= 2 GROUP BY key ORDER BY key;
 
+-- Date arithmetic in days likewise: every worker decodes the date UDFs.
+SET lagodb.query_offload_mode = 'force';
+SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT key, sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days
+FROM query_offload_parallel_left
+WHERE DATE '2000-01-01' + id > DATE '2000-01-05' GROUP BY key ORDER BY key
+$$) AS ln
+WHERE ln ~ 'Execution Mode|Launched Workers';
+
+SELECT key, sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days
+FROM query_offload_parallel_left
+WHERE DATE '2000-01-01' + id > DATE '2000-01-05' GROUP BY key ORDER BY key;
+
+SET lagodb.query_offload_mode = 'off';
+SELECT key, sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days
+FROM query_offload_parallel_left
+WHERE DATE '2000-01-01' + id > DATE '2000-01-05' GROUP BY key ORDER BY key;
+
 -- A smaller split target turns the one-file scan into multiple scan tasks.
 SET lagodb.query_offload_mode = 'force';
 ALTER TABLE query_offload_parallel_small SET (

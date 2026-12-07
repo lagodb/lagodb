@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use arrow_schema::DataType;
-use datafusion::common::{DFSchema, DataFusionError};
+use datafusion::common::{Column, DFSchema, DataFusionError};
 use datafusion::functions_aggregate::expr_fn::{
     array_agg, avg, bool_and, bool_or, count, max, min, stddev, stddev_pop, sum,
     var_pop, var_sample,
 };
-use datafusion::logical_expr::expr::{AggregateFunction, Sort};
+use datafusion::functions_aggregate::grouping::grouping_udaf;
+use datafusion::logical_expr::expr::{AggregateFunction, GroupingSet, Sort};
 use datafusion::logical_expr::expr_fn::cast;
 use datafusion::logical_expr::{Expr, ScalarUDF, lit};
 use pgrx::pg_sys;
@@ -17,7 +18,8 @@ use crate::datafusion::{
     decimal_average, decimal_sum, postgres_string_agg, real_sum,
 };
 use crate::plan::{
-    AggCall, AggregateKind, ExecutionExpr, FixedDecimalType, SortDirection,
+    AggCall, AggregateKind, AggregateNode, ExecutionExpr, FixedDecimalType,
+    GroupingSets, SortDirection,
 };
 
 use super::DataFusionPlanError;
@@ -25,6 +27,49 @@ use super::expression::DataFusionExpressionCompiler;
 use super::logical::DataFusionLogicalPlanCompiler;
 
 impl DataFusionLogicalPlanCompiler<'_> {
+    /// The keys `groups` grouped by `grouping_sets`, with `aggregates` and a
+    /// DataFusion `grouping` call per `GROUPING` call over the same key
+    /// expressions. DataFusion's `ResolveGroupingFunction` analyzer computes
+    /// each from `__grouping_id`, whose bit for a key is set when the row's
+    /// set lacks it, the last argument lowest, as PostgreSQL's GROUPING.
+    pub(super) fn group_by_sets(
+        groups: &[Expr],
+        mut aggregates: Vec<Expr>,
+        grouping_sets: &GroupingSets,
+    ) -> (Vec<Expr>, Vec<Expr>) {
+        let keys = |indexes: &[u16]| {
+            indexes
+                .iter()
+                .map(|index| groups[usize::from(*index)].clone())
+                .collect::<Vec<_>>()
+        };
+        for call in grouping_sets.calls() {
+            aggregates.push(
+                grouping_udaf()
+                    .call(keys(call.groups()))
+                    .alias(DataFusionExpressionCompiler::output_name(call.output())),
+            );
+        }
+        let sets = grouping_sets.sets().iter().map(|set| keys(set)).collect();
+        (
+            vec![Expr::GroupingSet(GroupingSet::GroupingSets(sets))],
+            aggregates,
+        )
+    }
+
+    /// The columns of `aggregate`'s outputs: a grouping-set aggregate also
+    /// emits DataFusion's internal `__grouping_id`, which no parent reads.
+    pub(super) fn aggregate_outputs(aggregate: &AggregateNode) -> Vec<Expr> {
+        aggregate
+            .outputs()
+            .map(|output| {
+                Expr::Column(Column::from_name(
+                    DataFusionExpressionCompiler::output_name(output),
+                ))
+            })
+            .collect()
+    }
+
     /// Adapt a native aggregate result before parent expressions consume it.
     /// Planning applies the same UDF to infer the adapted type; execution calls
     /// it after aggregation, without changing partial or final aggregate state.
@@ -37,6 +82,20 @@ impl DataFusionLogicalPlanCompiler<'_> {
     }
 
     pub(in crate::datafusion) fn aggregate(
+        aggregate: &AggCall,
+        expressions: &DataFusionExpressionCompiler<'_>,
+    ) -> Result<Expr, DataFusionPlanError> {
+        let expression = Self::aggregate_function(aggregate, expressions)?;
+        let expression =
+            Self::apply_aggregate_modifiers(expression, aggregate, expressions)?;
+        Ok(expression.alias(DataFusionExpressionCompiler::output_name(
+            aggregate.output(),
+        )))
+    }
+
+    /// The aggregate function over its argument, without DISTINCT, FILTER or
+    /// ORDER BY.
+    pub(super) fn aggregate_function(
         aggregate: &AggCall,
         expressions: &DataFusionExpressionCompiler<'_>,
     ) -> Result<Expr, DataFusionPlanError> {
@@ -115,11 +174,7 @@ impl DataFusionLogicalPlanCompiler<'_> {
                 .into());
             }
         };
-        let expression =
-            Self::apply_aggregate_modifiers(expression, aggregate, expressions)?;
-        Ok(expression.alias(DataFusionExpressionCompiler::output_name(
-            aggregate.output(),
-        )))
+        Ok(expression)
     }
 
     /// A decimal aggregate result must have the fixed type planning gave it

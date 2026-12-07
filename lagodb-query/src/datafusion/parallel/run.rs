@@ -14,6 +14,7 @@ use prost::Message;
 
 use super::bootstrap::ParallelBootstrap;
 use super::catalog::{ParallelSourceCatalog, PreparedParallelSource};
+use super::cte::CteStore;
 use super::host::{ParallelExecutionHost, ParallelWorkers};
 use super::lifecycle::ParallelWorkerLaunch;
 use super::metrics::ParallelMetrics;
@@ -24,18 +25,23 @@ use super::transport::{
     ParallelRuntime, ReactorAttachment, RunRole, RunSignal, RunWatch, StreamContext,
     TransportLayout, TransportRegion, WakerSet,
 };
+use crate::datafusion::compiler::{CompiledParallelPlan, CtePreStage};
 use crate::datafusion::error::QueryExecutionError;
 use crate::datafusion::memory::QueryExecutionLimits;
 use crate::datafusion::metrics::ExecutionMetrics;
 use crate::datafusion::physical_plan::CompiledPhysicalPlan;
 use crate::datafusion::scan_callbacks::WorkerTableScanCallbacks;
+use crate::datafusion::spill::SharedFiles;
 use crate::plan::PlannedTableScan;
 
-/// A finished distributed plan and its provider-owned work inventory. This is
-/// prepared once before any worker starts and launches exactly one run before
-/// a rescan replaces execute-once operator state.
+/// A finished distributed plan, the pre-stages of its CTEs and its
+/// provider-owned work inventory. This is prepared once before any worker
+/// starts and launches exactly one run before a rescan replaces execute-once
+/// operator state.
 pub(in crate::datafusion) struct PreparedParallelPlan {
     plan: CompiledPhysicalPlan,
+    pre_stages: Box<[CtePreStage]>,
+    ctes: Arc<CteStore>,
     session: SessionContext,
     memory: Arc<PeakRecordingPool>,
     stages: ParallelStageCatalog,
@@ -44,25 +50,38 @@ pub(in crate::datafusion) struct PreparedParallelPlan {
 
 impl PreparedParallelPlan {
     pub(in crate::datafusion) fn try_new(
-        plan: CompiledPhysicalPlan,
+        compiled: CompiledParallelPlan,
         session: SessionContext,
         sources: &ParallelSourceCatalog,
         worker_cap: u32,
         limits: QueryExecutionLimits,
     ) -> Result<Option<Self>, QueryExecutionError> {
-        let stages = ParallelStageCatalog::discover(plan.plan())?;
+        let CompiledParallelPlan {
+            plan,
+            pre_stages,
+            ctes,
+        } = compiled;
+        let plans = || {
+            pre_stages
+                .iter()
+                .map(|stage| stage.plan.plan())
+                .chain([plan.plan()])
+        };
+        let stages = ParallelStageCatalog::discover(plans())?;
         if stages.launch_width(worker_cap).is_none() {
             return Ok(None);
         }
         let Some(sources) = sources.take()? else {
             return Ok(None);
         };
-        let resources = limits.runtime_env_for_plan(plan.plan())?;
+        let resources = limits.runtime_env_for_plans(plans())?;
         let state = SessionStateBuilder::new_from_existing(session.state())
             .with_runtime_env(resources.environment)
             .build();
         Ok(Some(Self {
             plan,
+            pre_stages,
+            ctes,
             session: SessionContext::new_with_state(state),
             memory: resources.memory,
             stages,
@@ -163,6 +182,9 @@ impl Drop for LeaderTransport {
 /// operator state.
 pub(in crate::datafusion) struct ParallelRun {
     plan: CompiledPhysicalPlan,
+    /// The CTE pre-stages, run to completion in order before `plan`.
+    pre_stages: Box<[RunPreStage]>,
+    ctes: Arc<CteStore>,
     session: SessionContext,
     lifecycle: ParallelRunLifecycle,
     host: Arc<dyn ParallelExecutionHost>,
@@ -191,6 +213,7 @@ impl ParallelRun {
     ) -> Result<Option<Self>, QueryExecutionError> {
         let plan = prepared.plan.clone();
         let session = prepared.session.clone();
+        let shared_files = !prepared.pre_stages.is_empty();
         let Some(width) = prepared.stages.launch_width(options.host.worker_cap())
         else {
             return Ok(None);
@@ -234,12 +257,24 @@ impl ParallelRun {
         })?;
         let Some(workers) = options
             .host
-            .launch(width.get(), allocation)
+            .launch(width.get(), allocation, shared_files)
             .map_err(QueryExecutionError::ParallelHost)?
         else {
             return Ok(None);
         };
         let mut launch = ParallelWorkerLaunch::new(workers);
+        if shared_files {
+            let files = launch.workers().shared_files().ok_or_else(|| {
+                QueryExecutionError::DataFusion(DataFusionError::Internal(
+                    "a parallel run with CTEs launched without shared files"
+                        .to_owned(),
+                ))
+            })?;
+            // SAFETY: the launch initialized the set in the run's DSM segment,
+            // which the leader keeps mapped until the worker group finishes,
+            // after the last plan of the run.
+            prepared.ctes.attach(unsafe { SharedFiles::new(files) })?;
+        }
         let attached = launch.workers().attached_workers();
         // SAFETY: the PG host allocated `allocation` bytes for `width` and leaves
         // workers behind the activation gate. PostgreSQL attaches at most the
@@ -284,6 +319,14 @@ impl ParallelRun {
         );
         let session = ParallelSession::attach(session, streams, 0);
         let metrics = ParallelMetrics::new(plan.plan(), execution_metrics);
+        let pre_stages = prepared
+            .pre_stages
+            .iter()
+            .map(|stage| RunPreStage {
+                metrics: ParallelMetrics::new(stage.plan.plan(), execution_metrics),
+                stage: stage.clone(),
+            })
+            .collect();
         launch.workers_mut().activate(allocation);
         if let Some(execution_metrics) = execution_metrics {
             source_inventory.record_task_plans(execution_metrics);
@@ -298,6 +341,8 @@ impl ParallelRun {
         let (transport, workers) = launch.complete();
         Ok(Some(Self {
             plan,
+            pre_stages,
+            ctes: Arc::clone(&prepared.ctes),
             session,
             lifecycle: ParallelRunLifecycle::Running { transport, workers },
             host: Arc::clone(&options.host),
@@ -307,13 +352,47 @@ impl ParallelRun {
         }))
     }
 
+    /// Run every CTE pre-stage to completion, committing each CTE before the
+    /// next stage can read it, then start the main plan.
     pub(in crate::datafusion) fn execute(
         &self,
         runtime: &ParallelRuntime,
     ) -> Result<SendableRecordBatchStream, QueryExecutionError> {
+        for pre_stage in &self.pre_stages {
+            self.run_pre_stage(runtime, pre_stage)?;
+        }
+        self.start(runtime, &self.plan)
+    }
+
+    fn start(
+        &self,
+        runtime: &ParallelRuntime,
+        plan: &CompiledPhysicalPlan,
+    ) -> Result<SendableRecordBatchStream, QueryExecutionError> {
         let _entered = runtime.runtime().enter();
-        self.plan
-            .execute(self.session.task_ctx())
+        plan.execute(self.session.task_ctx())
+            .map_err(QueryExecutionError::from)
+    }
+
+    /// Drain one pre-stage, whose tasks write the CTE's runs and report
+    /// them, and commit the runs once every task's report arrived: its
+    /// coordinator channels close when its stream drops.
+    fn run_pre_stage(
+        &self,
+        runtime: &ParallelRuntime,
+        pre_stage: &RunPreStage,
+    ) -> Result<(), QueryExecutionError> {
+        let mut stream = self.start(runtime, &pre_stage.stage.plan)?;
+        let mut summaries = Vec::new();
+        while let Some(batch) = self.next_batch(runtime, &mut stream)? {
+            summaries.push(batch);
+        }
+        drop(stream);
+        if let Some(metrics) = &pre_stage.metrics {
+            self.collect_metrics(runtime, metrics)?;
+        }
+        self.ctes
+            .commit(pre_stage.stage.cte, &summaries)
             .map_err(QueryExecutionError::from)
     }
 
@@ -362,17 +441,15 @@ impl ParallelRun {
         }
     }
 
-    /// Waits until every worker reported its task metrics.
+    /// Waits until every worker reported its task metrics of one plan.
     ///
     /// `wait_for_metrics` has no failure exit: a failed worker never reports, so
     /// the wait is always raced against the run watch.
     fn collect_metrics(
         &self,
         runtime: &ParallelRuntime,
+        metrics: &ParallelMetrics,
     ) -> Result<(), QueryExecutionError> {
-        let Some(metrics) = &self.metrics else {
-            return Ok(());
-        };
         let transport = match &self.lifecycle {
             ParallelRunLifecycle::Running { transport, .. } => transport,
             ParallelRunLifecycle::Finished => {
@@ -434,7 +511,10 @@ impl ParallelRun {
         if matches!(self.lifecycle, ParallelRunLifecycle::Finished) {
             return Ok(());
         }
-        let metrics = self.collect_metrics(runtime);
+        let metrics = self
+            .metrics
+            .as_ref()
+            .map_or(Ok(()), |metrics| self.collect_metrics(runtime, metrics));
         let display = if metrics.is_ok() {
             self.build_display_plan(runtime)
         } else {
@@ -474,6 +554,12 @@ impl Drop for ParallelRun {
         drop(transport);
         workers.abandon();
     }
+}
+
+/// A CTE pre-stage of one run, with the reports its tasks send.
+struct RunPreStage {
+    stage: CtePreStage,
+    metrics: Option<ParallelMetrics>,
 }
 
 /// One outcome of a `select` against the run watch.

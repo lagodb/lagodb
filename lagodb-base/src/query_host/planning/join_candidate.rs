@@ -38,10 +38,36 @@ impl JoinCandidate {
         if QueryOffloadMode::current() == QueryOffloadMode::Off {
             return None;
         }
-        // Uncorrelated nested scopes are imported into the outer relation tree,
-        // so their standard paths must remain visible. A correlated/LATERAL
-        // scope cannot be lifted; it instead owns this serial Join CustomPath
-        // and rebinds PARAM_EXEC values on each relevant PostgreSQL rescan.
+        // A nested scope the outer relation tree may import keeps its
+        // standard paths: the outer tree rebuilds it from its JoinPaths
+        // (`SelectedJoinPath`), and a Force-cost CustomPath here would make
+        // add_path() discard the last reconstructible one. That is every
+        // uncorrelated scope, and every correlated scope of the shape the
+        // outer tree lifts as a SubPlan (`supports_lifted_subquery`). A
+        // correlated scope of any other shape, such as one under LIMIT or
+        // OFFSET, owns this serial Join CustomPath and rebinds PARAM_EXEC
+        // values on each relevant PostgreSQL rescan. The shape does not tell a
+        // LATERAL subquery from a SubLink's, and the outer tree imports no
+        // LATERAL subquery, so one PostgreSQL did not pull up for another
+        // reason (a volatile target, say) also stays PostgreSQL's.
+        //
+        // TODO(residual-decorrelation): a scope that owns this CustomPath
+        // runs once per outer row PostgreSQL's Nested Loop or SubPlan drives,
+        // and each changed value prepares the engine plan again
+        // (TODO(parameterized-rescan) in `prepared_execution.rs`). DataFusion
+        // has no such loop: its optimizer turns correlated subqueries and
+        // LATERAL joins into joins (`decorrelate_predicate_subquery`,
+        // `scalar_subquery_to_join`, `decorrelate_lateral_join`), which run
+        // once. Lift these shapes into the outer tree the same way:
+        // - `OFFSET 0`, which only fences PostgreSQL's pull-up, as no offset;
+        // - a LATERAL subquery without LIMIT, as a join;
+        // - a correlated `LIMIT k`, as a row number over the correlation
+        //   keys, in the scope's ORDER BY, at most `k`;
+        // - a correlation PostgreSQL derived into a nested grouped subquery
+        //   (`g.key = $n`), as the join condition it came from.
+        // Keep the per-row path for a shape none of these covers; auto mode
+        // prices it per loop already.
+        //
         // A level's plan_params is empty before one of its subqueries is
         // planned, collects the references to that level from the subquery
         // and its descendants while it is planned (assign_param_for_var), and
@@ -50,7 +76,10 @@ impl JoinCandidate {
         // this scope or a scope nested in it reads PARAM_EXEC values the
         // parent sets for this scope.
         let parent = unsafe { (*root).parent_root };
-        if !parent.is_null() && unsafe { (*parent).plan_params }.is_null() {
+        if !parent.is_null()
+            && (unsafe { (*parent).plan_params }.is_null()
+                || unsafe { QueryShape::of_level(&*root) }.supports_lifted_subquery())
+        {
             return None;
         }
         let join_type = match join_type {
@@ -65,7 +94,6 @@ impl JoinCandidate {
             _ => return None,
         };
         let planner = unsafe { &*root };
-        let parse = unsafe { &*planner.parse };
         let relation = unsafe { &*join_rel };
         if !unsafe { Self::covers_complete_query(planner, relation) }
             || !unsafe {
@@ -86,7 +114,7 @@ impl JoinCandidate {
             }?;
             (parameter_info, unsafe { (*parameter_info).ppi_rows })
         };
-        if !QueryShape::new(parse).supports_join()
+        if !unsafe { QueryShape::of_level(planner) }.supports_relation_root()
             // Publish one path for the complete relation subtree. Installing
             // Force-cost paths on intermediate JOINRELs can make add_path()
             // discard the standard child JoinPaths needed for recursive
@@ -94,9 +122,7 @@ impl JoinCandidate {
             // complete parameterized LATERAL subtree: its own relids plus its
             // mandatory outer relids must cover the query exactly.
             || !unsafe {
-                SingleRelationCandidate::expression_list_is_safe(
-                    root,
-                    (*(*join_rel).reltarget).exprs,
+                SingleRelationCandidate::expression_list_is_safe((*(*join_rel).reltarget).exprs,
                 )
             }
         {
@@ -133,7 +159,7 @@ impl JoinCandidate {
         }) else {
             return Ok(());
         };
-        let mut builder =
+        let builder =
             RelationPlanBuilder::new(self.root, self.path_target, relation_tree);
         let Some(planned) = (unsafe { builder.build() }) else {
             return Ok(());

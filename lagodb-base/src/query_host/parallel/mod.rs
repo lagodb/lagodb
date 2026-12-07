@@ -113,10 +113,13 @@ impl ParallelExecutionHost for PgParallelHost {
         &self,
         workers: u32,
         region_bytes: usize,
+        shared_files: bool,
     ) -> Result<Option<Box<dyn ParallelWorkers>>, PgReportError> {
-        PgParallelWorkers::launch(workers, region_bytes).map(|workers| {
-            workers.map(|workers| Box::new(workers) as Box<dyn ParallelWorkers>)
-        })
+        PgParallelWorkers::launch(workers, region_bytes, shared_files).map(
+            |workers| {
+                workers.map(|workers| Box::new(workers) as Box<dyn ParallelWorkers>)
+            },
+        )
     }
 
     fn receiver_token(&self) -> u64 {
@@ -212,6 +215,10 @@ impl ParallelExecutionHost for PgParallelHost {
 impl ParallelWorkerHost for PgParallelHost {
     fn region(&self) -> NonNull<c_void> {
         self.worker().region
+    }
+
+    fn shared_files(&self) -> Option<NonNull<pg_sys::SharedFileSet>> {
+        self.worker().shared_files
     }
 
     fn region_bytes(&self) -> usize {

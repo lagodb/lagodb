@@ -28,8 +28,7 @@ use lagodb_query::plan::{
 use pgrx::pg_sys;
 
 use super::super::{RelationNode, RelationTreePlanner};
-use super::correlation::ScopeCorrelation;
-use crate::query_host::planning::aggregate_block::AggregateBlockBuilder;
+use crate::query_host::planning::aggregate_stage::AggregateStageBuilder;
 use crate::query_host::planning::expression::{
     ExpressionScope, OutputCatalog, PredicateDomain,
 };
@@ -133,40 +132,20 @@ impl RelationTreePlanner {
             subplan,
             inner_root,
         } = lifted;
-        let parameters = unsafe { (*subplan).parParam };
-        // PostgreSQL re-executes the subquery per outer row, while the join
-        // evaluates it once for every outer row of a group; like its sublink
-        // pull-up (`convert_EXISTS_sublink_to_join`), decline volatile
-        // subqueries. The walker descends the whole Query.
-        if parameters.is_null()
-            || !unsafe { (*subplan).testexpr.is_null() }
-            || !QueryShape::new(unsafe { &*(*inner_root).parse })
+        if !unsafe { (*subplan).testexpr.is_null() }
+            || !unsafe { QueryShape::of_level(&*inner_root) }
                 .supports_scalar_aggregate_subquery()
-            || unsafe {
-                pg_sys::contain_volatile_functions((*inner_root).parse.cast())
-            }
         {
             return None;
         }
         let target = unsafe { Self::scalar_target(inner_root) }?;
-        let input = unsafe {
-            self.build_scope_subtree(
-                inner_root,
-                Some(ScopeCorrelation::new(outer_root, subplan)),
-                false,
-            )
+        let (input, completed) = unsafe {
+            self.build_decorrelated_subquery(outer_root, &left, subplan, inner_root)
         }?;
-        let completed = self.finish_correlations(inner_root)?;
         let correlations = completed.correlations();
-        if correlations
-            .iter()
-            .any(|correlation| !left.emits_value(correlation.outer))
-        {
-            return None;
-        }
 
         let first_output = self.next_output;
-        let mut block = AggregateBlockBuilder::new(
+        let mut stage = AggregateStageBuilder::new(
             inner_root,
             &mut self.expressions,
             first_output,
@@ -174,7 +153,7 @@ impl RelationTreePlanner {
         let mut keys = Vec::with_capacity(correlations.len());
         for correlation in correlations {
             let opno = correlation.comparison.opno;
-            let output = match block.group_output(correlation.inner) {
+            let output = match stage.group_output(correlation.inner) {
                 Some(output) => output,
                 None => {
                     let hashable = unsafe {
@@ -183,10 +162,10 @@ impl RelationTreePlanner {
                             pg_sys::exprType(correlation.inner.cast()),
                         )
                     };
-                    unsafe { block.add_group(correlation.inner, opno, hashable) }?
+                    unsafe { stage.add_group(correlation.inner, opno, hashable) }?
                 }
             };
-            let value_type = block.group(output)?.result_type();
+            let value_type = stage.group(output)?.result_type();
             keys.push(
                 JoinKey::try_new(
                     correlation.outer,
@@ -208,25 +187,24 @@ impl RelationTreePlanner {
             if unsafe { (*reference).type_ } != pg_sys::NodeTag::T_Aggref {
                 return None;
             }
-            unsafe { block.aggregate_output(reference) }?;
+            unsafe { stage.aggregate_output(reference) }?;
         }
-        let value = unsafe { block.lower_over_outputs(target.cast(), None) }?;
-        if !Self::is_null_on_empty(&value, &block) {
+        let value = unsafe { stage.lower_over_outputs(target.cast(), None) }?;
+        if !Self::is_null_on_empty(&value, &stage) {
             return None;
         }
         let aggregate_rows = unsafe {
             completed.with_decorrelated_rows(|| {
-                block.estimate_groups(input.estimated_rows())
+                stage.estimate_groups(input.estimated_rows())
             })
         };
-        let (groups, aggregates) = block.into_parts();
-        self.next_output = first_output + groups.len() + aggregates.len();
+        self.next_output = first_output + stage.output_count();
+        let parts = stage.into_parts()?;
         for key in &keys {
             self.expressions.record_join_key(*key).ok()?;
         }
 
-        let aggregate =
-            RelationNode::aggregate(input, groups, aggregates, aggregate_rows);
+        let aggregate = RelationNode::aggregate(input, parts, aggregate_rows);
         let catalog = ScalarSubqueryCatalog { subplan, value };
         let predicate = unsafe {
             self.expressions.lower(
@@ -251,7 +229,7 @@ impl RelationTreePlanner {
                 keys,
                 on_filters: Vec::new(),
                 null_aware: false,
-                mark_filter: None,
+                mark: None,
                 estimated_key_rows: outer_rows,
                 estimated_rows: outer_rows,
             }),
@@ -261,17 +239,13 @@ impl RelationTreePlanner {
     }
 
     /// The subquery's one output expression.
-    unsafe fn scalar_target(
+    pub(in crate::query_host::planning::relation_tree) unsafe fn scalar_target(
         inner_root: *mut pg_sys::PlannerInfo,
     ) -> Option<*mut pg_sys::Expr> {
-        let target_list = unsafe { (*(*inner_root).parse).targetList };
-        let mut targets = (0..unsafe { pg_sys::list_length(target_list) })
-            .map(|index| unsafe {
-                pg_sys::list_nth(target_list, index).cast::<pg_sys::TargetEntry>()
-            })
-            .filter(|&target| unsafe { !(*target).resjunk });
-        let target = targets.next()?;
-        targets.next().is_none().then(|| unsafe { (*target).expr })
+        let mut targets =
+            unsafe { Self::output_targets((*(*inner_root).parse).targetList) };
+        let (_, target) = targets.next()?;
+        targets.next().is_none().then_some(target)
     }
 
     /// Whether `value` is NULL whenever the aggregate reads no row: an
@@ -280,19 +254,19 @@ impl RelationTreePlanner {
     /// aggregate.
     fn is_null_on_empty(
         value: &ExecutionExpr,
-        block: &AggregateBlockBuilder<'_>,
+        stage: &AggregateStageBuilder<'_>,
     ) -> bool {
         match value {
             ExecutionExpr::Output(output)
-            | ExecutionExpr::DecimalOutput { output, .. } => block
+            | ExecutionExpr::DecimalOutput { output, .. } => stage
                 .aggregate(*output)
                 .is_some_and(AggCall::is_null_on_empty),
             ExecutionExpr::DecimalArithmetic { left, right, .. } => {
                 let constant = |operand: &ExecutionExpr| {
                     matches!(operand, ExecutionExpr::DecimalValue { .. })
                 };
-                (Self::is_null_on_empty(left, block) && constant(right))
-                    || (constant(left) && Self::is_null_on_empty(right, block))
+                (Self::is_null_on_empty(left, stage) && constant(right))
+                    || (constant(left) && Self::is_null_on_empty(right, stage))
             }
             _ => false,
         }

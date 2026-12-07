@@ -2,15 +2,13 @@
 
 use std::ffi::c_void;
 
-mod aggregate_block;
-mod aggregate_candidate;
-mod aggregate_output;
-mod aggregate_plan;
+mod aggregate_stage;
 mod candidate;
-mod distinct_plan;
+mod derived_relation_candidate;
 mod expression;
 mod join_candidate;
 mod materialize;
+mod parallel_safety;
 mod path_installation;
 mod path_private;
 mod planned_query;
@@ -21,7 +19,10 @@ mod relation_plan;
 mod relation_tree;
 mod subplan_candidate;
 mod table_scan_filter;
+mod upper_candidate;
+mod upper_catalog;
 mod upper_plan;
+mod window_stage;
 
 use pgrx::pg_sys;
 
@@ -35,12 +36,19 @@ pub(super) unsafe fn set_rel_pathlist(
     rti: pg_sys::Index,
     rte: *mut pg_sys::RangeTblEntry,
 ) -> Result<(), QueryHostError> {
-    let Some(candidate) = (unsafe {
+    if let Some(candidate) = unsafe {
         subplan_candidate::SubPlanCandidate::inspect(root, relation, rti, rte)
-    }) else {
-        return Ok(());
-    };
-    unsafe { candidate.plan() }
+    } {
+        return unsafe { candidate.plan() };
+    }
+    if let Some(candidate) = unsafe {
+        derived_relation_candidate::DerivedRelationCandidate::inspect(
+            root, relation, rte,
+        )
+    } {
+        return unsafe { candidate.plan() };
+    }
+    Ok(())
 }
 
 pub(super) unsafe fn set_join_pathlist(
@@ -64,20 +72,11 @@ pub(super) unsafe fn set_join_pathlist(
 pub(super) unsafe fn create_upper_paths(
     root: *mut pg_sys::PlannerInfo,
     stage: pg_sys::UpperRelationKind::Type,
-    input_rel: *mut pg_sys::RelOptInfo,
+    _input_rel: *mut pg_sys::RelOptInfo,
     output_rel: *mut pg_sys::RelOptInfo,
     extra: *mut c_void,
 ) -> Result<(), QueryHostError> {
-    if unsafe {
-        aggregate_candidate::AggregateCandidate::install(
-            root, stage, input_rel, output_rel,
-        )
-    }? {
-        return Ok(());
-    }
-    if unsafe {
-        distinct_plan::DistinctCandidate::install(root, stage, input_rel, output_rel)
-    }? {
+    if unsafe { upper_candidate::UpperCandidate::install(root, stage, output_rel) }? {
         return Ok(());
     }
     let _ = unsafe {

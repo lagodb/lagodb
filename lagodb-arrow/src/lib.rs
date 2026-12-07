@@ -39,6 +39,7 @@ pub use read::{
     ArrowColumnDecoder, BoundBatch, BoundColumn, PgDatumArrayReader, ReadBinding,
     ReadColumnBinding, ReadRepresentation,
 };
+pub use temporal::is_pg_finite_date;
 pub use write::{
     DatumWriteBuffer, PgDatumArrayBuilder, SlotWriteBuffer, SlotWriteColumnBinding,
     WriteBinding, WriteRepresentation,

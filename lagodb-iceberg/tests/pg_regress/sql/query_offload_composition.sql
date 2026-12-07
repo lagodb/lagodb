@@ -528,8 +528,8 @@ FROM query_offload_comp_left
 ORDER BY measure NULLS LAST, id
 LIMIT 3;
 
--- An unsupported non-equi join must reject the complete aggregate
--- composition instead of installing a partial query-offload fragment.
+-- A non-equi join and its aggregate offload as one fragment, the join
+-- comparing every pair of rows, never as a partial query-offload fragment.
 SET lagodb.query_offload_mode = 'force';
 EXPLAIN (COSTS OFF)
 SELECT count(*)

@@ -80,8 +80,11 @@ impl DataFusionExpressionCompiler<'_> {
         ))
     }
 
-    /// Arrow's integer-to-decimal cast is exact for the integer's own digits.
-    pub(super) fn integer_to_decimal(
+    /// Cast a value to the fixed type `result_type`: an integer to its exact
+    /// image, which Arrow's cast is for the integer's own digits, or a fixed
+    /// decimal rounded half away from zero to the type's scale, raising when
+    /// the result exceeds its precision.
+    pub(super) fn decimal_cast(
         &self,
         value: &ExecutionExpr,
         result_type: FixedDecimalType,
