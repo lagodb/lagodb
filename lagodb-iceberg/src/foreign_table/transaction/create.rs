@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use iceberg_lite::table::Table;
 use iceberg_lite::{NamespaceIdent, TableCreation};
+use lagodb_core::transaction::current_nest_level;
 use pgrx::pg_sys;
 
 use super::state::{ForeignTableState, StagedCreateDisposition};
@@ -114,7 +115,7 @@ impl ForeignTransaction {
         creation: TableCreation,
     ) -> Result<Table, IcebergFdwError> {
         let tracker = Self::current();
-        let level = unsafe { pg_sys::GetCurrentTransactionNestLevel() };
+        let level = current_nest_level();
         {
             let inner = tracker.inner.borrow();
             Self::validate_catalog(&inner, session)?;
@@ -162,7 +163,7 @@ impl ForeignTransaction {
             let Some(tracker) = tracker else {
                 return Ok(false);
             };
-            let level = unsafe { pg_sys::GetCurrentTransactionNestLevel() };
+            let level = current_nest_level();
             let mut inner = tracker.inner.borrow_mut();
             for catalog in inner.catalogs.values_mut() {
                 for state in catalog.tables.values_mut() {

@@ -5,6 +5,7 @@ mod config;
 mod create_command;
 pub mod error;
 pub mod foreign_table;
+pub(crate) mod isolation;
 mod managed_table;
 pub(crate) mod predicate;
 mod query_offload;

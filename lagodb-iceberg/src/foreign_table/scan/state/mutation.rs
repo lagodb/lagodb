@@ -5,20 +5,20 @@ use lagodb_core::fdw::{ForeignScanError, ScanSlotWriter};
 use super::super::ForeignMutationScan;
 use super::super::cursor::ForeignMutationCursor;
 use crate::scan::{PreparedScan, ReaderPredicate};
-use crate::write::RelationRowRegistry;
+use crate::write::RelationMutationRegistry;
 
 /// Begun target scan whose tasks are planned. BeginForeignModify reads its
 /// context before Start opens the cursor with the first dynamic predicates.
 pub(super) struct PreparedMutationScan {
     prepared: PreparedScan,
-    registry: RelationRowRegistry,
+    registry: RelationMutationRegistry,
     context: ForeignMutationScan,
 }
 
 impl PreparedMutationScan {
     pub(super) fn new(
         prepared: PreparedScan,
-        registry: RelationRowRegistry,
+        registry: RelationMutationRegistry,
         context: ForeignMutationScan,
     ) -> Self {
         Self {
@@ -54,7 +54,7 @@ impl PreparedMutationScan {
     }
 }
 
-/// Started target scan producing rows with their Iceberg row identity.
+/// Started target scan producing rows with their synthetic TIDs.
 pub(super) struct MutationTargetScan {
     cursor: ForeignMutationCursor,
     prepared: PreparedScan,

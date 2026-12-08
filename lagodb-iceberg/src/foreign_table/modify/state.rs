@@ -3,14 +3,16 @@
 use iceberg_lite::expr::Predicate;
 use iceberg_lite::spec::FormatVersion;
 use iceberg_lite::table::Table;
-use iceberg_lite::transaction::{RowDeltaValidation, RowLevelCommand};
+use iceberg_lite::transaction::{
+    IsolationLevel, RowDeltaValidation, RowLevelCommand,
+};
+use iceberg_lite::writer::file_writer::ParquetWriterBuilder;
 use lagodb_core::fdw::{
     ForeignInsertBatch, ForeignModifyError, ForeignModifyOperation,
     ForeignModifyOutcome, ForeignModifyState, ForeignRowIdentity, ModifyPlanSlot,
     ModifySlot,
 };
-use lagodb_core::handles::ItemPointer;
-use parquet::file::properties::WriterProperties;
+use lagodb_core::transaction::current_nest_level;
 use pgrx::pg_sys;
 
 use super::super::catalog::RemoteTableKey;
@@ -19,21 +21,37 @@ use super::super::schema::ForeignSchemaBinding;
 use super::super::transaction::ForeignTransaction;
 use crate::config::mutation_buffer_flush_bytes;
 use crate::error::IcebergError;
+use crate::isolation::PgTransactionIsolation;
 use crate::schema::{IcebergTableKind, RelationLayout};
 use crate::write::{
-    DataFileSink, IcebergRowIdentity, MutationSinks, PgTransactionIsolation,
-    RowDeleteClaim, RowDeleteState, TxWriteBatch,
+    DataFileSink, DeleteSink, MutationClaim, MutationSession, MutationSinks,
+    SyntheticTid,
 };
 
 pub(crate) struct IcebergFdwModifyState {
     key: RemoteTableKey,
     command_id: pg_sys::CommandId,
     starting_snapshot_id: Option<i64>,
-    validation: Option<(RowLevelCommand, iceberg_lite::transaction::IsolationLevel)>,
-    sinks: MutationSinks,
+    validation: Option<(RowLevelCommand, IsolationLevel)>,
+    session: MutationSession,
 }
 
 impl IcebergFdwModifyState {
+    /// Iceberg v2 Parquet delete-file property overrides not yet parsed by
+    /// `iceberg-lite` / upstream `iceberg-rust`. Reject v2 row-delete writes
+    /// when any of these are set rather than silently writing with
+    /// `write.parquet.*` data-file settings. Remove this guard once upstream
+    /// provides delete-aware Parquet writer properties and `iceberg-lite`
+    /// merges it.
+    const UNSUPPORTED_DELETE_PARQUET_PROPERTIES: [&str; 6] = [
+        "write.delete.parquet.row-group-size-bytes",
+        "write.delete.parquet.page-size-bytes",
+        "write.delete.parquet.page-row-limit",
+        "write.delete.parquet.dict-size-bytes",
+        "write.delete.parquet.compression-codec",
+        "write.delete.parquet.compression-level",
+    ];
+
     pub(crate) fn new(
         key: &RemoteTableKey,
         operation: ForeignModifyOperation,
@@ -42,6 +60,7 @@ impl IcebergFdwModifyState {
         mutation_scan: Option<&ForeignMutationScan>,
         command_id: pg_sys::CommandId,
     ) -> Result<Self, ForeignModifyError> {
+        let nest_level = current_nest_level();
         let writes_rows = matches!(
             operation,
             ForeignModifyOperation::Insert | ForeignModifyOperation::Update
@@ -66,32 +85,50 @@ impl IcebergFdwModifyState {
         if matches!(operation, ForeignModifyOperation::Update) {
             ForeignSchemaBinding::validate_update(table.metadata().current_schema())?;
         }
-        let writer_properties = WriterProperties::builder().build();
-        let rows = writes_rows
-            .then(|| {
-                DataFileSink::new(
-                    IcebergTableKind::Foreign,
-                    table.file_io(),
-                    table.metadata().current_schema(),
-                    layout,
-                    table.metadata(),
-                    &writer_properties,
-                    mutation_buffer_flush_bytes(),
+        let writes_parquet_deletes = writes_deletes
+            && DeleteSink::requires_parquet_writer(table.metadata().format_version());
+        if writes_parquet_deletes {
+            Self::reject_unsupported_delete_parquet_properties(table)?;
+        }
+        let writer_properties = if writes_rows || writes_parquet_deletes {
+            Some(
+                ParquetWriterBuilder::writer_properties(
+                    &table.metadata().table_properties(),
                 )
-            })
-            .transpose()?;
+                .map_err(IcebergError::from)?,
+            )
+        } else {
+            None
+        };
+        let rows = if writes_rows {
+            let writer_properties = writer_properties
+                .as_ref()
+                .expect("row-writing mutation initializes Parquet writer properties");
+            Some(DataFileSink::new(
+                IcebergTableKind::Foreign,
+                table.file_io(),
+                table.metadata().current_schema(),
+                layout,
+                table.metadata(),
+                writer_properties,
+                mutation_buffer_flush_bytes(),
+            )?)
+        } else {
+            None
+        };
         let deletes = if writes_deletes {
-            let registry = ForeignTransaction::row_registry(key)?;
+            let registry = ForeignTransaction::mutation_registry(key)?;
             let scan = mutation_scan
                 .as_ref()
                 .expect("delete-producing operation retains its scan");
-            Some(RowDeleteState::new(
-                table.metadata().format_version(),
+            Some(DeleteSink::new(
                 table.file_io(),
                 table.metadata(),
-                &writer_properties,
+                writer_properties,
                 registry,
-                scan.tasks(),
+                command_id,
+                nest_level,
+                scan.task_inventory(),
             )?)
         } else {
             None
@@ -124,6 +161,9 @@ impl IcebergFdwModifyState {
                 ))
             }
         };
+        let active_write = ForeignTransaction::begin_active_write(
+            key, table, command_id, nest_level,
+        )?;
         Ok(Self {
             key: key.clone(),
             command_id,
@@ -131,26 +171,33 @@ impl IcebergFdwModifyState {
                 .as_ref()
                 .and_then(|scan| scan.starting_snapshot_id()),
             validation,
-            sinks,
+            session: MutationSession::new(sinks, active_write),
         })
+    }
+
+    fn reject_unsupported_delete_parquet_properties(
+        table: &Table,
+    ) -> Result<(), ForeignModifyError> {
+        let properties = table.metadata().properties();
+        for property in Self::UNSUPPORTED_DELETE_PARQUET_PROPERTIES {
+            if properties.contains_key(property) {
+                return Err(ForeignModifyError::unsupported(format_args!(
+                    "writable Iceberg foreign-table v2 DELETE/UPDATE does not support table property {property:?}",
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn identity(
         plan_slot: &ModifyPlanSlot<'_>,
-    ) -> Result<IcebergRowIdentity, ForeignModifyError> {
+    ) -> Result<SyntheticTid, ForeignModifyError> {
         let ForeignRowIdentity::ItemPointer(pointer) = plan_slot.identity(0)? else {
             return Err(ForeignModifyError::unsupported(
                 "Iceberg foreign modify requires an item-pointer row identity",
             ));
         };
-        Ok(IcebergRowIdentity::decode(&ItemPointer {
-            block_number: pointer.block_number(),
-            offset: pointer.offset(),
-        })?)
-    }
-
-    fn abort(&mut self) {
-        self.sinks.abort();
+        Ok(SyntheticTid::decode_valid(pointer)?)
     }
 }
 
@@ -163,7 +210,9 @@ impl ForeignModifyState for IcebergFdwModifyState {
         &mut self,
         slot: &mut ModifySlot<'_>,
     ) -> Result<ForeignModifyOutcome, ForeignModifyError> {
-        self.sinks.insert(slot.tuple_row())?;
+        let row = slot.tuple_row();
+        // SAFETY: `slot` carries the relation layout bound when this state opened.
+        unsafe { self.session.insert(row)? };
         Ok(ForeignModifyOutcome::Applied)
     }
 
@@ -179,13 +228,13 @@ impl ForeignModifyState for IcebergFdwModifyState {
         slot: &mut ModifySlot<'_>,
         plan_slot: &ModifyPlanSlot<'_>,
     ) -> Result<ForeignModifyOutcome, ForeignModifyError> {
-        let identity = Self::identity(plan_slot)?;
-        match self
-            .sinks
-            .update(identity, slot.tuple_row(), self.command_id)?
-        {
-            RowDeleteClaim::FirstTouch => Ok(ForeignModifyOutcome::Applied),
-            RowDeleteClaim::PreviouslyModified {
+        let tid = Self::identity(plan_slot)?;
+        let row = slot.tuple_row();
+        // SAFETY: `slot` carries the relation layout bound when this state opened.
+        let claim = unsafe { self.session.update(tid, row)? };
+        match claim {
+            MutationClaim::FirstTouch => Ok(ForeignModifyOutcome::Applied),
+            MutationClaim::PreviouslyModified {
                 modifying_command_id,
             } => Ok(ForeignModifyOutcome::SelfModified {
                 modifying_command_id,
@@ -198,10 +247,10 @@ impl ForeignModifyState for IcebergFdwModifyState {
         _returned_slot: Option<&mut ModifySlot<'_>>,
         plan_slot: &ModifyPlanSlot<'_>,
     ) -> Result<ForeignModifyOutcome, ForeignModifyError> {
-        let identity = Self::identity(plan_slot)?;
-        match self.sinks.delete(identity, self.command_id)? {
-            RowDeleteClaim::FirstTouch => Ok(ForeignModifyOutcome::Applied),
-            RowDeleteClaim::PreviouslyModified {
+        let tid = Self::identity(plan_slot)?;
+        match self.session.delete(tid)? {
+            MutationClaim::FirstTouch => Ok(ForeignModifyOutcome::Applied),
+            MutationClaim::PreviouslyModified {
                 modifying_command_id,
             } => Ok(ForeignModifyOutcome::SelfModified {
                 modifying_command_id,
@@ -210,35 +259,31 @@ impl ForeignModifyState for IcebergFdwModifyState {
     }
 
     fn finish(&mut self) -> Result<(), ForeignModifyError> {
-        // Iceberg foreign tables intentionally do not support AFTER triggers
-        // (ROW or STATEMENT). PostgreSQL calls EndForeignModify/EndForeignInsert
-        // after queued AFTER events, so publishing here cannot make these writes
-        // visible to queries executed by those triggers. Keep file finalization
-        // and transaction-local staging at this boundary; supporting AFTER
-        // triggers is not currently planned for this provider.
-        // TODO(iceberg-fdw-after-triggers): reject their creation in the foreign
-        // DDL layer. That guard is not implemented yet, so this support policy
-        // is not currently enforced. Managed-table trigger support is separate.
-        let referenced_files = self.sinks.referenced_data_files()?;
-        let data_files = self.sinks.finish_data_files()?;
-        let delete_files = self.sinks.finish_position_deletes()?;
-        let has_delta = !data_files.is_empty() || !delete_files.is_empty();
+        // PostgreSQL invokes EndForeignModify / EndForeignInsert after queued
+        // AFTER triggers run. Keep file finalization and transaction-local
+        // staging at this boundary: AFTER triggers that inspect only NEW/OLD or
+        // query other tables work normally, while any nested MVCC read of this
+        // target table generation before `stage_write` completes is rejected at
+        // the read-view admission boundary because the session's active write
+        // guard remains registered and dirty until `session.complete()` runs.
+        let output = self.session.finish()?;
+        let has_delta = output.has_delta();
         let validation = self.validation.take().filter(|_| has_delta).map(
             |(command, isolation)| {
                 RowDeltaValidation::new(command, Predicate::AlwaysTrue, isolation)
                     .with_starting_snapshot_id(self.starting_snapshot_id)
-                    .with_referenced_data_files(referenced_files)
+                    .with_referenced_data_files(output.referenced_data_files())
             },
         );
-        let batch =
-            TxWriteBatch::new(self.command_id, data_files, delete_files, validation)?;
-        ForeignTransaction::stage_batch(&self.key, batch)?;
+        let write = output.into_staged_write(self.command_id, validation)?;
+        ForeignTransaction::stage_write(&self.key, write)?;
+        self.session.complete();
         Ok(())
     }
 }
 
 impl Drop for IcebergFdwModifyState {
     fn drop(&mut self) {
-        self.abort();
+        self.session.abort();
     }
 }

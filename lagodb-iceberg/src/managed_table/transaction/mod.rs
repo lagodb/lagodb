@@ -37,8 +37,6 @@ mod commit;
 mod loaded_metadata;
 mod read;
 mod state;
-#[cfg(test)]
-mod tests;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -47,7 +45,10 @@ use std::rc::Rc;
 use iceberg_lite::io::FileIO;
 use iceberg_lite::transaction::PreparedSchemaUpdate;
 use lagodb_core::diag::PgReportError;
-use lagodb_core::transaction::{self, TransactionResource, TransactionResult};
+use lagodb_core::transaction::{
+    self, TransactionResource, TransactionResult, current_command_id,
+    current_nest_level,
+};
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
@@ -58,14 +59,14 @@ use crate::managed_table::maintenance::{
 };
 use crate::managed_table::{ManagedResult, ManagedTableError};
 use crate::write::{
-    ExclusiveTransactionAction, PreparedTablePropertyUpdate, RelationRowRegistry,
-    TableTransactionState, TxTableActionLog as SharedActionLog, TxWriteBatch,
+    ActiveWriteGuard, ExclusiveTransactionAction, RelationMutationRegistry,
+    StagedWrite, TableActionLog, TablePropertyUpdate, TableTransactionState,
 };
 
 pub use self::loaded_metadata::LoadedTableMetadata;
 pub(crate) use self::loaded_metadata::LoadedTableRead;
 
-type ManagedTableActionLog = SharedActionLog<PreparedVacuum, String>;
+type ManagedTableActionLog = TableActionLog<PreparedVacuum, String>;
 type ManagedTableTransaction = TableTransactionState<PreparedVacuum, String>;
 
 use read::CommittedMetadata;
@@ -166,15 +167,15 @@ impl ManagedTransaction {
         self.inner.borrow_mut().table_mut(relid);
     }
 
-    /// Publish one fully constructed relation-local write batch atomically.
-    pub(crate) fn stage_batch(
+    /// Publish one fully constructed relation-local staged write atomically.
+    pub(crate) fn stage_write(
         &self,
         relid: pg_sys::Oid,
-        batch: TxWriteBatch,
+        write: StagedWrite,
         file_io: &FileIO,
     ) -> ManagedResult<()> {
         self.stage_table_mutation(relid, file_io, |state, nest_level| {
-            state.record_batch(nest_level, batch)
+            state.stage_write(nest_level, write)
         })
     }
 
@@ -197,19 +198,19 @@ impl ManagedTransaction {
         file_io: &FileIO,
     ) -> ManagedResult<()> {
         self.stage_table_mutation(relid, file_io, |state, nest_level| {
-            state.record_schema_update(nest_level, update)
+            state.stage_schema_update(nest_level, update)
         })
     }
 
     /// DDL path: stage a fully resolved Iceberg table-property replacement.
-    pub(crate) fn stage_table_property_update(
+    pub(crate) fn stage_property_update(
         &self,
         relid: pg_sys::Oid,
-        update: PreparedTablePropertyUpdate,
+        update: TablePropertyUpdate,
         file_io: &FileIO,
     ) -> ManagedResult<()> {
         self.stage_table_mutation(relid, file_io, |state, nest_level| {
-            state.record_table_property_update(nest_level, update)
+            state.stage_property_update(nest_level, update)
         })
     }
 
@@ -227,7 +228,7 @@ impl ManagedTransaction {
             return Err(vacuum.conflict_error());
         }
         self.stage_table_mutation(relid, file_io, |state, nest_level| {
-            state.record_exclusive_action(nest_level, vacuum)
+            state.stage_exclusive_action(nest_level, vacuum)
         })
     }
 
@@ -265,8 +266,9 @@ impl ManagedTransaction {
         let expected_metadata_location = IcebergMetadata::get(relid)?
             .metadata_location
             .ok_or(ManagedTableError::MetadataLocationNull)?;
+        let command_id = current_command_id(true);
         self.stage_table_mutation(relid, file_io, |state, nest_level| {
-            state.record_truncate(nest_level, expected_metadata_location)
+            state.stage_truncate(nest_level, command_id, expected_metadata_location)
         })
     }
 
@@ -277,7 +279,7 @@ impl ManagedTransaction {
         let tracker = Self::current();
         let nest_level = current_nest_level();
         let mut inner = tracker.inner.borrow_mut();
-        inner.table_mut(relid).transaction.record_drop(nest_level)
+        inner.table_mut(relid).transaction.stage_drop(nest_level)
     }
 
     fn stage_table_mutation<F>(
@@ -298,18 +300,41 @@ impl ManagedTransaction {
         mutation(&mut state.transaction, nest_level)
     }
 
-    /// Return the transaction-scoped physical-row registry for one relation.
+    /// Return the transaction-scoped mutation registry for one relation.
     ///
     /// The clone is a single-backend `Rc` handle. Callers retain it across row
     /// callbacks so the hot path does not re-enter the relation HashMap.
-    pub(crate) fn row_registry(
+    pub(crate) fn mutation_registry(
         &self,
         relid: pg_sys::Oid,
-    ) -> ManagedResult<RelationRowRegistry> {
+    ) -> ManagedResult<RelationMutationRegistry> {
         let mut inner = self.inner.try_borrow_mut().map_err(|_| {
             IcebergError::InvariantViolated("managed transaction is already borrowed")
         })?;
-        Ok(inner.table_mut(relid).row_registry.clone())
+        Ok(inner.table_mut(relid).mutation_registry.clone())
+    }
+
+    /// Register an active modify or COPY session on the relation's current
+    /// storage generation.
+    pub(crate) fn begin_active_write(
+        &self,
+        relid: pg_sys::Oid,
+        command_id: pg_sys::CommandId,
+        nest_level: i32,
+    ) -> ManagedResult<ActiveWriteGuard> {
+        let inner = self.inner.try_borrow().map_err(|_| {
+            IcebergError::InvariantViolated(
+                "managed transaction is already mutably borrowed",
+            )
+        })?;
+        let state =
+            inner
+                .tables
+                .get(&relid)
+                .ok_or(IcebergError::InvariantViolated(
+                    "managed table was not enrolled before starting a modify session",
+                ))?;
+        Ok(state.transaction.begin_active_write(command_id, nest_level))
     }
 
     /// Detach one table's immutable commit input before any metadata I/O.
@@ -443,12 +468,4 @@ impl TransactionResource for ManagedTransaction {
         // are removed from the resource list).
         self.rollback_to_level(current_nest_level);
     }
-}
-
-// =============================================================================
-// Helpers
-// =============================================================================
-
-fn current_nest_level() -> i32 {
-    unsafe { pg_sys::GetCurrentTransactionNestLevel() }
 }

@@ -8,6 +8,7 @@ use iceberg_lite::table::Table;
 use lagodb_core::handles::{RelationGuard, SnapshotHandle};
 use pgrx::pg_sys;
 
+use crate::isolation::PgTransactionIsolation;
 use crate::managed_table::ManagedResult;
 use crate::managed_table::catalog::bridge::IcebergTableId;
 use crate::managed_table::catalog::local_storage::LocalTableRoot;
@@ -16,7 +17,6 @@ use crate::managed_table::transaction::{
     LoadedTableMetadata, LoadedTableRead, ManagedTransaction,
 };
 use crate::scan::IcebergReadSnapshot;
-use crate::write::PgTransactionIsolation;
 
 /// Managed-table metadata and transaction delta visible to one read operation.
 ///
@@ -37,9 +37,9 @@ impl ManagedTableReadView {
 
     /// Bind an executor read to the metadata row visible to its PG snapshot.
     /// The delta contains only batches already published at binding time;
-    /// Start and rescan do not attach later batches. Nested reads during an
-    /// unfinished write do not provide heap-equivalent visibility; see the
-    /// catalog README's nested-read scope.
+    /// Start and rescan do not attach later batches. Nested MVCC reads whose
+    /// snapshot CID is newer than an active dirty writer on the same table
+    /// generation are rejected at binding time.
     pub(crate) fn for_snapshot(
         relation_oid: pg_sys::Oid,
         snapshot: &SnapshotHandle<'_>,

@@ -24,7 +24,7 @@ use crate::managed_table::maintenance::{
 };
 use crate::managed_table::{ManagedResult, ManagedTableError};
 use crate::storage::{MetadataMaterializationAttempt, PostCommitFileDeleteBatch};
-use crate::write::TxTableCommitPlan;
+use crate::write::TableCommitPlan;
 
 use super::{ManagedTransaction, TableCommitInput};
 
@@ -36,7 +36,7 @@ struct PublishedAttempt<'a> {
 
 struct TableCommitCoordinator<'a> {
     relid: pg_sys::Oid,
-    plan: TxTableCommitPlan<'a, PreparedVacuum, String>,
+    plan: TableCommitPlan<'a, PreparedVacuum, String>,
     file_io: FileIO,
     /// Schedule published by a non-VACUUM plan; VACUUM derives its own per
     /// attempt from the catalog location it rebased on.
@@ -47,7 +47,7 @@ struct TableCommitCoordinator<'a> {
 impl<'a> TableCommitCoordinator<'a> {
     fn new(
         relid: pg_sys::Oid,
-        plan: TxTableCommitPlan<'a, PreparedVacuum, String>,
+        plan: TableCommitPlan<'a, PreparedVacuum, String>,
         file_io: FileIO,
     ) -> Self {
         let data_schedule = if plan.has_data_change() {

@@ -1,9 +1,4 @@
 //! Foreign DDL admission and credential-query redaction.
-//!
-//! TODO(iceberg-fdw-after-triggers): reject creation of AFTER ROW and AFTER
-//! STATEMENT triggers on tables belonging to this FDW. The publication timing
-//! and intentional support restriction are documented in
-//! `IcebergFdwModifyState::finish`; this DDL restriction is not yet implemented.
 
 mod alter;
 mod create;

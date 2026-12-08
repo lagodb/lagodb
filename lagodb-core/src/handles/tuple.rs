@@ -162,11 +162,17 @@ impl ValidItemPointer {
     #[inline]
     #[must_use]
     pub fn to_pg_sys(self) -> pg_sys::ItemPointerData {
-        ItemPointer {
-            block_number: self.block_number,
-            offset: self.offset.get(),
+        ItemPointer::from(self).to_pg_sys()
+    }
+}
+
+impl From<ValidItemPointer> for ItemPointer {
+    #[inline]
+    fn from(pointer: ValidItemPointer) -> Self {
+        Self {
+            block_number: pointer.block_number(),
+            offset: pointer.offset(),
         }
-        .to_pg_sys()
     }
 }
 

@@ -8,13 +8,14 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::rc::Rc;
 
-use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
 use crate::diag::PgReportError;
 use crate::resource::CommittedCleanup;
 
-use super::{TransactionResource, TransactionResult, register_resource};
+use super::{
+    TransactionResource, TransactionResult, current_nest_level, register_resource,
+};
 
 /// When a transaction-scoped cleanup action should run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +129,7 @@ impl TransactionResource for PendingDeleteResource {
 /// Commit actions transfer ownership at COMMIT and execute at the top-level
 /// ResourceOwner's AFTER_LOCKS phase, without extending relation lock lifetime.
 pub fn register_pending_delete(entry: Box<dyn PendingDelete>) {
-    let nest_level = unsafe { pg_sys::GetCurrentTransactionNestLevel() };
+    let nest_level = current_nest_level();
     let resource = Rc::new(PendingDeleteResource {
         timing: entry.timing(),
         inner: RefCell::new(Some(entry)),

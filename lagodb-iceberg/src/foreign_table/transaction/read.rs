@@ -128,6 +128,7 @@ impl ForeignTransaction {
                 table: key.publication_name(),
             });
         }
+        state.transaction().ensure_readable_at(read_command_id)?;
         let actions = Rc::clone(&state.transaction().actions);
         drop(inner);
         let delta = actions.visible_delta(read_command_id)?;

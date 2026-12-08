@@ -12,7 +12,7 @@ use super::{
 };
 use crate::managed_table::ManagedResult;
 use crate::scan::{PreparedScan, ReaderPredicate};
-use crate::write::PlannedMutationTasks;
+use crate::write::MutationTaskInventory;
 
 /// Prepared read and task inventory for one managed-table mutation scan.
 ///
@@ -21,7 +21,7 @@ use crate::write::PlannedMutationTasks;
 /// metadata after the scan cursor has been opened.
 pub(crate) struct PreparedManagedMutationScan {
     prepared: PreparedScan,
-    tasks: Rc<PlannedMutationTasks>,
+    task_inventory: Rc<MutationTaskInventory>,
     conflict_filter: Predicate,
 }
 
@@ -30,11 +30,12 @@ impl PreparedManagedMutationScan {
         prepared: PreparedScan,
         conflict_filter: Predicate,
     ) -> ManagedResult<Self> {
-        let tasks =
-            Rc::new(PlannedMutationTasks::new(prepared.plan_positioned_tasks()?));
+        let task_inventory = Rc::new(MutationTaskInventory::new(
+            prepared.plan_positioned_tasks()?,
+        ));
         Ok(Self {
             prepared,
-            tasks,
+            task_inventory,
             conflict_filter,
         })
     }
@@ -43,7 +44,7 @@ impl PreparedManagedMutationScan {
         IcebergModifyScanContext::new(
             self.prepared.starting_snapshot_id(),
             self.conflict_filter.clone(),
-            Rc::clone(&self.tasks),
+            Rc::clone(&self.task_inventory),
         )
     }
 
@@ -58,7 +59,7 @@ impl PreparedManagedMutationScan {
     ) -> ManagedResult<ManagedMutationCursor> {
         let batches = self
             .prepared
-            .open_positioned_batches(self.tasks.shared_tasks())?;
+            .open_positioned_batches(self.task_inventory.shared_tasks())?;
         Ok(ManagedMutationCursor::new(batches, binding, table_oid))
     }
 }

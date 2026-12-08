@@ -7,12 +7,15 @@ use std::error::Error as StdError;
 use std::mem;
 use std::rc::Rc;
 
+use iceberg_lite::table::Table;
 use iceberg_lite::transaction::PreparedTransaction;
 use lagodb_core::catalog::{
     ForeignConfigInvalidation, register_foreign_config_invalidation_observer,
 };
 use lagodb_core::diag::{PgReportError, error_source_chain_detail, report_warning};
-use lagodb_core::transaction::{self, TransactionResource, TransactionResult};
+use lagodb_core::transaction::{
+    self, TransactionResource, TransactionResult, current_nest_level,
+};
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
@@ -24,7 +27,9 @@ use super::error::IcebergFdwError;
 use super::source_identity::PlanSourceIdentity;
 use crate::error::{IcebergError, IcebergResult};
 use crate::storage::PostCommitFileDeleteBatch;
-use crate::write::{RelationRowRegistry, TableTransactionState, TxWriteBatch};
+use crate::write::{
+    ActiveWriteGuard, RelationMutationRegistry, StagedWrite, TableTransactionState,
+};
 
 mod catalog_state;
 mod create;
@@ -140,9 +145,9 @@ impl ForeignTransaction {
         Ok(())
     }
 
-    pub(crate) fn row_registry(
+    pub(crate) fn mutation_registry(
         key: &RemoteTableKey,
-    ) -> IcebergResult<RelationRowRegistry> {
+    ) -> IcebergResult<RelationMutationRegistry> {
         let tracker = Self::current();
         let inner = tracker.inner.try_borrow().map_err(|_| {
             IcebergError::InvariantViolated(
@@ -153,18 +158,47 @@ impl ForeignTransaction {
             .catalogs
             .get(key.catalog_identity())
             .and_then(|catalog| catalog.tables.get(key))
-            .map(ForeignTableState::row_registry)
+            .map(ForeignTableState::mutation_registry)
             .ok_or(IcebergError::InvariantViolated(
-                "foreign table was not enrolled before row identity registration",
+                "foreign table was not enrolled before accessing its mutation registry",
             ))
     }
 
-    pub(crate) fn stage_batch(
+    pub(crate) fn begin_active_write(
         key: &RemoteTableKey,
-        batch: TxWriteBatch,
+        table: &Table,
+        command_id: pg_sys::CommandId,
+        nest_level: i32,
+    ) -> IcebergResult<ActiveWriteGuard> {
+        let tracker = Self::current();
+        let inner = tracker.inner.try_borrow().map_err(|_| {
+            IcebergError::InvariantViolated(
+                "foreign transaction tracker is already mutably borrowed",
+            )
+        })?;
+        let state = inner
+            .catalogs
+            .get(key.catalog_identity())
+            .and_then(|catalog| catalog.tables.get(key))
+            .ok_or(IcebergError::InvariantViolated(
+                "foreign table was not enrolled before starting a modify session",
+            ))?;
+        if !state.is_same_generation(table) {
+            return Err(IcebergError::InvariantViolated(
+                "foreign modify session does not match the enrolled table generation",
+            ));
+        }
+        Ok(state
+            .transaction()
+            .begin_active_write(command_id, nest_level))
+    }
+
+    pub(crate) fn stage_write(
+        key: &RemoteTableKey,
+        write: StagedWrite,
     ) -> IcebergResult<()> {
         Self::stage(key, |transaction, level| {
-            transaction.record_batch(level, batch)
+            transaction.stage_write(level, write)
         })
     }
 
@@ -181,7 +215,7 @@ impl ForeignTransaction {
             .ok_or(IcebergError::InvariantViolated(
                 "foreign table mutation was staged before write enrollment",
             ))?;
-        let level = unsafe { pg_sys::GetCurrentTransactionNestLevel() };
+        let level = current_nest_level();
         mutation(state.transaction_mut(), level)
     }
 
@@ -235,6 +269,7 @@ impl ForeignTransaction {
                                 key.clone(),
                                 state.is_staged_create(),
                                 state.iceberg_transaction(),
+                                state.commit_base().file_io().clone(),
                                 state.commit_base().metadata_ref(),
                                 Rc::clone(&state.transaction().actions),
                             )
@@ -264,10 +299,16 @@ impl ForeignTransaction {
         for (_catalog_identity, catalog, mut tables) in groups {
             tables.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             let mut changes = Vec::with_capacity(tables.len());
-            for (key, staged_create, transaction, base_metadata, actions) in tables {
+            for (key, staged_create, transaction, file_io, base_metadata, actions) in
+                tables
+            {
                 let plan = actions.commit_plan()?;
                 let transaction =
                     plan.apply_to_transaction(transaction, &base_metadata)?;
+                PostCommitFileDeleteBatch::register_canceled_files(
+                    file_io,
+                    plan.canceled_created_paths,
+                );
                 match transaction.prepare(catalog.as_catalog())? {
                     PreparedTransaction::Noop(_) => {}
                     PreparedTransaction::Commit(commit) => {

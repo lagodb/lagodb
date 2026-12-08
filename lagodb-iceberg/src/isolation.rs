@@ -1,11 +1,11 @@
-//! PostgreSQL transaction isolation as it applies to Iceberg writes.
+//! PostgreSQL transaction isolation policy for Iceberg reads and writes.
 //!
 //! PostgreSQL transaction isolation and Iceberg row-level write isolation are
 //! separate contracts. The transaction level supplies a minimum requirement,
 //! while the command-specific table property may require stronger validation.
 
 use iceberg_lite::transaction::IsolationLevel;
-use pgrx::pg_sys;
+use lagodb_core::transaction::TransactionIsolation;
 
 use crate::error::{IcebergError, IcebergResult};
 
@@ -17,9 +17,7 @@ pub(crate) enum PgTransactionIsolation {
 
 impl PgTransactionIsolation {
     pub(crate) fn current() -> IcebergResult<Self> {
-        // SAFETY: XactIsoLevel is backend-local transaction state and all AM
-        // and FDW callbacks execute on their owning PostgreSQL backend thread.
-        Self::from_raw(unsafe { pg_sys::XactIsoLevel })
+        Self::from_pg(TransactionIsolation::current())
     }
 
     pub(crate) fn effective_iceberg(
@@ -34,27 +32,20 @@ impl PgTransactionIsolation {
         }
     }
 
-    fn from_raw(value: i32) -> IcebergResult<Self> {
+    fn from_pg(value: TransactionIsolation) -> IcebergResult<Self> {
         match value {
-            value
-                if value == pg_sys::XACT_READ_UNCOMMITTED as i32
-                    || value == pg_sys::XACT_READ_COMMITTED as i32 =>
-            {
-                Ok(Self::ReadCommitted)
-            }
-            value if value == pg_sys::XACT_SERIALIZABLE as i32 => {
+            TransactionIsolation::ReadUncommitted
+            | TransactionIsolation::ReadCommitted => Ok(Self::ReadCommitted),
+            TransactionIsolation::Serializable => {
                 // This strengthens Iceberg conflict validation; it does not
                 // claim PostgreSQL SSI integration for the external system.
                 Ok(Self::Serializable)
             }
-            value if value == pg_sys::XACT_REPEATABLE_READ as i32 => {
+            TransactionIsolation::RepeatableRead => {
                 Err(IcebergError::NotImplemented(
                     "PostgreSQL REPEATABLE READ isolation for Iceberg tables",
                 ))
             }
-            _ => Err(IcebergError::InvariantViolated(
-                "PostgreSQL reported an unknown transaction isolation level",
-            )),
         }
     }
 }
@@ -85,16 +76,21 @@ mod tests {
     #[test]
     fn postgres_isolation_mapping_is_explicit() {
         assert_eq!(
-            PgTransactionIsolation::from_raw(pg_sys::XACT_READ_UNCOMMITTED as i32)
+            PgTransactionIsolation::from_pg(TransactionIsolation::ReadUncommitted)
+                .unwrap(),
+            PgTransactionIsolation::ReadCommitted
+        );
+        assert_eq!(
+            PgTransactionIsolation::from_pg(TransactionIsolation::ReadCommitted)
                 .unwrap(),
             PgTransactionIsolation::ReadCommitted
         );
         assert!(
-            PgTransactionIsolation::from_raw(pg_sys::XACT_REPEATABLE_READ as i32)
+            PgTransactionIsolation::from_pg(TransactionIsolation::RepeatableRead)
                 .is_err()
         );
         assert_eq!(
-            PgTransactionIsolation::from_raw(pg_sys::XACT_SERIALIZABLE as i32)
+            PgTransactionIsolation::from_pg(TransactionIsolation::Serializable)
                 .unwrap(),
             PgTransactionIsolation::Serializable
         );

@@ -1,8 +1,10 @@
 //! Ordered transaction-local Iceberg table actions and commit planning.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use iceberg_lite::overlay::SnapshotDelta;
@@ -10,20 +12,19 @@ use iceberg_lite::spec::{SchemaRef, TableMetadata, TableMetadataRef};
 use iceberg_lite::transaction::{
     ApplyTransactionAction, PreparedSchemaUpdate, Transaction,
 };
-
-use crate::error::{IcebergError, IcebergResult};
-
-use super::PreparedTablePropertyUpdate;
-use super::data_epoch::{TxDataEpoch, TxWriteBatch};
 use pgrx::pg_sys;
+
+use super::TablePropertyUpdate;
+use super::staged_write::{DataEpoch, StagedWrite};
+use crate::error::{IcebergError, IcebergResult};
 
 /// Provider-owned operation that must be exclusive with ordinary Iceberg
 /// mutations in one PostgreSQL transaction.
 ///
 /// The shared tracker controls ordering and savepoint lifetime, while the
 /// provider retains the operation's policy and exact error contract.
-pub(crate) trait ExclusiveTransactionAction: Clone + std::fmt::Debug {
-    /// Provider error returned by recording methods. Shared action-log
+pub(crate) trait ExclusiveTransactionAction: Clone + Debug {
+    /// Provider error returned by staging methods. Shared action-log
     /// failures convert into it unchanged.
     type Error: From<IcebergError>;
 
@@ -41,36 +42,36 @@ impl ExclusiveTransactionAction for Infallible {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct TxTableActionLog<E, G> {
-    actions: Vec<TxTableAction<E, G>>,
+pub(crate) struct TableActionLog<E, G> {
+    actions: Vec<TableAction<E, G>>,
     /// Cached transaction-local file overlay. It depends only on Data,
     /// Truncate, and Drop actions; schema actions are replayed separately onto
     /// the latest committed metadata and do not invalidate this value.
     combined_delta_cache: OnceCell<Option<Arc<SnapshotDelta>>>,
     visible_delta_cache: RefCell<Option<VisibleDelta>>,
-    /// Maximum CID across Data batches and Truncate actions; None means no CIDs.
+    /// Maximum CID across Data writes and Truncate actions; None means no CIDs.
     max_write_command_id_cache: OnceCell<Option<pg_sys::CommandId>>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct TxTableActionLogMarker {
+pub(super) struct TableActionLogMarker {
     action_len: usize,
     current_data_epoch: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
-enum TxTableAction<E, G> {
+enum TableAction<E, G> {
     Schema(PreparedSchemaUpdate),
-    Properties(PreparedTablePropertyUpdate),
-    Data(TxDataEpoch),
-    Truncate(TxTruncateAction<G>),
+    Properties(TablePropertyUpdate),
+    Data(DataEpoch),
+    Truncate(TruncateAction<G>),
     Exclusive(Box<E>),
     Drop,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct TxTruncateAction<G> {
-    pub(crate) guard: G,
+pub(super) struct TruncateAction<G> {
+    pub(super) guard: G,
     command_id: pg_sys::CommandId,
 }
 
@@ -80,30 +81,29 @@ struct VisibleDelta {
     delta: Option<Arc<SnapshotDelta>>,
 }
 
-pub(crate) struct TxTableCommitPlan<'a, E, G> {
-    pub(crate) actions: Vec<EffectiveCommitAction<'a>>,
+pub(crate) struct TableCommitPlan<'a, E, G> {
+    pub(super) actions: Vec<CommitAction<'a>>,
     pub(crate) exclusive_action: Option<&'a E>,
     pub(crate) truncate_guard: Option<&'a G>,
     pub(crate) canceled_created_paths: Vec<String>,
 }
 
-pub(crate) enum EffectiveCommitAction<'a> {
+pub(super) enum CommitAction<'a> {
     Schema(&'a PreparedSchemaUpdate),
-    Properties(&'a PreparedTablePropertyUpdate),
+    Properties(&'a TablePropertyUpdate),
     Data {
-        epoch: &'a TxDataEpoch,
+        epoch: &'a DataEpoch,
         truncate_base: bool,
     },
     TruncateOnly,
 }
 
-impl<E, G> TxTableCommitPlan<'_, E, G> {
+impl<E, G> TableCommitPlan<'_, E, G> {
     pub(crate) fn has_data_change(&self) -> bool {
         self.actions.iter().any(|action| {
             matches!(
                 action,
-                EffectiveCommitAction::Data { .. }
-                    | EffectiveCommitAction::TruncateOnly
+                CommitAction::Data { .. } | CommitAction::TruncateOnly
             )
         })
     }
@@ -116,24 +116,27 @@ impl<E, G> TxTableCommitPlan<'_, E, G> {
         mut transaction: Transaction,
         base_metadata: &TableMetadata,
     ) -> IcebergResult<Transaction> {
-        let mut schema_metadata = base_metadata.clone();
+        let mut schema_metadata = Cow::Borrowed(base_metadata);
         for action in &self.actions {
             match action {
-                EffectiveCommitAction::Schema(schema_update) => {
+                CommitAction::Schema(schema_update) => {
                     schema_update
                         .validate_base_metadata(&schema_metadata)
                         .map_err(IcebergError::schema_evolution_conflict)?;
-                    schema_metadata = schema_update
-                        .apply_to_metadata(&schema_metadata)
-                        .map_err(IcebergError::from)?;
+                    schema_metadata = Cow::Owned(
+                        schema_update
+                            .apply_to_metadata(&schema_metadata)
+                            .map_err(IcebergError::from)?,
+                    );
                     transaction = (**schema_update).clone().apply(transaction)?;
                 }
-                EffectiveCommitAction::Properties(update) => {
+                CommitAction::Properties(update) => {
                     update.validate_base_metadata(&schema_metadata)?;
-                    schema_metadata = update.apply_to_metadata(&schema_metadata)?;
+                    schema_metadata =
+                        Cow::Owned(update.apply_to_metadata(&schema_metadata)?);
                     transaction = update.apply_to_transaction(transaction)?;
                 }
-                EffectiveCommitAction::Data {
+                CommitAction::Data {
                     epoch,
                     truncate_base,
                 } => {
@@ -156,7 +159,7 @@ impl<E, G> TxTableCommitPlan<'_, E, G> {
                         action.apply(transaction)?
                     };
                 }
-                EffectiveCommitAction::TruncateOnly => {
+                CommitAction::TruncateOnly => {
                     transaction = transaction
                         .snapshot_delta(Arc::new(SnapshotDelta::new()))
                         .truncate_base()
@@ -168,7 +171,7 @@ impl<E, G> TxTableCommitPlan<'_, E, G> {
     }
 }
 
-impl<E, G> Default for TxTableActionLog<E, G> {
+impl<E, G> Default for TableActionLog<E, G> {
     fn default() -> Self {
         Self {
             actions: Vec::new(),
@@ -179,14 +182,14 @@ impl<E, G> Default for TxTableActionLog<E, G> {
     }
 }
 
-impl<E, G> TxTableActionLog<E, G>
+impl<E, G> TableActionLog<E, G>
 where
     E: ExclusiveTransactionAction,
-    G: Clone + std::fmt::Debug,
+    G: Clone + Debug,
 {
     pub(crate) fn exclusive_conflict_error(&self) -> Option<E::Error> {
         self.actions.iter().find_map(|action| match action {
-            TxTableAction::Exclusive(exclusive) => Some(exclusive.conflict_error()),
+            TableAction::Exclusive(exclusive) => Some(exclusive.conflict_error()),
             _ => None,
         })
     }
@@ -197,29 +200,29 @@ where
         self.max_write_command_id_cache.take();
     }
 
-    pub(crate) fn last_truncate(&self) -> Option<(usize, &TxTruncateAction<G>)> {
+    pub(super) fn last_truncate(&self) -> Option<(usize, &TruncateAction<G>)> {
         self.actions
             .iter()
             .enumerate()
             .rev()
             .find_map(|(index, action)| match action {
-                TxTableAction::Truncate(truncate) => Some((index, truncate)),
-                TxTableAction::Schema(_)
-                | TxTableAction::Properties(_)
-                | TxTableAction::Data(_)
-                | TxTableAction::Exclusive(_)
-                | TxTableAction::Drop => None,
+                TableAction::Truncate(truncate) => Some((index, truncate)),
+                TableAction::Schema(_)
+                | TableAction::Properties(_)
+                | TableAction::Data(_)
+                | TableAction::Exclusive(_)
+                | TableAction::Drop => None,
             })
     }
 
-    pub(crate) fn commit_plan(&self) -> IcebergResult<TxTableCommitPlan<'_, E, G>> {
-        if let Some(TxTableAction::Exclusive(exclusive)) = self.actions.first() {
+    pub(crate) fn commit_plan(&self) -> IcebergResult<TableCommitPlan<'_, E, G>> {
+        if let Some(TableAction::Exclusive(exclusive)) = self.actions.first() {
             if self.actions.len() != 1 {
                 return Err(IcebergError::InvariantViolated(
                     "exclusive transaction action shares its action log",
                 ));
             }
-            return Ok(TxTableCommitPlan {
+            return Ok(TableCommitPlan {
                 actions: Vec::new(),
                 exclusive_action: Some(exclusive.as_ref()),
                 truncate_guard: None,
@@ -235,41 +238,36 @@ where
 
         for (index, action) in self.actions.iter().enumerate() {
             match action {
-                TxTableAction::Schema(update) => {
-                    effective_actions.push(EffectiveCommitAction::Schema(update));
+                TableAction::Schema(update) => {
+                    effective_actions.push(CommitAction::Schema(update));
                 }
-                TxTableAction::Properties(update) => {
-                    effective_actions.push(EffectiveCommitAction::Properties(update));
+                TableAction::Properties(update) => {
+                    effective_actions.push(CommitAction::Properties(update));
                 }
-                TxTableAction::Data(epoch) => {
-                    if let Some(truncate_index) = last_truncate_index {
-                        let canceled = if index < truncate_index {
-                            epoch.delta()?.created_file_paths()
-                        } else {
-                            epoch.delta()?.canceled_created_file_paths()
-                        };
-                        paths.extend(canceled);
-
-                        if index < truncate_index {
-                            continue;
-                        }
-                    }
+                TableAction::Data(epoch) => {
                     if epoch.is_empty() {
                         continue;
                     }
-                    effective_actions.push(EffectiveCommitAction::Data {
+                    if last_truncate_index
+                        .is_some_and(|truncate_index| index < truncate_index)
+                    {
+                        paths.extend(epoch.delta()?.created_file_paths());
+                        continue;
+                    }
+                    paths.extend(epoch.delta()?.canceled_created_file_paths());
+                    effective_actions.push(CommitAction::Data {
                         epoch,
                         truncate_base: pending_truncate,
                     });
                     pending_truncate = false;
                 }
-                TxTableAction::Truncate(_) => {}
-                TxTableAction::Exclusive(_) => {
+                TableAction::Truncate(_) => {}
+                TableAction::Exclusive(_) => {
                     return Err(IcebergError::InvariantViolated(
                         "exclusive transaction action follows other actions",
                     ));
                 }
-                TxTableAction::Drop => {
+                TableAction::Drop => {
                     return Err(IcebergError::InvariantViolated(
                         "dropped table reached Iceberg commit planning",
                     ));
@@ -277,12 +275,12 @@ where
             }
         }
         if pending_truncate {
-            effective_actions.push(EffectiveCommitAction::TruncateOnly);
+            effective_actions.push(CommitAction::TruncateOnly);
         }
 
         let mut canceled_created_paths: Vec<String> = paths.into_iter().collect();
         canceled_created_paths.sort_unstable();
-        Ok(TxTableCommitPlan {
+        Ok(TableCommitPlan {
             actions: effective_actions,
             exclusive_action: None,
             truncate_guard,
@@ -290,94 +288,90 @@ where
         })
     }
 
-    pub(crate) fn mark(&self) -> TxTableActionLogMarker {
+    pub(super) fn mark(&self) -> TableActionLogMarker {
         let current_data_epoch = match self.actions.last() {
-            Some(TxTableAction::Data(epoch)) => Some(epoch.mark()),
+            Some(TableAction::Data(epoch)) => Some(epoch.mark()),
             _ => None,
         };
 
-        TxTableActionLogMarker {
+        TableActionLogMarker {
             action_len: self.actions.len(),
             current_data_epoch,
         }
     }
 
-    pub(crate) fn truncate(&mut self, marker: TxTableActionLogMarker) {
+    pub(super) fn rewind_to(&mut self, marker: TableActionLogMarker) {
         self.invalidate_read_caches();
         self.actions.truncate(marker.action_len);
         if let Some(epoch_marker) = marker.current_data_epoch
-            && let Some(TxTableAction::Data(epoch)) = self.actions.last_mut()
+            && let Some(TableAction::Data(epoch)) = self.actions.last_mut()
         {
-            epoch.truncate(epoch_marker);
+            epoch.rewind_to(epoch_marker);
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.actions.iter().all(|action| match action {
-            TxTableAction::Schema(update) => update.is_empty(),
-            TxTableAction::Properties(_) => false,
-            TxTableAction::Data(epoch) => epoch.is_empty(),
-            TxTableAction::Truncate(_) => false,
-            TxTableAction::Exclusive(_) => false,
-            TxTableAction::Drop => false,
+            TableAction::Schema(update) => update.is_empty(),
+            TableAction::Properties(_) => false,
+            TableAction::Data(epoch) => epoch.is_empty(),
+            TableAction::Truncate(_) => false,
+            TableAction::Exclusive(_) => false,
+            TableAction::Drop => false,
         })
     }
 
-    pub(crate) fn stage_schema(&mut self, update: PreparedSchemaUpdate) {
+    pub(super) fn stage_schema(&mut self, update: PreparedSchemaUpdate) {
         if !update.is_empty() {
-            self.actions.push(TxTableAction::Schema(update));
+            self.actions.push(TableAction::Schema(update));
         }
     }
 
-    pub(crate) fn stage_properties(&mut self, update: PreparedTablePropertyUpdate) {
-        self.actions.push(TxTableAction::Properties(update));
+    pub(super) fn stage_properties(&mut self, update: TablePropertyUpdate) {
+        self.actions.push(TableAction::Properties(update));
     }
 
-    pub(crate) fn stage_exclusive(&mut self, action: E) -> Result<(), E::Error> {
+    pub(super) fn stage_exclusive(&mut self, action: E) -> Result<(), E::Error> {
         if !self.actions.is_empty() {
             return Err(action.conflict_error());
         }
         self.invalidate_read_caches();
-        self.actions
-            .push(TxTableAction::Exclusive(Box::new(action)));
+        self.actions.push(TableAction::Exclusive(Box::new(action)));
         Ok(())
     }
 
-    fn current_data_epoch_mut(&mut self) -> &mut TxDataEpoch {
+    fn current_data_epoch_mut(&mut self) -> &mut DataEpoch {
         self.invalidate_read_caches();
         let needs_new_epoch =
-            !matches!(self.actions.last(), Some(TxTableAction::Data(_)));
+            !matches!(self.actions.last(), Some(TableAction::Data(_)));
         if needs_new_epoch {
-            self.actions
-                .push(TxTableAction::Data(TxDataEpoch::default()));
+            self.actions.push(TableAction::Data(DataEpoch::default()));
         }
         match self.actions.last_mut() {
-            Some(TxTableAction::Data(epoch)) => epoch,
+            Some(TableAction::Data(epoch)) => epoch,
             _ => unreachable!("last action must be a data epoch"),
         }
     }
 
-    pub(crate) fn stage_truncate(&mut self, guard: G, command_id: pg_sys::CommandId) {
+    pub(super) fn stage_truncate(&mut self, guard: G, command_id: pg_sys::CommandId) {
         self.invalidate_read_caches();
-        self.actions.push(TxTableAction::Truncate(TxTruncateAction {
-            guard,
-            command_id,
-        }));
+        self.actions
+            .push(TableAction::Truncate(TruncateAction { guard, command_id }));
     }
 
-    pub(crate) fn stage_drop(&mut self) {
+    pub(super) fn stage_drop(&mut self) {
         self.invalidate_read_caches();
-        self.actions.push(TxTableAction::Drop);
+        self.actions.push(TableAction::Drop);
     }
 
     pub(crate) fn is_dropped(&self) -> bool {
-        matches!(self.actions.last(), Some(TxTableAction::Drop))
+        matches!(self.actions.last(), Some(TableAction::Drop))
     }
 
     pub(crate) fn created_file_paths(&self) -> IcebergResult<Vec<String>> {
         let mut paths = HashSet::new();
         for action in &self.actions {
-            if let TxTableAction::Data(epoch) = action {
+            if let TableAction::Data(epoch) = action {
                 paths.extend(epoch.delta()?.created_file_paths());
             }
         }
@@ -386,9 +380,9 @@ where
         Ok(paths)
     }
 
-    pub(crate) fn record_batch(&mut self, batch: TxWriteBatch) {
-        if !batch.is_empty() {
-            self.current_data_epoch_mut().push(batch);
+    pub(super) fn stage_write(&mut self, write: StagedWrite) {
+        if !write.is_empty() {
+            self.current_data_epoch_mut().push(write);
         }
     }
 
@@ -400,7 +394,7 @@ where
     ) -> IcebergResult<TableMetadataRef> {
         for action in &self.actions {
             match action {
-                TxTableAction::Schema(update) => {
+                TableAction::Schema(update) => {
                     update
                         .validate_base_metadata(&metadata)
                         .map_err(IcebergError::schema_evolution_conflict)?;
@@ -410,13 +404,13 @@ where
                             .map_err(IcebergError::from)?,
                     );
                 }
-                TxTableAction::Properties(update) => {
+                TableAction::Properties(update) => {
                     metadata = Arc::new(update.apply_to_metadata(&metadata)?);
                 }
-                TxTableAction::Data(_)
-                | TxTableAction::Truncate(_)
-                | TxTableAction::Exclusive(_)
-                | TxTableAction::Drop => {}
+                TableAction::Data(_)
+                | TableAction::Truncate(_)
+                | TableAction::Exclusive(_)
+                | TableAction::Drop => {}
             }
         }
         Ok(metadata)
@@ -431,7 +425,7 @@ where
         if !self
             .actions
             .iter()
-            .any(|action| matches!(action, TxTableAction::Schema(_)))
+            .any(|action| matches!(action, TableAction::Schema(_)))
         {
             return Ok(Arc::clone(metadata.current_schema()));
         }
@@ -453,22 +447,20 @@ where
             // Later commands normally see all writes. Reuse the full overlay
             // across different reader CIDs until the log changes.
             // Completion order need not follow CID order. Cache the maximum
-            // so repeated reads do not revisit every batch before a cache hit.
+            // so repeated reads do not revisit every write before a cache hit.
             let max_write_command_id =
                 self.max_write_command_id_cache.get_or_init(|| {
                     self.actions
                         .iter()
                         .filter_map(|action| match action {
-                            TxTableAction::Data(epoch) => {
-                                epoch.max_write_command_id()
-                            }
-                            TxTableAction::Truncate(truncate) => {
+                            TableAction::Data(epoch) => epoch.max_write_command_id(),
+                            TableAction::Truncate(truncate) => {
                                 Some(truncate.command_id)
                             }
-                            TxTableAction::Schema(_)
-                            | TxTableAction::Properties(_)
-                            | TxTableAction::Exclusive(_)
-                            | TxTableAction::Drop => None,
+                            TableAction::Schema(_)
+                            | TableAction::Properties(_)
+                            | TableAction::Exclusive(_)
+                            | TableAction::Drop => None,
                         })
                         .max()
                 });
@@ -490,7 +482,7 @@ where
         let mut combined: Option<Arc<SnapshotDelta>> = None;
         for action in &self.actions {
             match action {
-                TxTableAction::Data(epoch) => {
+                TableAction::Data(epoch) => {
                     if read_command_id.is_none() {
                         let delta = epoch.delta()?;
                         if !delta.is_empty() {
@@ -510,15 +502,15 @@ where
                         )?;
                     }
                 }
-                TxTableAction::Truncate(truncate) => {
+                TableAction::Truncate(truncate) => {
                     if read_command_id.is_none_or(|cid| truncate.command_id < cid) {
                         let combined = combined
                             .get_or_insert_with(|| Arc::new(SnapshotDelta::new()));
                         Arc::make_mut(combined).truncate_table()?;
                     }
                 }
-                TxTableAction::Drop | TxTableAction::Exclusive(_) => return Ok(None),
-                TxTableAction::Schema(_) | TxTableAction::Properties(_) => {}
+                TableAction::Drop | TableAction::Exclusive(_) => return Ok(None),
+                TableAction::Schema(_) | TableAction::Properties(_) => {}
             }
         }
         let delta = combined.filter(|delta| !delta.is_empty());

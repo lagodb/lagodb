@@ -3361,7 +3361,7 @@ dependencies = [
 [[package]]
 name = "iceberg-lite"
 version = "0.1.0"
-source = "git+https://github.com/lagodb/iceberg-lite.git?rev=8738ec4cdb65dbc2c6c4d0a59b0897c5bedea83d#8738ec4cdb65dbc2c6c4d0a59b0897c5bedea83d"
+source = "git+https://github.com/lagodb/iceberg-lite.git?rev=ae23396837ddb28424b45f2afdaf9fff62d91558#ae23396837ddb28424b45f2afdaf9fff62d91558"
 dependencies = [
  "aes-gcm",
  "anyhow",

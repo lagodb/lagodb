@@ -37,6 +37,53 @@ pub mod cleanup;
 
 pub type TransactionResult<T> = Result<T, PgReportError>;
 
+/// PostgreSQL backend transaction isolation level (`XactIsoLevel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionIsolation {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+impl TransactionIsolation {
+    /// Read the owning PostgreSQL backend's active transaction isolation level.
+    #[inline]
+    pub fn current() -> Self {
+        // SAFETY: `XactIsoLevel` is backend-local transaction state and all
+        // callbacks execute on their owning PostgreSQL backend thread.
+        Self::from_raw(unsafe { pg_sys::XactIsoLevel })
+    }
+
+    #[inline]
+    fn from_raw(value: i32) -> Self {
+        match value {
+            v if v == pg_sys::XACT_READ_UNCOMMITTED as i32 => Self::ReadUncommitted,
+            v if v == pg_sys::XACT_READ_COMMITTED as i32 => Self::ReadCommitted,
+            v if v == pg_sys::XACT_REPEATABLE_READ as i32 => Self::RepeatableRead,
+            v if v == pg_sys::XACT_SERIALIZABLE as i32 => Self::Serializable,
+            other => unreachable!("unknown PostgreSQL XactIsoLevel {other}"),
+        }
+    }
+}
+
+/// Return PostgreSQL's active transaction nesting level (`1` at top-level).
+#[inline]
+pub fn current_nest_level() -> i32 {
+    // SAFETY: backend-local transaction state; carries no borrowed PG pointer.
+    unsafe { pg_sys::GetCurrentTransactionNestLevel() }
+}
+
+/// Return the active command ID of the current PostgreSQL transaction.
+///
+/// Passing `mark_used = true` marks the command ID consumed so the next
+/// `CommandCounterIncrement` advances it.
+#[inline]
+pub fn current_command_id(mark_used: bool) -> pg_sys::CommandId {
+    // SAFETY: backend-local transaction state; valid in an active transaction.
+    unsafe { pg_sys::GetCurrentCommandId(mark_used) }
+}
+
 /// Unified transaction resource callback interface.
 ///
 /// This trait combines both top-level transaction and subtransaction events.
@@ -188,7 +235,7 @@ unsafe extern "C-unwind" fn xact_callback(
 ) {
     use pg_sys::XactEvent::*;
 
-    let current_nest_level = unsafe { pg_sys::GetCurrentTransactionNestLevel() };
+    let current_nest_level = current_nest_level();
 
     match event {
         XACT_EVENT_COMMIT | XACT_EVENT_PARALLEL_COMMIT => {
@@ -270,7 +317,7 @@ unsafe extern "C-unwind" fn subxact_callback(
 ) {
     use pg_sys::SubXactEvent::*;
 
-    let current_nest_level = unsafe { pg_sys::GetCurrentTransactionNestLevel() };
+    let current_nest_level = current_nest_level();
 
     match event {
         SUBXACT_EVENT_COMMIT_SUB => {

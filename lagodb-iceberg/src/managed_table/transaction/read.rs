@@ -41,6 +41,13 @@ impl ManagedTransaction {
         snapshot: &SnapshotHandle<'_>,
         local_root: Option<&LocalTableRoot>,
     ) -> ManagedResult<LoadedTableRead> {
+        let read_command_id = snapshot.command_id();
+        {
+            let inner = self.inner.borrow();
+            if let Some(state) = inner.tables.get(&relid) {
+                state.transaction.ensure_readable_at(read_command_id)?;
+            }
+        }
         let current = IcebergMetadata::get(relid)?;
         let current_location = current
             .metadata_location
@@ -103,7 +110,7 @@ impl ManagedTransaction {
         let (read_schema, delta) = match actions {
             Some(actions) => (
                 actions.read_schema(definition)?,
-                actions.visible_delta(snapshot.command_id())?,
+                actions.visible_delta(read_command_id)?,
             ),
             None => (Arc::clone(definition.current_schema()), None),
         };

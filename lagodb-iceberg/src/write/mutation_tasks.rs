@@ -1,4 +1,4 @@
-//! Mutation scan tasks retained for row-delete finalization.
+//! Materialized mutation task inventory retained for delete-file finalization.
 
 use std::collections::HashMap;
 use std::{iter, sync::Arc};
@@ -8,19 +8,19 @@ use iceberg_lite::spec::{PartitionKey, Struct};
 
 use crate::error::{IcebergError, IcebergResult};
 
-/// Planned mutation tasks for one concrete predicate and projection.
+/// Materialized task inventory for one mutation target scan.
 ///
-/// The shared task slice is consumed by the reader and retained by
-/// `IcebergModifyScanContext`. The path index is used later when v2 position
-/// deletes and v3 deletion vectors need the original task metadata for one
-/// referenced data file.
+/// The shared task slice is consumed by the mutation reader and retained by
+/// `IcebergModifyScanContext` / `ForeignMutationScan`. The path index is used
+/// later when v2 position deletes and v3 deletion vectors need the original task
+/// metadata for one referenced data file.
 #[derive(Debug)]
-pub(crate) struct PlannedMutationTasks {
+pub(crate) struct MutationTaskInventory {
     tasks: Arc<[FileScanTask]>,
     tasks_by_path: HashMap<Box<str>, Vec<usize>>,
 }
 
-impl PlannedMutationTasks {
+impl MutationTaskInventory {
     pub(crate) fn new(tasks: Vec<FileScanTask>) -> Self {
         let mut tasks_by_path: HashMap<Box<str>, Vec<usize>> = HashMap::new();
 
@@ -40,25 +40,18 @@ impl PlannedMutationTasks {
         Arc::clone(&self.tasks)
     }
 
-    pub(crate) fn tasks_for_path(
+    pub(super) fn tasks_for_path(
         &self,
         path: &str,
-    ) -> IcebergResult<Vec<&FileScanTask>> {
+    ) -> IcebergResult<impl ExactSizeIterator<Item = &FileScanTask>> {
         let task_indices = self.tasks_by_path.get(path).ok_or_else(|| {
             IcebergError::MutationTaskNotFound {
                 path: path.to_owned(),
             }
         })?;
-        let mut tasks = Vec::with_capacity(task_indices.len());
-        for task_index in task_indices {
-            let task = self.tasks.get(*task_index).ok_or(
-                IcebergError::InvariantViolated(
-                    "mutation task path index is inconsistent",
-                ),
-            )?;
-            tasks.push(task);
-        }
-        Ok(tasks)
+        Ok(task_indices
+            .iter()
+            .map(|&task_index| &self.tasks[task_index]))
     }
 
     /// Build the source data file's partition identity for a v2 position
@@ -81,23 +74,18 @@ impl PlannedMutationTasks {
     /// https://github.com/apache/iceberg-rust/issues/2530
     /// https://github.com/apache/iceberg-rust/issues/2842
     /// https://github.com/apache/iceberg-rust/issues/2844
-    pub(crate) fn partition_key_for_path(
+    pub(super) fn partition_key_for_path(
         &self,
         path: &str,
     ) -> IcebergResult<Option<PartitionKey>> {
-        let task_index = self
+        let &task_index = self
             .tasks_by_path
             .get(path)
             .and_then(|indices| indices.first())
             .ok_or_else(|| IcebergError::MutationTaskNotFound {
                 path: path.to_owned(),
             })?;
-        let task =
-            self.tasks
-                .get(*task_index)
-                .ok_or(IcebergError::InvariantViolated(
-                    "mutation task path index is inconsistent",
-                ))?;
+        let task = &self.tasks[task_index];
         let Some(spec) = task.partition_spec.as_ref() else {
             return Ok(None);
         };

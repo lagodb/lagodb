@@ -7,8 +7,8 @@ use pgrx::pg_sys;
 
 use super::row_identity::IcebergModifyScanContext;
 use crate::error::IcebergError;
+use crate::isolation::PgTransactionIsolation;
 use crate::managed_table::ManagedResult;
-use crate::write::PgTransactionIsolation;
 
 #[derive(Debug)]
 pub(super) enum ConflictValidationScope {
@@ -163,7 +163,7 @@ mod tests {
 
     use super::super::IcebergModifyScanContext;
     use super::{ModifyCommand, TargetDependency};
-    use crate::write::PlannedMutationTasks;
+    use crate::write::MutationTaskInventory;
 
     #[test]
     fn commands_read_their_own_isolation_property() {
@@ -212,7 +212,7 @@ mod tests {
         let empty_scan = IcebergModifyScanContext::new(
             None,
             Predicate::AlwaysTrue,
-            Rc::new(PlannedMutationTasks::new(Vec::new())),
+            Rc::new(MutationTaskInventory::new(Vec::new())),
         );
         let empty_table_read = TargetDependency::from_context(Some(&empty_scan));
         assert_eq!(empty_table_read.required_snapshot().unwrap(), None);

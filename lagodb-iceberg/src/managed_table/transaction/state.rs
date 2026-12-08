@@ -5,7 +5,7 @@ use std::mem;
 use iceberg_lite::io::FileIO;
 
 use super::ManagedTableTransaction;
-use crate::write::RelationRowRegistry;
+use crate::write::RelationMutationRegistry;
 
 #[derive(Debug)]
 struct RebuildFrame {
@@ -20,7 +20,7 @@ pub(super) struct ManagedTableState {
     pub(super) transaction: ManagedTableTransaction,
     // Transaction-scoped identities and claims survive generation changes.
     // Rebuild frames restore actions without owning this registry's lifecycle.
-    pub(super) row_registry: RelationRowRegistry,
+    pub(super) mutation_registry: RelationMutationRegistry,
     pub(super) file_io: Option<FileIO>,
     // CREATE and local TRUNCATE register the active generation's owner. RELEASE
     // reparents it; rollback restores the previous generation and its owner.
@@ -32,7 +32,7 @@ impl ManagedTableState {
     pub(super) fn new() -> Self {
         Self {
             transaction: ManagedTableTransaction::new(),
-            row_registry: RelationRowRegistry::default(),
+            mutation_registry: RelationMutationRegistry::default(),
             file_io: None,
             rebuild_level: None,
             rebuild_history: Vec::new(),
@@ -71,7 +71,7 @@ impl ManagedTableState {
 
     pub(super) fn rollback_to_level(&mut self, level: i32) {
         self.transaction.rollback_to_level(level);
-        self.row_registry.rollback_to_level(level);
+        self.mutation_registry.rollback_to_level(level);
         while self
             .rebuild_history
             .last()
@@ -87,7 +87,7 @@ impl ManagedTableState {
 
     pub(super) fn promote_to_level(&mut self, level: i32) {
         self.transaction.promote_to_level(level);
-        self.row_registry.promote_to_level(level);
+        self.mutation_registry.promote_to_level(level);
         if let Some(rebuild_level) = &mut self.rebuild_level
             && *rebuild_level >= level
         {

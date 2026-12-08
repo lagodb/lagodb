@@ -1,109 +1,121 @@
 //! Per-table recoverable action state and savepoint history.
 
+use std::fmt::Debug;
 use std::rc::Rc;
 
 use iceberg_lite::transaction::PreparedSchemaUpdate;
 use pgrx::pg_sys;
 
+use super::action_log::{
+    ExclusiveTransactionAction, TableActionLog, TableActionLogMarker,
+};
+use super::active_writes::{ActiveWriteGuard, ActiveWriteTracker};
+use super::{StagedWrite, TablePropertyUpdate};
 use crate::error::IcebergResult;
 
-use super::action_log::{
-    ExclusiveTransactionAction, TxTableActionLog, TxTableActionLogMarker,
-};
-use super::{PreparedTablePropertyUpdate, TxWriteBatch};
-
-// =============================================================================
-// Per-table state
-// =============================================================================
-
-/// One savepoint frame on a table's history stack.
+/// One savepoint baseline on a table's history stack.
 ///
-/// Captures the state BEFORE a statement that wrote to this table at
-/// `nest_level`, so a later `ROLLBACK TO SAVEPOINT` can restore it.
+/// Captures the state BEFORE the first write to this table at `nest_level`, so
+/// a later `ROLLBACK TO SAVEPOINT` can restore it in a single rewind.
 #[derive(Debug, Clone, Copy)]
 struct HistoryFrame {
     nest_level: i32,
-    marker: TxTableActionLogMarker,
+    marker: TableActionLogMarker,
 }
 
-/// Catalog-independent action state for one Iceberg table.
+/// Catalog-independent action state for one Iceberg table generation.
 ///
 /// Catalog adapters retain this state when a storage generation must be
-/// restored on rollback. Transaction-scoped row identities belong to the
+/// restored on rollback. Transaction-scoped tuple identities belong to the
 /// enclosing table state and survive generation changes.
 #[derive(Debug)]
 pub(crate) struct TableTransactionState<E, G> {
     /// Ordered transaction-local schema/data actions.
-    pub(crate) actions: Rc<TxTableActionLog<E, G>>,
+    pub(crate) actions: Rc<TableActionLog<E, G>>,
 
-    /// Savepoint history stack. Each frame is the state BEFORE a write at
-    /// `nest_level`, so sub-abort can restore it by popping frames whose
-    /// `nest_level >= aborted_level`.
+    /// Savepoint history stack. At most one baseline frame is kept per active
+    /// `nest_level > 1`: PostgreSQL aborts a savepoint level as a unit, so
+    /// subsequent mutations at the same level share the initial baseline.
     ///
-    /// Top-level writes do not need frames: top-level abort drops the whole
-    /// tracker, and top-level commit never rolls back through this stack.
+    /// Top-level writes (`nest_level <= 1`) do not need frames: top-level abort
+    /// drops the whole tracker, and top-level commit never rolls back here.
     level_history: Vec<HistoryFrame>,
+
+    /// Active modify/COPY sessions on this table generation whose writes have
+    /// not yet been staged into `actions`.
+    active_writes: ActiveWriteTracker,
 }
 
 impl<E, G> TableTransactionState<E, G>
 where
     E: ExclusiveTransactionAction,
-    G: Clone + std::fmt::Debug,
+    G: Clone + Debug,
 {
     pub(crate) fn new() -> Self {
         Self {
-            actions: Rc::new(TxTableActionLog::default()),
+            actions: Rc::new(TableActionLog::default()),
             level_history: Vec::new(),
+            active_writes: ActiveWriteTracker::default(),
         }
     }
 
-    fn record_history(&mut self, nest_level: i32) -> (TxTableActionLogMarker, bool) {
-        let marker = self.actions.mark();
-        let should_record_history = nest_level > 1;
-        if should_record_history {
+    pub(crate) fn begin_active_write(
+        &self,
+        write_command_id: pg_sys::CommandId,
+        nest_level: i32,
+    ) -> ActiveWriteGuard {
+        self.active_writes.begin_write(write_command_id, nest_level)
+    }
+
+    pub(crate) fn ensure_readable_at(
+        &self,
+        read_command_id: Option<pg_sys::CommandId>,
+    ) -> IcebergResult<()> {
+        self.active_writes.ensure_readable_at(read_command_id)
+    }
+
+    fn record_history(&mut self, nest_level: i32) {
+        if nest_level > 1
+            && !self
+                .level_history
+                .last()
+                .is_some_and(|frame| frame.nest_level == nest_level)
+        {
+            let marker = self.actions.mark();
             self.level_history.push(HistoryFrame { nest_level, marker });
         }
-        (marker, should_record_history)
     }
 
-    pub(crate) fn record_action_mutation<F>(
+    fn stage_action<F>(
         &mut self,
         nest_level: i32,
         mutation: F,
     ) -> Result<(), E::Error>
     where
-        F: FnOnce(&mut TxTableActionLog<E, G>) -> IcebergResult<()>,
+        F: FnOnce(&mut TableActionLog<E, G>),
     {
         if let Some(error) = self.actions.exclusive_conflict_error() {
             return Err(error);
         }
-        let (marker, should_record_history) = self.record_history(nest_level);
-        if let Err(err) = mutation(Rc::make_mut(&mut self.actions)) {
-            Rc::make_mut(&mut self.actions).truncate(marker);
-            if should_record_history {
-                self.level_history.pop();
-            }
-            return Err(err.into());
-        }
-
+        self.record_history(nest_level);
+        mutation(Rc::make_mut(&mut self.actions));
         Ok(())
     }
 
-    pub(crate) fn record_batch(
+    pub(crate) fn stage_write(
         &mut self,
         nest_level: i32,
-        batch: TxWriteBatch,
+        write: StagedWrite,
     ) -> Result<(), E::Error> {
-        if batch.is_empty() {
+        if write.is_empty() {
             return Ok(());
         }
-        self.record_action_mutation(nest_level, |actions| {
-            actions.record_batch(batch);
-            Ok(())
+        self.stage_action(nest_level, |actions| {
+            actions.stage_write(write);
         })
     }
 
-    pub(crate) fn record_schema_update(
+    pub(crate) fn stage_schema_update(
         &mut self,
         nest_level: i32,
         update: PreparedSchemaUpdate,
@@ -111,60 +123,47 @@ where
         if update.is_empty() {
             return Ok(());
         }
-
-        if let Some(error) = self.actions.exclusive_conflict_error() {
-            return Err(error);
-        }
-
-        self.record_history(nest_level);
-        Rc::make_mut(&mut self.actions).stage_schema(update);
-        Ok(())
-    }
-
-    pub(crate) fn record_table_property_update(
-        &mut self,
-        nest_level: i32,
-        update: PreparedTablePropertyUpdate,
-    ) -> Result<(), E::Error> {
-        self.record_action_mutation(nest_level, |actions| {
-            actions.stage_properties(update);
-            Ok(())
+        self.stage_action(nest_level, |actions| {
+            actions.stage_schema(update);
         })
     }
 
-    pub(crate) fn record_exclusive_action(
+    pub(crate) fn stage_property_update(
+        &mut self,
+        nest_level: i32,
+        update: TablePropertyUpdate,
+    ) -> Result<(), E::Error> {
+        self.stage_action(nest_level, |actions| {
+            actions.stage_properties(update);
+        })
+    }
+
+    pub(crate) fn stage_exclusive_action(
         &mut self,
         nest_level: i32,
         action: E,
     ) -> Result<(), E::Error> {
-        let (marker, should_record_history) = self.record_history(nest_level);
-        if let Err(error) = Rc::make_mut(&mut self.actions).stage_exclusive(action) {
-            Rc::make_mut(&mut self.actions).truncate(marker);
-            if should_record_history {
-                self.level_history.pop();
-            }
-            return Err(error);
+        if !self.actions.is_empty() {
+            return Err(action.conflict_error());
         }
-        Ok(())
+        self.record_history(nest_level);
+        Rc::make_mut(&mut self.actions).stage_exclusive(action)
     }
 
-    pub(crate) fn record_truncate(
+    pub(crate) fn stage_truncate(
         &mut self,
         nest_level: i32,
+        command_id: pg_sys::CommandId,
         guard: G,
     ) -> Result<(), E::Error> {
-        self.record_action_mutation(nest_level, |actions| {
-            // SAFETY: TRUNCATE is staged synchronously by its utility command.
-            let command_id = unsafe { pg_sys::GetCurrentCommandId(true) };
+        self.stage_action(nest_level, |actions| {
             actions.stage_truncate(guard, command_id);
-            Ok(())
         })
     }
 
-    pub(crate) fn record_drop(&mut self, nest_level: i32) -> Result<(), E::Error> {
-        self.record_action_mutation(nest_level, |actions| {
+    pub(crate) fn stage_drop(&mut self, nest_level: i32) -> Result<(), E::Error> {
+        self.stage_action(nest_level, |actions| {
             actions.stage_drop();
-            Ok(())
         })
     }
 
@@ -174,29 +173,19 @@ where
     /// savepoint's own subtransaction is aborted (and recreated under the
     /// same name), so writes performed *at* `target_level` are discarded
     /// along with anything deeper.
-    ///
-    /// PostgreSQL implements `ROLLBACK TO SAVEPOINT` by aborting every
-    /// nested subtransaction up to and including the named savepoint, then
-    /// recreating the named savepoint fresh. Each abort fires its own
-    /// `SUBXACT_EVENT_ABORT_SUB`, so this method is called once per level
-    /// from innermost outwards:
-    ///
-    /// ```text
-    /// Level 1: BEGIN
-    /// Level 2: SAVEPOINT sp1   (writes A, frame.nest_level = 2)
-    /// Level 3: SAVEPOINT sp2   (writes B, frame.nest_level = 3)
-    /// ROLLBACK TO sp1
-    ///   on_abort_sub(3) -> rollback_to_level(3)  drops B
-    ///   on_abort_sub(2) -> rollback_to_level(2)  drops A
-    ///   PostgreSQL recreates sp1 at level 2, empty.
-    /// ```
     pub(crate) fn rollback_to_level(&mut self, target_level: i32) {
-        while let Some(frame) = self.level_history.last() {
-            if frame.nest_level < target_level {
-                break;
-            }
-            let frame = self.level_history.pop().unwrap();
-            Rc::make_mut(&mut self.actions).truncate(frame.marker);
+        self.active_writes.rollback_to_level(target_level);
+        let mut restore_marker = None;
+        while self
+            .level_history
+            .last()
+            .is_some_and(|frame| frame.nest_level >= target_level)
+        {
+            let frame = self.level_history.pop().expect("history frame exists");
+            restore_marker = Some(frame.marker);
+        }
+        if let Some(marker) = restore_marker {
+            Rc::make_mut(&mut self.actions).rewind_to(marker);
         }
     }
 
@@ -206,20 +195,106 @@ where
     /// `RELEASE SAVEPOINT` fires for `from_level`, every state owned by
     /// that subtransaction (and any lingering deeper frames) belongs to
     /// the parent now, so its recorded nest level must drop accordingly.
-    ///
-    /// Without this, a sibling `SAVEPOINT` opened at `from_level` after the
-    /// release would alias the released savepoint's level, and a
-    /// `ROLLBACK TO` of the sibling would incorrectly throw away changes
-    /// that were already promoted to the parent.
     pub(crate) fn promote_to_level(&mut self, from_level: i32) {
+        self.active_writes.promote_to_level(from_level);
         for frame in &mut self.level_history {
             if frame.nest_level >= from_level {
                 frame.nest_level = from_level - 1;
             }
         }
-        // Frames promoted to top-level are no longer useful: top-level abort
-        // drops the whole tracker, and sibling savepoints must not roll them
-        // back.
         self.level_history.retain(|frame| frame.nest_level > 1);
+        // Releasing a child savepoint can merge its baseline into a parent
+        // that already recorded an earlier baseline; keep the oldest marker.
+        self.level_history.dedup_by_key(|frame| frame.nest_level);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use iceberg_lite::spec::{
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Struct,
+    };
+
+    use super::*;
+    use crate::error::IcebergError;
+
+    #[derive(Debug, Clone)]
+    struct DummyExclusive;
+
+    impl ExclusiveTransactionAction for DummyExclusive {
+        type Error = IcebergError;
+
+        fn conflict_error(&self) -> IcebergError {
+            IcebergError::NotImplemented("exclusive conflict")
+        }
+    }
+
+    fn data_file(path: &str) -> DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(path.to_owned())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .record_count(1)
+            .file_size_in_bytes(100)
+            .build()
+            .unwrap()
+    }
+
+    fn staged_write(cid: u32, path: &str) -> StagedWrite {
+        StagedWrite::new(cid, vec![data_file(path)], Vec::new(), None).unwrap()
+    }
+
+    #[test]
+    fn savepoint_records_one_baseline_per_level_and_deduplicates_on_promote() {
+        let mut state = TableTransactionState::<Infallible, &str>::new();
+        state.stage_write(1, staged_write(1, "l1.parquet")).unwrap();
+        assert!(state.level_history.is_empty());
+
+        state
+            .stage_write(2, staged_write(2, "l2-a.parquet"))
+            .unwrap();
+        state
+            .stage_write(2, staged_write(3, "l2-b.parquet"))
+            .unwrap();
+        state.stage_truncate(2, 4, "meta-v1.json").unwrap();
+        state
+            .stage_write(2, staged_write(5, "l2-c.parquet"))
+            .unwrap();
+        assert_eq!(state.level_history.len(), 1);
+
+        state
+            .stage_write(3, staged_write(6, "l3-a.parquet"))
+            .unwrap();
+        assert_eq!(state.level_history.len(), 2);
+
+        // Promote level 3 into level 2: must collapse back to the original level-2 baseline.
+        state.promote_to_level(3);
+        assert_eq!(state.level_history.len(), 1);
+        assert_eq!(state.level_history[0].nest_level, 2);
+
+        // Rolling back level 2 restores the pre-level-2 state (`l1.parquet` only).
+        state.rollback_to_level(2);
+        assert!(state.level_history.is_empty());
+        let delta = state.actions.combined_delta().unwrap().unwrap();
+        assert!(!delta.truncates_base());
+        assert!(delta.has_live_added_data_file_path("l1.parquet"));
+        assert!(!delta.has_live_added_data_file_path("l2-c.parquet"));
+        assert!(!delta.has_live_added_data_file_path("l3-a.parquet"));
+    }
+
+    #[test]
+    fn exclusive_conflict_does_not_detach_shared_action_log() {
+        let mut state = TableTransactionState::<DummyExclusive, ()>::new();
+        state.stage_write(2, staged_write(1, "a.parquet")).unwrap();
+        let snapshot = Rc::clone(&state.actions);
+        let history_len = state.level_history.len();
+
+        assert!(state.stage_exclusive_action(2, DummyExclusive).is_err());
+        assert!(Rc::ptr_eq(&state.actions, &snapshot));
+        assert_eq!(state.level_history.len(), history_len);
     }
 }

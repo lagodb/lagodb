@@ -1,43 +1,32 @@
 //! PostgreSQL tuple-slot to rolling Parquet data-file pipeline.
 //!
-//! The underlying issue is whether a nested query in the same transaction can
-//! read an ongoing statement's unfinished writes according to PostgreSQL's
-//! snapshot and command-ID visibility rules. Transaction-local visibility does
-//! not require committing an Iceberg snapshot or exposing rows to other
-//! transactions: completed files can already be read through our transaction
-//! delta. What is missing is a readable representation of rows still held by
-//! the unfinished writer.
+//! Transaction-local visibility does not require committing an Iceberg snapshot
+//! or exposing rows to other transactions: completed files can already be read
+//! through our transaction delta. What is absent during an ongoing statement is
+//! a readable representation of rows still held by the unfinished writer.
 //!
 //! Visibility policy: managed-table and foreign-table adapters finalize files
-//! through `finish` and then stage them in their transaction delta. Flushing
-//! the column buffer into the writer does not publish rows to table scans.
-//! COPY-time reads of its own unfinished writes are therefore unsupported:
-//! this includes target-table queries from BEFORE INSERT ROW triggers,
-//! volatile defaults/COPY WHERE, and functions in AFTER INSERT ROW WHEN clauses.
-//! WHEN is evaluated while queuing the event, before final publication.
+//! through [`DataFileSink::finish`] and then stage them in their transaction
+//! delta. Flushing the column buffer into the writer does not publish rows to
+//! table scans.
 //!
-//! Supporting those reads would require repeatable publication or a scan path
-//! over unfinished writes, with CID visibility, nested execution and rollback
-//! handled together. Closing/reopening files per row would put file-finalization
-//! costs on the insert hot path. We deliberately defer that work to preserve
-//! the current bulk-write model. This is a support limitation, not an enforced
-//! rejection of these expressions; it does not prohibit checks using only NEW.
-//! Managed COPY publishes before queued AFTER trigger bodies execute. The FDW's
-//! separate AFTER-trigger restriction is documented in its modify adapter.
+//! While an active modify or COPY session has accepted at least one row
+//! mutation that has not yet been staged into the transaction delta, any nested
+//! MVCC read of the same table generation whose snapshot `curcid` is strictly
+//! greater than the writer's command ID is rejected at the read-view admission
+//! boundary with `ERRCODE_FEATURE_NOT_SUPPORTED`. This covers target-table
+//! queries from `BEFORE ROW` triggers, volatile defaults / `COPY WHERE`,
+//! `AFTER ROW` `WHEN` clauses, and foreign-table `AFTER` trigger bodies (which
+//! PostgreSQL runs before `EndForeignModify` / `EndForeignInsert`), preventing
+//! nested queries or `WHEN` predicates from silently observing incomplete table
+//! contents.
 //!
-//! FIXME(iceberg-after-row-visibility): this also affects ModifyTable, not just
-//! COPY. Both paths evaluate AFTER ROW WHEN conditions while queuing events,
-//! before the writer's changes are staged. A WHEN function querying the target
-//! can therefore observe incomplete data and silently skip an event; publishing
-//! before queued trigger bodies execute does not reevaluate skipped conditions.
-//! Retaining OLD/NEW images only supplies trigger arguments, not table visibility.
-//! Keep bulk publication unchanged: a readable staging layer would add storage
-//! and lifecycle costs, and per-row file finalization is not an accepted option.
-//! The preferred restriction is to reject AFTER ROW trigger creation in the
-//! Iceberg DDL layer, rather than restrict WHEN expressions on the write path.
-//! This work is deferred; no such rejection is implemented here. That DDL
-//! restriction alone would not resolve unfinished-write reads from BEFORE
-//! triggers, volatile defaults, COPY WHERE, or other executing expressions.
+//! Triggers and expressions that inspect only `NEW`/`OLD` or query other tables
+//! are unaffected. Managed-table `ModifyTable` and `COPY` publish their staged
+//! write before queued `AFTER` trigger bodies execute, so managed `AFTER`
+//! trigger bodies can read the newly written rows normally.
+
+mod writer;
 
 use std::sync::Arc;
 
@@ -48,9 +37,9 @@ use lagodb_core::batch::BatchBuffer;
 use lagodb_core::prelude::TupleSlotRow;
 use parquet::file::properties::WriterProperties;
 
+use self::writer::TableDataWriter;
 use crate::error::{IcebergError, IcebergResult};
 use crate::schema::{IcebergTableKind, RelationLayout, WriteSchemaBinding};
-use crate::write::table_data_writer::TableDataWriter;
 
 /// Buffers PostgreSQL tuple slots into Arrow columns and turns them into
 /// Iceberg [`DataFile`]s through a rolling Parquet writer.
@@ -65,8 +54,7 @@ pub(crate) struct DataFileSink {
     flush_threshold_bytes: usize,
     /// Active table writer. Partitioned tables fan out to one rolling Parquet
     /// writer per touched partition; unpartitioned tables retain one writer.
-    /// `None` only after [`Self::close_writer`] consumes it during `finish` or
-    /// `abort`.
+    /// `None` only after [`Self::close_writer`] or [`Self::abort`] consumes it.
     writer: Option<TableDataWriter>,
 }
 
@@ -108,7 +96,8 @@ impl DataFileSink {
     /// `row` must be a tuple slot from the same relation layout used to
     /// construct this sink. The mutation framework supplies that relation-local
     /// invariant at its callback boundary.
-    pub(crate) unsafe fn append(
+    #[inline]
+    pub(super) unsafe fn append(
         &mut self,
         row: TupleSlotRow<'_>,
     ) -> IcebergResult<()> {
@@ -119,22 +108,25 @@ impl DataFileSink {
     }
 
     /// Flush remaining rows and close the writer, returning every produced
-    /// data file. The writer is always closed even if the flush fails, so a
-    /// failing flush cannot leak a file descriptor.
-    pub(crate) fn finish(&mut self) -> IcebergResult<Vec<DataFile>> {
-        let flush_res = self.flush_buffer();
-        let close_res = self.close_writer();
-        flush_res?;
-        close_res
+    /// data file. If flushing fails, the writer is aborted and dropped
+    /// immediately without completing an Arrow/Parquet footer or running
+    /// object-store finalization, preserving the original flush error.
+    pub(super) fn finish(mut self) -> IcebergResult<Vec<DataFile>> {
+        if let Err(error) = self.flush_buffer() {
+            self.abort();
+            return Err(error);
+        }
+        self.close_writer()
     }
 
     /// Best-effort cleanup of in-memory state for the failure path. Persistent
-    /// artifacts are unwound by the adapter's ResourceOwner cleanup.
-    pub(crate) fn abort(&mut self) {
+    /// artifacts are unwound by the adapter's transaction resource cleanup.
+    pub(super) fn abort(&mut self) {
         self.columns.clear();
         self.writer.take();
     }
 
+    #[inline]
     fn flush_if_needed(&mut self) -> IcebergResult<()> {
         if self.columns.should_flush(self.flush_threshold_bytes) {
             self.flush_buffer()?;
@@ -151,8 +143,8 @@ impl DataFileSink {
         // `finish_batch` resets the buffer, so it is cleared even if the write fails.
         let record_batch = self.columns.finish_batch()?;
 
-        // `None` here means a tuple callback fired after finalization — a
-        // framework bug worth surfacing.
+        // `None` here means a tuple callback fired after abort — a framework
+        // bug worth surfacing.
         match self.writer.as_mut() {
             Some(writer) => writer.write(record_batch)?,
             None => {

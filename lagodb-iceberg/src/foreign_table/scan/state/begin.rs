@@ -100,7 +100,7 @@ impl IcebergFdwScanState {
             &layout,
         )?;
         let tasks = prepared.plan_positioned_tasks()?;
-        let registry = ForeignTransaction::row_registry(&key)?;
+        let registry = ForeignTransaction::mutation_registry(&key)?;
         let mutation = ForeignMutationScan::new(
             context.private_data.identity().clone(),
             key,

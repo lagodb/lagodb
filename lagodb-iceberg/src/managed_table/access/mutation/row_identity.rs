@@ -9,7 +9,7 @@ use pgrx::pg_sys;
 
 use crate::managed_table::transaction::ManagedTransaction;
 use crate::write::{
-    IcebergFileId, IcebergRowIdentity, PlannedMutationTasks, RelationRowRegistry,
+    DataFileId, MutationTaskInventory, RelationMutationRegistry, SyntheticTid,
 };
 
 /// Iceberg metadata captured once by a ModifyTarget-purpose target scan and consumed
@@ -18,24 +18,24 @@ use crate::write::{
 pub struct IcebergModifyScanContext {
     pub(super) starting_snapshot_id: Option<i64>,
     pub(super) conflict_filter: Predicate,
-    scan_tasks: Rc<PlannedMutationTasks>,
+    task_inventory: Rc<MutationTaskInventory>,
 }
 
 impl IcebergModifyScanContext {
     pub(crate) fn new(
         starting_snapshot_id: Option<i64>,
         conflict_filter: Predicate,
-        scan_tasks: Rc<PlannedMutationTasks>,
+        task_inventory: Rc<MutationTaskInventory>,
     ) -> Self {
         Self {
             starting_snapshot_id,
             conflict_filter,
-            scan_tasks,
+            task_inventory,
         }
     }
 
-    pub(crate) fn scan_tasks(&self) -> Rc<PlannedMutationTasks> {
-        Rc::clone(&self.scan_tasks)
+    pub(crate) fn task_inventory(&self) -> Rc<MutationTaskInventory> {
+        Rc::clone(&self.task_inventory)
     }
 }
 
@@ -43,7 +43,7 @@ impl PartialEq for IcebergModifyScanContext {
     fn eq(&self, other: &Self) -> bool {
         self.starting_snapshot_id == other.starting_snapshot_id
             && self.conflict_filter == other.conflict_filter
-            && Rc::ptr_eq(&self.scan_tasks, &other.scan_tasks)
+            && Rc::ptr_eq(&self.task_inventory, &other.task_inventory)
     }
 }
 
@@ -62,18 +62,19 @@ impl<'a> IcebergFileSource<'a> {
 /// registries; file paths and file-ID namespaces never live at query scope.
 #[derive(Debug, Default)]
 pub struct IcebergModifyQueryState {
-    pub(crate) relations: HashMap<pg_sys::Oid, RelationRowRegistry>,
+    pub(crate) relations: HashMap<pg_sys::Oid, RelationMutationRegistry>,
 }
 
 impl IcebergModifyQueryState {
     pub(super) fn relation_registry(
         &mut self,
         relation_oid: pg_sys::Oid,
-    ) -> AmResult<RelationRowRegistry> {
+    ) -> AmResult<RelationMutationRegistry> {
         if let Some(registry) = self.relations.get(&relation_oid) {
             return Ok(registry.clone());
         }
-        let registry = ManagedTransaction::current().row_registry(relation_oid)?;
+        let registry =
+            ManagedTransaction::current().mutation_registry(relation_oid)?;
         self.relations.insert(relation_oid, registry.clone());
         Ok(registry)
     }
@@ -81,7 +82,7 @@ impl IcebergModifyQueryState {
 
 impl AmModifyQueryState for IcebergModifyQueryState {
     type ScanIdentitySource<'a> = IcebergFileSource<'a>;
-    type RegisteredScanIdentity = IcebergFileId;
+    type RegisteredScanIdentity = DataFileId;
     type ScanIdentity<'a> = u64;
 
     fn new() -> AmResult<Self> {
@@ -98,10 +99,11 @@ impl AmModifyQueryState for IcebergModifyQueryState {
             .register_file(source.0)?)
     }
 
+    #[inline]
     fn encode_row_identity(
         source: Self::RegisteredScanIdentity,
         position: &Self::ScanIdentity<'_>,
     ) -> AmResult<ItemPointer> {
-        Ok(IcebergRowIdentity::encode(source, *position)?)
+        Ok(ItemPointer::from(SyntheticTid::encode(source, *position)?))
     }
 }

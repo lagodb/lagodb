@@ -1,11 +1,12 @@
-//! Iceberg v2 position-delete writer.
+//! Iceberg v2 Parquet position-delete file writer.
 
 use std::sync::Arc;
+use std::{iter, mem};
 
 use arrow_array::{
     ArrayRef, Int64Array, RecordBatch, StringArray, UInt8Array, UInt8DictionaryArray,
 };
-use arrow_schema::{DataType, Schema as ArrowSchema};
+use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef};
 use iceberg_lite::arrow::schema_to_arrow_schema;
 use iceberg_lite::io::FileIO;
 use iceberg_lite::spec::{
@@ -21,12 +22,14 @@ use iceberg_lite::writer::file_writer::location_generator::{
 use iceberg_lite::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg_lite::writer::{IcebergWriter, IcebergWriterBuilder};
 use parquet::file::properties::WriterProperties;
+use uuid::Uuid;
 
-use super::{PositionDeleteAccumulator, RowDeleteOutput};
+use super::WrittenDeleteFile;
 use crate::error::IcebergResult;
-use crate::write::{PlannedMutationTasks, RelationRowRegistry};
+use crate::write::MutationTaskInventory;
+use crate::write::tuple::BorrowedDeletePositions;
 
-type ParquetPositionDeleteFileWriter = PositionDeleteFileWriter<
+type IcebergParquetPositionDeleteWriter = PositionDeleteFileWriter<
     ParquetWriterBuilder,
     DefaultLocationGenerator,
     DefaultFileNameGenerator,
@@ -34,19 +37,19 @@ type ParquetPositionDeleteFileWriter = PositionDeleteFileWriter<
 
 const POSITION_DELETE_BATCH_ROWS: usize = 8192;
 
-pub(super) struct PositionDeleteSink {
+pub(super) struct ParquetPositionDeleteWriter {
     file_io: FileIO,
     schema: Arc<IcebergSchema>,
-    batch_schema: arrow_schema::SchemaRef,
+    batch_schema: SchemaRef,
     location_generator: DefaultLocationGenerator,
     writer_properties: WriterProperties,
 }
 
-impl PositionDeleteSink {
+impl ParquetPositionDeleteWriter {
     pub(super) fn new(
         file_io: &FileIO,
         table_metadata: &TableMetadata,
-        writer_properties: &WriterProperties,
+        writer_properties: WriterProperties,
     ) -> IcebergResult<Self> {
         let schema = position_delete_schema();
         let arrow_schema = schema_to_arrow_schema(&schema)?;
@@ -63,41 +66,46 @@ impl PositionDeleteSink {
             schema,
             batch_schema,
             location_generator: DefaultLocationGenerator::new(table_metadata)?,
-            writer_properties: writer_properties.clone(),
+            writer_properties,
         })
     }
 
     pub(super) fn write_files(
         &self,
-        deletes: &PositionDeleteAccumulator,
-        row_registry: &RelationRowRegistry,
-        scan_tasks: &PlannedMutationTasks,
-    ) -> IcebergResult<Vec<RowDeleteOutput>> {
+        deletes: &BorrowedDeletePositions<'_>,
+        task_inventory: &MutationTaskInventory,
+    ) -> IcebergResult<Vec<WrittenDeleteFile>> {
         let mut outputs = Vec::new();
-        for (file_id, positions) in deletes.files() {
-            let referenced_data_file = row_registry.file_path(file_id)?;
+        for entry in deletes.iter() {
+            let (referenced_data_file, positions) = entry?;
             let partition_key =
-                scan_tasks.partition_key_for_path(&referenced_data_file)?;
+                task_inventory.partition_key_for_path(referenced_data_file)?;
             let mut writer = self.build_writer(partition_key)?;
-            let mut chunk = Vec::with_capacity(POSITION_DELETE_BATCH_ROWS);
-            let positions = positions.borrow()?;
+            let file_values: ArrayRef = Arc::new(StringArray::from_iter_values(
+                iter::once(referenced_data_file),
+            ));
+
+            let mut remaining =
+                usize::try_from(positions.len()).unwrap_or(usize::MAX);
+            let mut chunk =
+                Vec::with_capacity(remaining.min(POSITION_DELETE_BATCH_ROWS));
             for position in positions.iter() {
                 chunk.push(i64::from(position));
                 if chunk.len() == POSITION_DELETE_BATCH_ROWS {
-                    writer.write(self.record_batch(
-                        &referenced_data_file,
-                        std::mem::take(&mut chunk),
-                    )?)?;
-                    chunk = Vec::with_capacity(POSITION_DELETE_BATCH_ROWS);
+                    remaining = remaining.saturating_sub(POSITION_DELETE_BATCH_ROWS);
+                    let next_chunk =
+                        Vec::with_capacity(remaining.min(POSITION_DELETE_BATCH_ROWS));
+                    let ready = mem::replace(&mut chunk, next_chunk);
+                    writer.write(self.record_batch(&file_values, ready)?)?;
                 }
             }
             if !chunk.is_empty() {
-                writer.write(self.record_batch(&referenced_data_file, chunk)?)?;
+                writer.write(self.record_batch(&file_values, chunk)?)?;
             }
             for delete_file in writer.close()? {
-                outputs.push(RowDeleteOutput {
+                outputs.push(WrittenDeleteFile {
                     delete_file,
-                    referenced_data_files: vec![referenced_data_file.to_string()],
+                    referenced_data_files: vec![referenced_data_file.to_owned()],
                     removed_delete_files: Vec::new(),
                 });
             }
@@ -108,9 +116,9 @@ impl PositionDeleteSink {
     fn build_writer(
         &self,
         partition_key: Option<PartitionKey>,
-    ) -> IcebergResult<ParquetPositionDeleteFileWriter> {
+    ) -> IcebergResult<IcebergParquetPositionDeleteWriter> {
         let file_name_generator = DefaultFileNameGenerator::new(
-            format!("delete-{}", uuid::Uuid::now_v7()),
+            format!("delete-{}", Uuid::now_v7()),
             None,
             DataFileFormat::Parquet,
         );
@@ -131,15 +139,14 @@ impl PositionDeleteSink {
 
     fn record_batch(
         &self,
-        referenced_data_file: &str,
+        file_values: &ArrayRef,
         positions: Vec<i64>,
     ) -> IcebergResult<RecordBatch> {
         let file_keys = UInt8Array::from_value(0, positions.len());
-        let file_values: ArrayRef = Arc::new(StringArray::from_iter_values(
-            std::iter::once(referenced_data_file),
-        ));
-        let file_array: ArrayRef =
-            Arc::new(UInt8DictionaryArray::try_new(file_keys, file_values)?);
+        let file_array: ArrayRef = Arc::new(UInt8DictionaryArray::try_new(
+            file_keys,
+            Arc::clone(file_values),
+        )?);
         let pos_array: ArrayRef = Arc::new(Int64Array::from(positions));
         Ok(RecordBatch::try_new(
             Arc::clone(&self.batch_schema),

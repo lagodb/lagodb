@@ -6,10 +6,10 @@ use crate::managed_table::ManagedResult;
 use crate::managed_table::options::ResolvedIcebergOptions;
 use crate::managed_table::storage::StorageContext;
 use crate::managed_table::transaction::ManagedTransaction;
-use crate::write::PreparedTablePropertyUpdate;
+use crate::write::TablePropertyUpdate;
 
 pub(crate) struct ManagedTablePropertyUpdate {
-    update: PreparedTablePropertyUpdate,
+    update: TablePropertyUpdate,
 }
 
 impl ManagedTablePropertyUpdate {
@@ -18,7 +18,7 @@ impl ManagedTablePropertyUpdate {
     /// resolver supplies the CREATE default before this object is constructed.
     pub(crate) fn from_options(options: ResolvedIcebergOptions) -> Self {
         Self {
-            update: PreparedTablePropertyUpdate::new(
+            update: TablePropertyUpdate::new(
                 options.format_version(),
                 options.properties(),
             ),
@@ -36,6 +36,6 @@ impl ManagedTablePropertyUpdate {
         let tracker = ManagedTransaction::current();
         let loaded = tracker.begin_table_modify(rel.oid(), &file_io)?;
         self.update.validate_base_metadata(&loaded.metadata)?;
-        tracker.stage_table_property_update(rel.oid(), self.update, &file_io)
+        tracker.stage_property_update(rel.oid(), self.update, &file_io)
     }
 }

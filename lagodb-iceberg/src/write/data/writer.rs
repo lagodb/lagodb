@@ -21,6 +21,7 @@ use iceberg_lite::writer::partitioning::PartitioningWriter;
 use iceberg_lite::writer::partitioning::fanout_writer::FanoutWriter;
 use iceberg_lite::writer::{IcebergWriter, IcebergWriterBuilder};
 use parquet::file::properties::WriterProperties;
+use uuid::Uuid;
 
 use crate::error::IcebergResult;
 
@@ -132,7 +133,7 @@ impl TableDataWriter {
     ) -> IcebergResult<ParquetDataFileWriterBuilder> {
         let location_generator = DefaultLocationGenerator::new(table_metadata)?;
         let file_name_generator = DefaultFileNameGenerator::new(
-            format!("insert-{}", uuid::Uuid::now_v7()),
+            format!("insert-{}", Uuid::now_v7()),
             None,
             DataFileFormat::Parquet,
         );

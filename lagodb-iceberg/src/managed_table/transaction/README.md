@@ -34,7 +34,7 @@ row-level isolation policy to Iceberg `Serializable`, but metadata visibility
 remains statement-scoped and the AM does not yet participate in PostgreSQL's
 SSI predicate-lock/read-write dependency tracking. This is an explicitly
 incomplete PostgreSQL `SERIALIZABLE` implementation; see
-`write::isolation::PgTransactionIsolation`.
+`isolation::PgTransactionIsolation`.
 
 `write.delete.isolation-level`, `write.update.isolation-level`, and
 `write.merge.isolation-level` are accepted as Iceberg table options with
@@ -47,10 +47,10 @@ to `Serializable`.
 ## Current `ManagedTransaction` behavior
 
 `ManagedTransaction` keeps a transaction-local action log
-(`write::transaction::TxTableActionLog`) per modified Iceberg table. The log
+(`write::transaction::TableActionLog`) per modified Iceberg table. The log
 preserves the order of prepared schema updates, table-property updates, data
 epochs, TRUNCATE, DROP, and the provider's exclusive VACUUM action. A data epoch
-holds immutable `TxWriteBatch`es, each the complete `SnapshotDelta` (added data
+holds immutable `StagedWrite`s, each the complete `SnapshotDelta` (added data
 files and position delete files) and conflict validation of one executor or
 COPY command, tagged with that command's CID. None of these actions are written
 to Iceberg metadata during statement execution.
@@ -67,7 +67,7 @@ current_table_metadata
 
 Executor reads use `table_metadata_at`, which chooses the committed metadata
 pointer visible to the executor's PostgreSQL snapshot and attaches only the
-batches whose CID that snapshot can see (`TxTableActionLog::visible_delta`). The
+writes whose CID that snapshot can see (`TableActionLog::visible_delta`). The
 read schema always follows the current definition. Table properties on executor
 reads continue to come from that committed data baseline, so `ALTER TABLE ...
 SET/RESET` changes to scan properties (such as `read.split.*`) take effect on
@@ -87,24 +87,23 @@ begin_table_modify
   -> current_table_metadata(relid, file_io)          // latest committed metadata + action overlay
 ```
 
-A finished write session publishes its output as one batch in the current data
-epoch:
+A finished write session publishes its output as one staged write in the current
+data epoch:
 
 ```text
-stage_batch(relid, TxWriteBatch)
-  -> TableTransactionState::record_batch
-       -> TxTableActionLog::record_batch             // appended to the current data epoch
+stage_write(relid, StagedWrite)
+  -> TableTransactionState::stage_write
+       -> TableActionLog::stage_write                // appended to the current data epoch
 ```
 
 DDL stages its actions through `stage_schema_update`,
-`stage_table_property_update`, `stage_truncate`, and `stage_drop`; VACUUM stages
+`stage_property_update`, `stage_truncate`, and `stage_drop`; VACUUM stages
 one exclusive action through `stage_vacuum`.
 
-Each mutation inside a savepoint stores a lightweight
-`TxTableActionLogMarker` history frame: the action length plus the current data
-epoch's batch marker, when the last action is a data epoch. `ROLLBACK TO SAVEPOINT` truncates
-the action log back to that marker, then truncates the current data epoch if it
-existed. Top-level mutations do not need history frames because top-level abort
+The first mutation at each savepoint level stores a single lightweight
+`TableActionLogMarker` baseline frame: the action length plus the current data
+epoch's write marker, when the last action is a data epoch. `ROLLBACK TO SAVEPOINT` rewinds
+the action log back to that marker in one step. Top-level mutations do not need history frames because top-level abort
 drops the whole transaction state.
 
 The top-level pre-commit path is the only place that writes Iceberg metadata:
@@ -114,7 +113,7 @@ on_pre_commit
   -> commit_all
        -> IcebergMetadata::get(relid)                         // latest committed base
        -> TableMetadata::read_from(file_io, &latest_location)
-       -> apply staged actions in log order (TxTableCommitPlan)
+       -> apply staged actions in log order (TableCommitPlan)
        -> Transaction::commit(&StagedCatalog)                 // writes manifests/metadata
        -> IcebergMetadata::cas_update(expected = latest_location)
        -> on conflict: read latest base and retry, up to the configured limit
@@ -128,9 +127,9 @@ from the base location to the newly written metadata location.
 
 This design deliberately uses one materialization path for append-only and mixed
 append/delete transactions. INSERT, COPY, DELETE, and UPDATE all stage
-`TxWriteBatch`es, so they share the same read and commit semantics. DELETE and
+`StagedWrite`s, so they share the same read and commit semantics. DELETE and
 UPDATE stage position deletes; equality deletes are intentionally not staged
-(see `ManagedTransaction::stage_batch`).
+(see `ManagedTransaction::stage_write`).
 
 ## Why this is the current shape
 

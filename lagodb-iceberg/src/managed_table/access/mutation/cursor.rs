@@ -10,7 +10,7 @@ use crate::managed_table::access::mutation::{
 };
 use crate::scan::PositionedBatches;
 use crate::scan::batch::{ArrowBatches, RowLocationLayout, RowPositions};
-use crate::write::IcebergFileId;
+use crate::write::DataFileId;
 
 /// Row-location-bearing cursor for a managed-table modification scan.
 pub(crate) struct ManagedMutationCursor {
@@ -50,7 +50,7 @@ impl ManagedMutationCursor {
 struct MutationBoundBatch {
     decoded: BoundBatch,
     positions: RowPositions,
-    file_id: IcebergFileId,
+    file_id: DataFileId,
 }
 
 struct MutationBatchCursor {
@@ -93,7 +93,7 @@ impl MutationBatchCursor {
         }))
     }
 
-    /// Emit one modification row and encode its Iceberg row identity into the
+    /// Emit one modification row and encode its synthetic TID into the
     /// PostgreSQL `ctid` carried by the plan.
     fn next_into_slot(&mut self, out: &mut SlotDatumWriter<'_>) -> AmResult<bool> {
         loop {
@@ -139,18 +139,18 @@ struct ModifyCursorContext {
     table_oid: pg_sys::Oid,
     /// Adjacent batches from one `FileReadRequest` reuse the registry result
     /// without hashing or allocating the path again.
-    last_file: Option<(Box<str>, IcebergFileId)>,
+    last_file: Option<(Box<str>, DataFileId)>,
 }
 
 impl ModifyCursorContext {
-    fn register_file(&mut self, path: &str) -> AmResult<IcebergFileId> {
+    fn register_file(&mut self, path: &str) -> AmResult<DataFileId> {
         if let Some((cached_path, file_id)) = self.last_file.as_ref()
             && cached_path.as_ref() == path
         {
             return Ok(*file_id);
         }
 
-        // RelationRowRegistry remains the sole file-path interner and ID
+        // RelationMutationRegistry remains the sole file-path interner and ID
         // authority. Its transaction/relation-scoped mapping guarantees that
         // every registration of the same path returns the same file ID.
         let source = IcebergFileSource::new(path);

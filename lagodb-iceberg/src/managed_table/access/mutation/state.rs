@@ -3,69 +3,42 @@
 use std::collections::BTreeSet;
 
 use iceberg_lite::io::FileIO;
-use iceberg_lite::spec::{DataFile, FormatVersion};
+use iceberg_lite::spec::FormatVersion;
 use iceberg_lite::transaction::{RowDeltaValidation, RowLevelCommand};
 use lagodb_core::handles::RelationHandle;
 use lagodb_core::prelude::*;
+use lagodb_core::transaction::current_nest_level;
 use pgrx::pg_sys;
 
-use super::plan::{ModifyCommand, TargetDependency, ValidationPlan};
+use super::plan::{TargetDependency, ValidationPlan};
 use super::row_identity::{IcebergModifyQueryState, IcebergModifyScanContext};
 use crate::config::mutation_buffer_flush_bytes;
 use crate::error::IcebergError;
+use crate::isolation::PgTransactionIsolation;
 use crate::managed_table::ManagedResult;
+use crate::managed_table::access::mutation::plan::ModifyCommand;
 use crate::managed_table::options::IcebergTableOptions;
 use crate::managed_table::storage::StorageContext;
 use crate::managed_table::transaction::ManagedTransaction;
 use crate::schema::{IcebergTableKind, RelationLayout};
-use crate::write::PgTransactionIsolation;
 use crate::write::{
-    DataFileSink, IcebergRowIdentity, MutationSinks, RowDeleteClaim, RowDeleteOutput,
-    RowDeleteState, TxWriteBatch,
+    DataFileSink, DeleteSink, MutationClaim, MutationOutput, MutationSession,
+    MutationSinks, SyntheticTid,
 };
 
-/// Final output of one relation-local PostgreSQL ModifyTable session.
-struct StatementOutcome {
-    command: ModifyCommand,
-    target_dependency: TargetDependency,
-    new_data_files: Vec<DataFile>,
-    row_delete_files: Vec<RowDeleteOutput>,
-    referenced_data_files: BTreeSet<String>,
-}
-
-impl StatementOutcome {
-    fn has_delta(&self) -> bool {
-        !self.new_data_files.is_empty() || !self.row_delete_files.is_empty()
-    }
-
-    fn row_delta_validation(
-        &self,
-    ) -> ManagedResult<Option<(RowLevelCommand, Option<i64>)>> {
-        if !self.has_delta() {
-            return Ok(None);
-        }
-        let Some(command) = self.command.validation_command() else {
-            return Ok(None);
-        };
-        match self.target_dependency {
-            TargetDependency::Independent => Ok(None),
-            dependency => Ok(Some((command, dependency.required_snapshot()?))),
-        }
-    }
-}
-
-/// Iceberg mutation state for INSERT/UPDATE/DELETE/MERGE operations.
+/// Iceberg mutation state for INSERT/UPDATE/DELETE/MERGE/COPY operations.
 ///
 /// Constructed eagerly: storage context, schemas, and writer are all wired up
-/// by the time this struct exists. `MutationSinks` encodes the action
-/// capability selected by PostgreSQL, while `ValidationPlan` retains the
-/// command/dependency decisions needed after writers finish.
+/// by the time this struct exists. `MutationSession` owns the active sinks and
+/// unpublished-write guard directly without per-row `Option` checks and
+/// finalizes them once, while `ValidationPlan` retains the command/dependency
+/// decisions needed after writers finish.
 pub struct IcebergModifyState {
     rel_oid: pg_sys::Oid,
     command_id: pg_sys::CommandId,
     file_io: FileIO,
     validation: ValidationPlan,
-    sinks: MutationSinks,
+    session: MutationSession,
 }
 
 impl AmModifyState for IcebergModifyState {
@@ -84,7 +57,8 @@ impl AmModifyState for IcebergModifyState {
         new: TupleSlotRow<'_>,
         _context: MutationWriteContext,
     ) -> AmResult<()> {
-        self.sinks.insert(new)?;
+        // SAFETY: `new` comes from the relation bound during `Self::open`.
+        unsafe { self.session.insert(new)? };
         Ok(())
     }
 
@@ -93,12 +67,14 @@ impl AmModifyState for IcebergModifyState {
         row_id: ItemPointer,
         _old: TupleSlotRow<'_>,
         new: TupleSlotRow<'_>,
-        context: MutationUpdateContext<'_>,
+        _context: MutationUpdateContext<'_>,
     ) -> AmResult<MutationOutcome> {
-        let identity = IcebergRowIdentity::decode(&row_id)?;
-        Ok(match self.sinks.update(identity, new, context.cid)? {
-            RowDeleteClaim::FirstTouch => MutationOutcome::Applied,
-            RowDeleteClaim::PreviouslyModified {
+        let tid = SyntheticTid::decode(&row_id)?;
+        // SAFETY: `new` comes from the relation bound during `Self::open`.
+        let claim = unsafe { self.session.update(tid, new)? };
+        Ok(match claim {
+            MutationClaim::FirstTouch => MutationOutcome::Applied,
+            MutationClaim::PreviouslyModified {
                 modifying_command_id,
             } => MutationOutcome::AlreadyModifiedInCurrentTransaction {
                 modifying_command_id,
@@ -109,12 +85,13 @@ impl AmModifyState for IcebergModifyState {
     fn delete_slot(
         &mut self,
         row_id: ItemPointer,
-        context: MutationDeleteContext<'_>,
+        _context: MutationDeleteContext<'_>,
     ) -> AmResult<MutationOutcome> {
-        let identity = IcebergRowIdentity::decode(&row_id)?;
-        Ok(match self.sinks.delete(identity, context.cid)? {
-            RowDeleteClaim::FirstTouch => MutationOutcome::Applied,
-            RowDeleteClaim::PreviouslyModified {
+        let tid = SyntheticTid::decode(&row_id)?;
+        let claim = self.session.delete(tid)?;
+        Ok(match claim {
+            MutationClaim::FirstTouch => MutationOutcome::Applied,
+            MutationClaim::PreviouslyModified {
                 modifying_command_id,
             } => MutationOutcome::AlreadyModifiedInCurrentTransaction {
                 modifying_command_id,
@@ -125,7 +102,7 @@ impl AmModifyState for IcebergModifyState {
     fn abort_modify(&mut self) {
         // Best-effort in-memory cleanup; persistent artifacts are unwound by
         // ResourceOwner cleanup (see the orphan-file note in `end_modify`).
-        self.sinks.abort();
+        self.session.abort();
     }
 
     fn end_modify(&mut self) -> AmResult<()> {
@@ -134,8 +111,7 @@ impl AmModifyState for IcebergModifyState {
         // `register_object_file_staged()` / `mark_object_file_uploaded()`, and
         // `StorageTransactionResource::on_abort` unlinks staging files or
         // issues remote deletes on abort.
-        let outcome = self.finish_statement()?;
-        self.stage_statement(outcome)?;
+        self.finish_and_stage()?;
         Ok(())
     }
 }
@@ -161,13 +137,12 @@ impl AmCopySession for IcebergModifyState {
     }
 
     fn end_copy(&mut self) -> AmResult<()> {
-        let outcome = self.finish_statement()?;
-        self.stage_statement(outcome)?;
+        self.finish_and_stage()?;
         Ok(())
     }
 
     fn abort_copy(&mut self) {
-        self.sinks.abort();
+        self.session.abort();
     }
 
     fn tuple_insert_slot(
@@ -176,7 +151,8 @@ impl AmCopySession for IcebergModifyState {
         _cid: pg_sys::CommandId,
         _options: i32,
     ) -> AmResult<()> {
-        self.sinks.insert(row)?;
+        // SAFETY: `row` comes from the relation bound during `Self::open`.
+        unsafe { self.session.insert(row)? };
         Ok(())
     }
 
@@ -186,12 +162,12 @@ impl AmCopySession for IcebergModifyState {
         _cid: pg_sys::CommandId,
         _options: i32,
     ) -> AmResult<()> {
-        let sink = self.sinks.data_sink_mut()?;
-        for row in rows.iter() {
-            // SAFETY: every slot in this multi-insert callback belongs to the
-            // relation whose bound plan owns `sink`.
-            unsafe { sink.append(row)? };
+        if rows.is_empty() {
+            return Ok(());
         }
+        // SAFETY: every slot in this multi-insert callback belongs to the
+        // relation bound during `Self::open`.
+        unsafe { self.session.insert_batch(rows.iter())? };
         Ok(())
     }
 }
@@ -207,6 +183,7 @@ impl IcebergModifyState {
         >,
     ) -> AmResult<Self> {
         let command_id = context.command_id();
+        let nest_level = current_nest_level();
         let (query_state, cmd_type, actions, scan_context) = context.into_parts();
         let command = ModifyCommand::from_pg(cmd_type)?;
         let target_dependency = TargetDependency::from_context(scan_context.as_ref());
@@ -217,8 +194,8 @@ impl IcebergModifyState {
 
         // Registers the relation with the per-transaction tracker, rebases
         // pending changes, and returns the base metadata in one step.
-        let loaded =
-            ManagedTransaction::current().begin_table_modify(rel_oid, &file_io)?;
+        let tracker = ManagedTransaction::current();
+        let loaded = tracker.begin_table_modify(rel_oid, &file_io)?;
         let writes_position_deletes =
             actions.writes_position_deletes() && scan_context.is_some();
         if writes_position_deletes
@@ -229,7 +206,6 @@ impl IcebergModifyState {
             )
             .into());
         }
-        let iceberg_schema = loaded.metadata.current_schema().clone();
         let validation = ValidationPlan::new(
             command,
             target_dependency,
@@ -237,56 +213,87 @@ impl IcebergModifyState {
             transaction_isolation,
             scan_context.as_ref(),
         )?;
-        let writer_properties = IcebergTableOptions::writer_properties(rel)?;
+        let needs_parquet_writer = actions.writes_rows()
+            || (writes_position_deletes
+                && DeleteSink::requires_parquet_writer(
+                    loaded.metadata.format_version(),
+                ));
+        let writer_properties = if needs_parquet_writer {
+            Some(IcebergTableOptions::writer_properties(rel)?)
+        } else {
+            None
+        };
 
         let data_sink = if actions.writes_rows() {
             // The shared relation layout drives the read and write column
             // mappings, keeping dropped-column and type-position handling
             // consistent. DELETE-only sessions do not allocate it.
             let relation_layout = RelationLayout::from_relation(rel)?;
+            let writer_properties = writer_properties
+                .as_ref()
+                .expect("row-writing mutation initializes Parquet writer properties");
             Some(DataFileSink::new(
                 IcebergTableKind::Managed,
                 &file_io,
-                &iceberg_schema,
+                loaded.metadata.current_schema(),
                 &relation_layout,
                 &loaded.metadata,
-                &writer_properties,
+                writer_properties,
                 mutation_buffer_flush_bytes(),
             )?)
         } else {
             None
         };
 
-        let row_delete_state = if writes_position_deletes {
-            let row_registry =
+        let delete_sink = if writes_position_deletes {
+            let registry =
                 query_state.update(|state| state.relation_registry(rel_oid))?;
-            let scan_tasks = scan_context
+            let task_inventory = scan_context
                 .as_ref()
                 .ok_or(IcebergError::InvariantViolated(
                     "position-delete write has no mutation scan context",
                 ))?
-                .scan_tasks();
-            Some(RowDeleteState::new(
-                loaded.metadata.format_version(),
+                .task_inventory();
+            Some(DeleteSink::new(
                 &file_io,
                 &loaded.metadata,
-                &writer_properties,
-                row_registry,
-                scan_tasks,
+                writer_properties,
+                registry,
+                command_id,
+                nest_level,
+                task_inventory,
             )?)
         } else {
             None
         };
 
-        let sinks = MutationSinks::new(data_sink, row_delete_state)?;
+        let sinks = MutationSinks::new(data_sink, delete_sink)?;
+        let active_write =
+            tracker.begin_active_write(rel_oid, command_id, nest_level)?;
 
         Ok(Self {
             rel_oid,
             command_id,
             file_io,
             validation,
-            sinks,
+            session: MutationSession::new(sinks, active_write),
         })
+    }
+
+    fn row_delta_validation(
+        &self,
+        output: &MutationOutput,
+    ) -> ManagedResult<Option<(RowLevelCommand, Option<i64>)>> {
+        if !output.has_delta() {
+            return Ok(None);
+        }
+        let Some(command) = self.validation.command.validation_command() else {
+            return Ok(None);
+        };
+        match self.validation.target_dependency {
+            TargetDependency::Independent => Ok(None),
+            dependency => Ok(Some((command, dependency.required_snapshot()?))),
+        }
     }
 
     fn build_validation(
@@ -316,34 +323,23 @@ impl IcebergModifyState {
         Ok(validation)
     }
 
-    fn finish_statement(&mut self) -> ManagedResult<StatementOutcome> {
-        let new_data_files = self.sinks.finish_data_files()?;
-        let referenced_data_files = self.sinks.referenced_data_files()?;
-        let row_delete_files = self.sinks.finish_position_deletes()?;
-        Ok(StatementOutcome {
-            command: self.validation.command,
-            target_dependency: self.validation.target_dependency,
-            new_data_files,
-            row_delete_files,
-            referenced_data_files,
-        })
-    }
-
-    fn stage_statement(&mut self, outcome: StatementOutcome) -> ManagedResult<()> {
-        let validation = match outcome.row_delta_validation()? {
+    fn finish_and_stage(&mut self) -> ManagedResult<()> {
+        let output = self.session.finish()?;
+        let validation = match self.row_delta_validation(&output)? {
             Some((command, starting_snapshot_id)) => Some(self.build_validation(
                 command,
                 starting_snapshot_id,
-                outcome.referenced_data_files,
+                output.referenced_data_files(),
             )?),
             None => None,
         };
-        let batch = TxWriteBatch::new(
-            self.command_id,
-            outcome.new_data_files,
-            outcome.row_delete_files,
-            validation,
+        let write = output.into_staged_write(self.command_id, validation)?;
+        ManagedTransaction::current().stage_write(
+            self.rel_oid,
+            write,
+            &self.file_io,
         )?;
-        ManagedTransaction::current().stage_batch(self.rel_oid, batch, &self.file_io)
+        self.session.complete();
+        Ok(())
     }
 }

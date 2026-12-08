@@ -1,25 +1,26 @@
 //! Catalog-independent Iceberg table-property updates.
 //!
-//! This value contains only Iceberg format state. The AM and a future writable
-//! FDW may construct it from different PostgreSQL option surfaces and publish
-//! the resulting transaction through different catalogs.
+//! This value contains only Iceberg format state. Managed tables and writable
+//! FDW adapters may construct it from different PostgreSQL option surfaces and
+//! publish the resulting transaction through different catalogs.
 
 use std::collections::HashMap;
 
-use crate::error::IcebergResult;
 use iceberg_lite::spec::{FormatVersion, TableMetadata};
 use iceberg_lite::transaction::{ApplyTransactionAction, Transaction};
 
-/// Effective Iceberg format version and table properties already resolved by
-/// a catalog adapter. Applying the update extends the property map, leaving
-/// properties not owned by that adapter untouched.
+use crate::error::IcebergResult;
+
+/// Effective Iceberg format version and table properties resolved by a catalog
+/// adapter. Applying the update extends the property map, leaving properties
+/// not owned by that adapter untouched.
 #[derive(Debug, Clone)]
-pub(crate) struct PreparedTablePropertyUpdate {
+pub(crate) struct TablePropertyUpdate {
     format_version: FormatVersion,
     effective_properties: HashMap<String, String>,
 }
 
-impl PreparedTablePropertyUpdate {
+impl TablePropertyUpdate {
     pub(crate) fn new(
         format_version: FormatVersion,
         effective_properties: HashMap<String, String>,
@@ -51,7 +52,7 @@ impl PreparedTablePropertyUpdate {
         Ok(())
     }
 
-    pub(crate) fn apply_to_metadata(
+    pub(super) fn apply_to_metadata(
         &self,
         metadata: &TableMetadata,
     ) -> IcebergResult<TableMetadata> {
@@ -64,7 +65,7 @@ impl PreparedTablePropertyUpdate {
             .metadata)
     }
 
-    pub(crate) fn apply_to_transaction(
+    pub(super) fn apply_to_transaction(
         &self,
         mut transaction: Transaction,
     ) -> IcebergResult<Transaction> {

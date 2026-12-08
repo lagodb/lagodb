@@ -8,11 +8,11 @@ mod tests {
     use crate::managed_table::access::mutation::{
         IcebergFileSource, IcebergModifyQueryState,
     };
-    use crate::write::RelationRowRegistry;
+    use crate::write::RelationMutationRegistry;
 
     #[pgrx::pg_test(schema = "tests")]
     fn independent_query_states_share_transaction_file_ids_despite_scan_order() {
-        let registry = RelationRowRegistry::default();
+        let registry = RelationMutationRegistry::default();
         let mut first_query = IcebergModifyQueryState::default();
         let mut second_query = IcebergModifyQueryState::default();
         let relation_oid: pg_sys::Oid = 41.into();

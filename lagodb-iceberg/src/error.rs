@@ -34,8 +34,8 @@ pub enum IcebergError {
     )]
     FileIdLimitExceeded { max_files: usize },
 
-    #[error("Iceberg row identity exceeds the synthetic ctid capacity")]
-    RowIdentityLimitExceeded,
+    #[error("Iceberg tuple position exceeds the synthetic ctid capacity")]
+    SyntheticTidLimitExceeded,
 
     #[error("unknown Iceberg file ID {file_id}")]
     UnknownFileId { file_id: u32 },
@@ -95,6 +95,11 @@ pub enum IcebergError {
     #[error("invariant violation in iceberg: {0}")]
     InvariantViolated(&'static str),
 
+    #[error(
+        "cannot read an Iceberg table while earlier unpublished writes to it are still active in the same transaction"
+    )]
+    UnpublishedWriteReadUnsupported,
+
     #[error("{0}")]
     NotImplemented(&'static str),
 }
@@ -109,7 +114,7 @@ impl SqlStateError for IcebergError {
             IcebergError::ArrowConversion(conv) => conv.sql_error_code(),
 
             IcebergError::FileIdLimitExceeded { .. }
-            | IcebergError::RowIdentityLimitExceeded => {
+            | IcebergError::SyntheticTidLimitExceeded => {
                 PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED
             }
 
@@ -152,7 +157,8 @@ impl SqlStateError for IcebergError {
                 PgSqlErrorCode::ERRCODE_INTERNAL_ERROR
             }
 
-            IcebergError::NotImplemented(_) => {
+            IcebergError::UnpublishedWriteReadUnsupported
+            | IcebergError::NotImplemented(_) => {
                 PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED
             }
         }

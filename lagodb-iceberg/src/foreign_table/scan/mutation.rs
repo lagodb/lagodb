@@ -10,7 +10,7 @@ use super::super::options::ForeignTableIdentity;
 use crate::error::IcebergResult;
 use crate::scan::{PositionedBatches, PreparedScan};
 use crate::schema::RelationLayout;
-use crate::write::PlannedMutationTasks;
+use crate::write::MutationTaskInventory;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ForeignMutationScan {
@@ -24,7 +24,7 @@ struct ForeignMutationScanInner {
     table: Table,
     layout: RelationLayout,
     starting_snapshot_id: Option<i64>,
-    tasks: Rc<PlannedMutationTasks>,
+    task_inventory: Rc<MutationTaskInventory>,
 }
 
 impl ForeignMutationScan {
@@ -43,7 +43,7 @@ impl ForeignMutationScan {
                 table,
                 layout,
                 starting_snapshot_id,
-                tasks: Rc::new(PlannedMutationTasks::new(tasks)),
+                task_inventory: Rc::new(MutationTaskInventory::new(tasks)),
             }),
         }
     }
@@ -68,14 +68,14 @@ impl ForeignMutationScan {
         self.inner.starting_snapshot_id
     }
 
-    pub(crate) fn tasks(&self) -> Rc<PlannedMutationTasks> {
-        Rc::clone(&self.inner.tasks)
+    pub(crate) fn task_inventory(&self) -> Rc<MutationTaskInventory> {
+        Rc::clone(&self.inner.task_inventory)
     }
 
     pub(crate) fn open_positioned_batches(
         &self,
         prepared: &PreparedScan,
     ) -> IcebergResult<PositionedBatches> {
-        prepared.open_positioned_batches(self.inner.tasks.shared_tasks())
+        prepared.open_positioned_batches(self.inner.task_inventory.shared_tasks())
     }
 }

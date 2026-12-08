@@ -3,33 +3,32 @@
 use arrow_array::RecordBatch;
 use lagodb_arrow::{ArrowColumnDecoder, BoundBatch};
 use lagodb_core::fdw::{ForeignScanError, ScanSlotWriter};
-use lagodb_core::handles::ValidItemPointer;
 
 use crate::error::IcebergError;
 use crate::scan::PositionedBatches;
 use crate::scan::batch::{ArrowBatches, RowLocationLayout, RowPositions};
-use crate::write::{IcebergFileId, IcebergRowIdentity, RelationRowRegistry};
+use crate::write::{DataFileId, RelationMutationRegistry, SyntheticTid};
 
 struct MutationBoundBatch {
     decoded: BoundBatch,
     positions: RowPositions,
-    file_id: IcebergFileId,
+    file_id: DataFileId,
 }
 
 pub(super) struct ForeignMutationCursor {
     source: ArrowBatches,
     decoder: ArrowColumnDecoder,
-    registry: RelationRowRegistry,
+    registry: RelationMutationRegistry,
     current: Option<MutationBoundBatch>,
     row_location_layout: Option<RowLocationLayout>,
     row_index: usize,
-    last_file: Option<(Box<str>, IcebergFileId)>,
+    last_file: Option<(Box<str>, DataFileId)>,
 }
 
 impl ForeignMutationCursor {
     pub(super) fn new(
         batches: PositionedBatches,
-        registry: RelationRowRegistry,
+        registry: RelationMutationRegistry,
     ) -> Self {
         Self {
             source: batches.source,
@@ -51,7 +50,11 @@ impl ForeignMutationCursor {
                 && self.row_index < bound.decoded.num_rows()
             {
                 let row_index = self.row_index;
+                // SAFETY: `columns` is dropped before `write_item_pointer`
+                // stores this row's synthetic TID in the same scan slot.
                 let mut columns = unsafe { output.datum_columns() };
+                // SAFETY: `PositionedBatches` compiled `decoder` against the
+                // target foreign relation layout and slot width.
                 unsafe {
                     self.decoder.write_row_unchecked(
                         &bound.decoded,
@@ -60,14 +63,9 @@ impl ForeignMutationCursor {
                     )
                 }
                 .map_err(IcebergError::from)?;
+                // SAFETY: `positions` belongs to `bound` and shares its row count.
                 let position = unsafe { bound.positions.get_unchecked(row_index) };
-                let identity = IcebergRowIdentity::encode(bound.file_id, position)?;
-                let valid = unsafe {
-                    ValidItemPointer::new_unchecked(
-                        identity.block_number,
-                        identity.offset,
-                    )
-                };
+                let valid = SyntheticTid::encode(bound.file_id, position)?;
                 output.write_item_pointer(&valid);
                 self.row_index += 1;
                 return Ok(true);
@@ -108,6 +106,8 @@ impl ForeignMutationCursor {
                 layout
             }
         };
+        // SAFETY: `batch` comes from the positioned reader projection used to
+        // construct `row_location_layout`; empty batches do not read `_file`.
         let locations = unsafe { layout.bind(&batch) }?;
         let Some(locations) = locations else {
             return Ok(None);
@@ -124,10 +124,7 @@ impl ForeignMutationCursor {
         }))
     }
 
-    fn register_file(
-        &mut self,
-        path: &str,
-    ) -> Result<IcebergFileId, ForeignScanError> {
+    fn register_file(&mut self, path: &str) -> Result<DataFileId, ForeignScanError> {
         if let Some((cached, file_id)) = self.last_file.as_ref()
             && cached.as_ref() == path
         {

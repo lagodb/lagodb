@@ -10,7 +10,7 @@ use pgrx::pg_sys;
 use super::ForeignTableTransaction;
 use crate::error::IcebergResult;
 use crate::foreign_table::error::IcebergFdwError;
-use crate::write::RelationRowRegistry;
+use crate::write::RelationMutationRegistry;
 
 #[derive(Debug, Clone, Copy)]
 struct StagedRelation {
@@ -72,7 +72,7 @@ struct ForeignTableGeneration {
     base: Table,
     origin: ForeignTableOrigin,
     transaction: ForeignTableTransaction,
-    row_registry: RelationRowRegistry,
+    mutation_registry: RelationMutationRegistry,
 }
 
 impl ForeignTableGeneration {
@@ -81,7 +81,7 @@ impl ForeignTableGeneration {
             base,
             origin: ForeignTableOrigin::Published,
             transaction: ForeignTableTransaction::new(),
-            row_registry: RelationRowRegistry::default(),
+            mutation_registry: RelationMutationRegistry::default(),
         }
     }
 
@@ -98,7 +98,7 @@ impl ForeignTableGeneration {
                 relation: StagedRelation::new(relation_oid, nest_level),
             },
             transaction: ForeignTableTransaction::new(),
-            row_registry: RelationRowRegistry::default(),
+            mutation_registry: RelationMutationRegistry::default(),
         }
     }
 
@@ -151,7 +151,7 @@ impl ForeignTableGeneration {
             return Ok(false);
         }
         relation.dropped_at = Some(level);
-        self.transaction.record_drop(level)?;
+        self.transaction.stage_drop(level)?;
         Ok(true)
     }
 
@@ -160,7 +160,7 @@ impl ForeignTableGeneration {
             relation.rollback_to_level(level);
         }
         self.transaction.rollback_to_level(level);
-        self.row_registry.rollback_to_level(level);
+        self.mutation_registry.rollback_to_level(level);
     }
 
     fn promote_to_level(&mut self, level: i32) {
@@ -176,7 +176,7 @@ impl ForeignTableGeneration {
             relation.promote_to_level(level);
         }
         self.transaction.promote_to_level(level);
-        self.row_registry.promote_to_level(level);
+        self.mutation_registry.promote_to_level(level);
     }
 
     fn iceberg_transaction(&self) -> Transaction {
@@ -253,8 +253,8 @@ impl ForeignTableState {
         &mut self.current.transaction
     }
 
-    pub(super) fn row_registry(&self) -> RelationRowRegistry {
-        self.current.row_registry.clone()
+    pub(super) fn mutation_registry(&self) -> RelationMutationRegistry {
+        self.current.mutation_registry.clone()
     }
 
     pub(super) fn has_catalog_changes(&self) -> bool {
