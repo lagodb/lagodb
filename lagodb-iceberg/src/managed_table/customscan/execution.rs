@@ -4,6 +4,7 @@ use core::ffi::c_void;
 
 use crate::scan::parallel::PostgresParallelExecution;
 use crate::scan::{PreparedScan, ReaderPredicate, SlotCursor};
+use lagodb_core::backend::BackendProcess;
 use lagodb_core::customscan::provider::{
     CustomScanError, NextSlotAttempt, NextSlotEmitter, NextSlotResult,
 };
@@ -68,7 +69,7 @@ impl PostgresParallelScan {
 
     pub(super) fn new(mut prepared: PreparedScan) -> Result<Self, CustomScanError> {
         let mut execution = PostgresParallelExecution::new();
-        if unsafe { pg_sys::ParallelWorkerNumber } < 0 {
+        if !BackendProcess::is_parallel_worker() {
             execution.prepare(&mut prepared)?;
         }
         Ok(Self {

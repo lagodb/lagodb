@@ -2,14 +2,19 @@
 
 use arrow_array::RecordBatch;
 use lagodb_arrow::{ArrowColumnDecoder, BoundBatch};
-use lagodb_core::prelude::*;
+use lagodb_core::tuple::SlotDatumWriter;
 
-use super::cursor::RowIdentity;
-use crate::error::IcebergError;
-use crate::managed_table::ManagedResult;
+use crate::error::{IcebergError, IcebergResult};
 use crate::scan::batch::{
     InterruptibleArrowBatches, RowLocationLayout, RowPositions,
 };
+
+/// Planned `(file_index, position)` key identifying a physical Iceberg row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RowIdentity {
+    pub(super) file_index: usize,
+    pub(super) position: u64,
+}
 
 /// Reader output in planned `(file, position)` order.
 ///
@@ -60,23 +65,48 @@ impl ReturnedRows {
     }
 
     /// The reader's current row, loading batches as needed; `None` at EOF.
-    pub(super) fn current(&mut self) -> AmResult<Option<ReturnedRow<'_>>> {
-        while !self.has_row() {
-            self.batch = None;
+    #[inline]
+    pub(super) fn current(&mut self) -> IcebergResult<Option<ReturnedRow<'_>>> {
+        if self.has_row() {
+            let batch = self
+                .batch
+                .as_ref()
+                .expect("has_row verified a live batch with unread rows");
+            Ok(Some(ReturnedRow {
+                decoder: &self.decoder,
+                batch,
+                file_index: self.file_index,
+                row: self.row,
+            }))
+        } else {
+            self.refill()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self) -> IcebergResult<Option<ReturnedRow<'_>>> {
+        self.batch = None;
+        let bound = loop {
             let Some(batch) = self.source.next().transpose()? else {
                 return Ok(None);
             };
-            self.batch = self.bind(batch)?;
-            self.row = 0;
-        }
-        Ok(self.batch.as_ref().map(|batch| ReturnedRow {
+            if let Some(bound) = self.bind(batch)? {
+                break bound;
+            }
+        };
+        debug_assert!(bound.decoded.num_rows() > 0);
+        self.row = 0;
+        let batch = self.batch.insert(bound);
+        Ok(Some(ReturnedRow {
             decoder: &self.decoder,
             batch,
             file_index: self.file_index,
-            row: self.row,
+            row: 0,
         }))
     }
 
+    #[inline]
     pub(super) fn consume(&mut self) {
         self.row += 1;
     }
@@ -84,23 +114,23 @@ impl ReturnedRows {
     /// Drive the reader to EOF and reject any row the plan did not request.
     /// A full read opens its trailing zero-row files here, which runs their
     /// footer record-count validation.
-    pub(super) fn finish(&mut self) -> AmResult<()> {
+    pub(super) fn finish(&mut self) -> IcebergResult<()> {
         if self.current()?.is_some() {
             return Err(IcebergError::InvariantViolated(
                 "ANALYZE reader returned an unrequested physical row",
-            )
-            .into());
+            ));
         }
         Ok(())
     }
 
+    #[inline]
     fn has_row(&self) -> bool {
         self.batch
             .as_ref()
             .is_some_and(|batch| self.row < batch.decoded.num_rows())
     }
 
-    fn bind(&mut self, batch: RecordBatch) -> AmResult<Option<ReturnedBatch>> {
+    fn bind(&mut self, batch: RecordBatch) -> IcebergResult<Option<ReturnedBatch>> {
         let layout = match self.layout {
             Some(layout) => layout,
             None => *self.layout.insert(RowLocationLayout::try_new(&batch)?),
@@ -120,7 +150,7 @@ impl ReturnedRows {
 
     /// Map a batch to its planned file. The search starts at the current
     /// file, so consecutive batches of one file cost a single comparison.
-    fn seek_file(&mut self, path: &str) -> ManagedResult<()> {
+    fn seek_file(&mut self, path: &str) -> IcebergResult<()> {
         let offset = self.planned_paths[self.file_index..]
             .iter()
             .position(|planned| planned.as_ref() == path)
@@ -133,6 +163,7 @@ impl ReturnedRows {
 }
 
 impl ReturnedRow<'_> {
+    #[inline]
     pub(super) fn identity(&self) -> RowIdentity {
         RowIdentity {
             file_index: self.file_index,
@@ -143,10 +174,13 @@ impl ReturnedRow<'_> {
         }
     }
 
-    pub(super) fn write(&self, out: &mut SlotDatumWriter<'_>) -> AmResult<()> {
+    #[inline]
+    pub(super) fn write(&self, out: &mut SlotDatumWriter<'_>) -> IcebergResult<()> {
         // SAFETY: ANALYZE receives the same relation-bound decoder plan as the
-        // scan cursor; its destinations were validated against that slot
-        // layout while the plan was constructed.
+        // scan cursor, its destinations were validated against that slot layout
+        // while the plan was constructed, and the TableAM `scan_analyze_next_tuple`
+        // trampoline selects the scan's reset per-fetch memory context before
+        // invoking this path.
         unsafe {
             self.decoder
                 .write_row_unchecked(&self.batch.decoded, self.row, out)

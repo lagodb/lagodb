@@ -6,17 +6,17 @@
 //! modules must not depend on this adapter.
 
 mod access;
-pub(crate) mod catalog;
+mod catalog;
 mod constants;
 mod customscan;
 mod error;
 mod gucs;
 mod hooks;
-pub(crate) mod maintenance;
+mod maintenance;
 mod options;
 mod provider;
 mod read_view;
-pub(crate) mod storage;
+mod storage;
 mod transaction;
 
 pub(crate) use constants::ICEBERG_AM_NAME;

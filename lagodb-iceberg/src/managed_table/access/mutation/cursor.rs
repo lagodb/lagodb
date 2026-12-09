@@ -12,9 +12,20 @@ use crate::scan::PositionedBatches;
 use crate::scan::batch::{ArrowBatches, RowLocationLayout, RowPositions};
 use crate::write::DataFileId;
 
+struct MutationBoundBatch {
+    decoded: BoundBatch,
+    positions: RowPositions,
+    file_id: DataFileId,
+}
+
 /// Row-location-bearing cursor for a managed-table modification scan.
 pub(crate) struct ManagedMutationCursor {
-    inner: MutationBatchCursor,
+    source: ArrowBatches,
+    decoder: ArrowColumnDecoder,
+    current: Option<MutationBoundBatch>,
+    row_location_layout: Option<RowLocationLayout>,
+    row_index: usize,
+    context: ModifyCursorContext,
 }
 
 impl ManagedMutationCursor {
@@ -24,45 +35,19 @@ impl ManagedMutationCursor {
         table_oid: pg_sys::Oid,
     ) -> Self {
         Self {
-            inner: MutationBatchCursor {
-                source: batches.source,
-                decoder: batches.decoder,
-                current: None,
-                row_location_layout: None,
-                row_index: 0,
-                context: ModifyCursorContext {
-                    binding,
-                    table_oid,
-                    last_file: None,
-                },
+            source: batches.source,
+            decoder: batches.decoder,
+            current: None,
+            row_location_layout: None,
+            row_index: 0,
+            context: ModifyCursorContext {
+                binding,
+                table_oid,
+                last_file: None,
             },
         }
     }
 
-    pub(crate) fn next_into_slot(
-        &mut self,
-        out: &mut SlotDatumWriter<'_>,
-    ) -> AmResult<bool> {
-        self.inner.next_into_slot(out)
-    }
-}
-
-struct MutationBoundBatch {
-    decoded: BoundBatch,
-    positions: RowPositions,
-    file_id: DataFileId,
-}
-
-struct MutationBatchCursor {
-    source: ArrowBatches,
-    decoder: ArrowColumnDecoder,
-    current: Option<MutationBoundBatch>,
-    row_location_layout: Option<RowLocationLayout>,
-    row_index: usize,
-    context: ModifyCursorContext,
-}
-
-impl MutationBatchCursor {
     fn bind_batch(
         &mut self,
         batch: RecordBatch,
@@ -95,7 +80,11 @@ impl MutationBatchCursor {
 
     /// Emit one modification row and encode its synthetic TID into the
     /// PostgreSQL `ctid` carried by the plan.
-    fn next_into_slot(&mut self, out: &mut SlotDatumWriter<'_>) -> AmResult<bool> {
+    #[inline]
+    pub(crate) fn next_into_slot(
+        &mut self,
+        out: &mut SlotDatumWriter<'_>,
+    ) -> AmResult<bool> {
         loop {
             if let Some(bound) = self.current.as_ref()
                 && self.row_index < bound.decoded.num_rows()

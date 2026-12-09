@@ -6,13 +6,6 @@ use super::{AmResult, unsupported_callback};
 use crate::handles::{RelFileLocator, RelationHandle};
 
 pub trait AmDdl {
-    /// Remove all rows from one provider-owned logical table transactionally.
-    ///
-    /// PostgreSQL reaches this operation through its relfilenumber callbacks.
-    fn truncate(rel: &RelationHandle) -> AmResult<()>
-    where
-        Self: Sized;
-
     fn relation_set_new_filelocator(
         rel: &RelationHandle,
         newrlocator: &RelFileLocator,

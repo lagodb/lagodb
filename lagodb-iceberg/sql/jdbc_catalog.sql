@@ -13,8 +13,7 @@ SELECT pg_catalog.current_database()::text AS catalog_name,
 FROM iceberg.iceberg_metadata AS m
 JOIN pg_catalog.pg_class AS c ON c.oid = m.relid
 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-WHERE m.metadata_location IS NOT NULL
-  AND iceberg.catalog_is_object_tablespace(c.reltablespace)
+WHERE iceberg.catalog_is_object_tablespace(c.reltablespace)
   AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
   AND pg_catalog.has_table_privilege(c.oid, 'SELECT');
 

@@ -1,32 +1,24 @@
 //! `rd_amcache` layout and relation-local Parquet writer option access.
 
-use iceberg_lite::spec::FormatVersion;
 use lagodb_core::handles::RelationHandle;
 use lagodb_core::options::table::{
     AmCache, AmCacheValue, AmCacheable, TableOptionError, TableOptions,
 };
 use parquet::file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, WriterProperties};
 
-use super::resolved::{CompressionOption, ResolvedIcebergOptions, WriteFormatOption};
+use super::resolved::{CompressionOption, ResolvedIcebergOptions};
 
 /// Address-independent Iceberg writer options stored in `rd_amcache`.
 ///
-/// All fields are compact `#[repr(u8)]` enums, so copying this value cannot
-/// detach address-relative state from its backing allocation.
-///
 /// ```text
 /// +----------------------------------+
-/// | format_version: u8               |
 /// | compression: u8                  |
-/// | write_format: u8                 |
 /// +----------------------------------+
 /// ```
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct IcebergTableOptionCache {
-    pub(super) format_version: FormatVersion,
     pub(super) compression: CompressionOption,
-    pub(super) write_format: WriteFormatOption,
 }
 
 // SAFETY: `IcebergTableOptionCache` is non-zero-sized, `#[repr(C)]`, and every

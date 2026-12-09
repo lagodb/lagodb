@@ -12,18 +12,16 @@ pub(super) struct ProjectionResolver;
 
 impl ProjectionResolver {
     pub(super) fn resolve(
-        &self,
         needed: NeededColumns<'_>,
         scan_tuple: ScanTupleDescriptor<'_>,
     ) -> Result<Option<SlotProjection>, CustomScanError> {
-        self.resolve_with(needed, |attno| scan_tuple.destination_for_attno(attno))
+        Self::resolve_with(needed, |attno| scan_tuple.destination_for_attno(attno))
             .map_err(Into::into)
     }
 
     /// Pure policy seam used by host tests: `All` maps to select-all; projected
     /// layouts map each base attribute to the supplied destination.
     fn resolve_with<D>(
-        &self,
         needed: NeededColumns<'_>,
         resolve_destination: D,
     ) -> Result<Option<SlotProjection>, ProjectionError>
@@ -73,7 +71,7 @@ mod tests {
             &self,
             needed: NeededColumns<'_>,
         ) -> Result<Option<SlotProjection>, ProjectionError> {
-            ProjectionResolver.resolve_with(needed, |attno| {
+            ProjectionResolver::resolve_with(needed, |attno| {
                 self.destinations
                     .iter()
                     .find_map(|(source, dest)| (*source == attno).then_some(*dest))

@@ -22,7 +22,7 @@ use parquet::file::properties::WriterProperties;
 use pgrx::check_for_interrupts;
 
 use crate::error::IcebergError;
-use crate::managed_table::{ManagedResult, ManagedTableError};
+use crate::managed_table::ManagedResult;
 
 use super::error::IcebergVacuumError;
 use super::types::RewriteGroup;
@@ -99,11 +99,11 @@ impl RewriteGroupWriter {
             .metadata()
             .partition_spec_by_id(first.file.partition_spec_id())
             .cloned()
-            .ok_or_else(|| ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(format!(
+            .ok_or_else(|| {
+                IcebergVacuumError::resource_limit(format!(
                     "partition spec {} no longer exists",
                     first.file.partition_spec_id()
-                )),
+                ))
             })?;
         // Rewrite tasks retain the historical spec and manifest tuple but use
         // the current rewrite schema. The shared upstream iceberg-rust and

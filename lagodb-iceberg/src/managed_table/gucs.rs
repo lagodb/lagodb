@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 
 /// Maximum number of retries for optimistic concurrency control (CAS) loops.
@@ -13,7 +15,7 @@ static AUTO_MAINTENANCE_MAX_TABLES: GucSetting<i32> = GucSetting::<i32>::new(32)
 /// Rows within the selected files are sampled using manifest record counts.
 static ANALYZE_MAX_DATA_FILES: GucSetting<i32> = GucSetting::<i32>::new(32);
 
-pub fn init() {
+pub(super) fn init() {
     GucRegistry::define_int_guc(
         c"lagodb_iceberg.analyze_max_data_files",
         c"Maximum Iceberg data files sampled by ANALYZE",
@@ -83,32 +85,32 @@ pub fn init() {
     );
 }
 
-pub(crate) fn auto_maintenance_enabled() -> bool {
+pub(super) fn auto_maintenance_enabled() -> bool {
     AUTO_MAINTENANCE_ENABLED.get()
 }
 
-pub(crate) fn analyze_max_data_files() -> usize {
+pub(super) fn analyze_max_data_files() -> usize {
     ANALYZE_MAX_DATA_FILES.get() as usize
 }
 
-pub(crate) fn auto_maintenance_naptime() -> std::time::Duration {
-    std::time::Duration::from_secs(AUTO_MAINTENANCE_NAPTIME_S.get() as u64)
+pub(super) fn auto_maintenance_naptime() -> Duration {
+    Duration::from_secs(AUTO_MAINTENANCE_NAPTIME_S.get() as u64)
 }
 
-pub(crate) fn auto_maintenance_max_tables() -> usize {
+pub(super) fn auto_maintenance_max_tables() -> usize {
     AUTO_MAINTENANCE_MAX_TABLES.get() as usize
 }
 
-pub fn vacuum_compact_data_files() -> bool {
+pub(super) fn vacuum_compact_data_files() -> bool {
     VACUUM_COMPACT_DATA_FILES.get()
 }
 
-pub fn vacuum_orphan_retention_ms() -> i64 {
+pub(super) fn vacuum_orphan_retention_ms() -> i64 {
     i64::from(VACUUM_ORPHAN_RETENTION_S.get())
         .checked_mul(1_000)
         .expect("vacuum_orphan_retention_s is range checked")
 }
 
-pub fn max_commit_retries() -> i32 {
+pub(super) fn max_commit_retries() -> i32 {
     MAX_COMMIT_RETRIES.get()
 }

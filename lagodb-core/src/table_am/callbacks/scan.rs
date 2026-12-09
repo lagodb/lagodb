@@ -18,7 +18,6 @@ use crate::handles::{
 };
 use crate::table_am::{AmResult, AmScanSession, ScanFlags, TableAccessMethod};
 pub(crate) use descriptor::TableAmScanDesc;
-use pgrx::memcxt::PgMemoryContexts;
 use pgrx::prelude::*;
 use std::sync::OnceLock;
 
@@ -205,17 +204,10 @@ where
         pg_sys::ExecClearTuple(slot);
 
         let state = (*custom_scan).session_mut();
-        state.reset_tmp_context();
-
         let direction = ScanDirection::from_fetch_raw(direction);
-        let tmp_ctx = state.tmp_ctx;
-
-        // Switch to the just-reset `tmp_ctx` so the session's varlena palloc
-        // lands there and is freed on the next fetch's reset.
-        let found = PgMemoryContexts::For(tmp_ctx.as_ptr())
-            .switch_to(|_| {
-                let mut cols = state.slot_writer(slot);
-                state.am_instance.scan_getnextslot(direction, &mut cols)
+        let found = state
+            .with_slot_writer(slot, |am_instance, cols| {
+                am_instance.scan_getnextslot(direction, cols)
             })
             .report_unwrap();
 
@@ -585,12 +577,10 @@ where
         pg_sys::ExecClearTuple(slot);
 
         let state = (*custom_scan).session_mut();
-        state.reset_tmp_context();
-        let mut columns = state.slot_writer(slot);
-
         let outcome = state
-            .am_instance
-            .scan_analyze_next_tuple(oldest_xmin, &mut columns)
+            .with_slot_writer(slot, |am_instance, columns| {
+                am_instance.scan_analyze_next_tuple(oldest_xmin, columns)
+            })
             .report_unwrap();
 
         // PostgreSQL owns these running totals.  A table AM reports the

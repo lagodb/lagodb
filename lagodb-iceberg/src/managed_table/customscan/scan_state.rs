@@ -28,7 +28,7 @@ use super::execution::{PostgresParallelScan, SerialScan};
 use super::projection::ProjectionResolver;
 
 /// Per-scan runtime state inside the framework wrapper.
-pub(crate) struct IcebergScanState {
+pub(crate) struct CustomScanState {
     execution: ScanExecutionState,
 }
 
@@ -50,7 +50,7 @@ enum ScanExecutionState {
     MutationTargetScan(ManagedMutationScan),
 }
 
-impl IcebergScanState {
+impl CustomScanState {
     pub(super) fn task_metrics(&self) -> Option<TableScanTaskMetrics> {
         match &self.execution {
             ScanExecutionState::SerialScan(scan) => scan.task_metrics(),
@@ -62,14 +62,15 @@ impl IcebergScanState {
     pub(super) fn begin(
         ctx: BeginContext<'_, IcebergCustomScanProvider>,
     ) -> Result<Self, CustomScanError> {
-        let relation_oid = ctx.relation.oid();
         let scan_tuple = ctx.scan_tuple();
         let projection =
-            ProjectionResolver.resolve(ctx.required_columns(), scan_tuple)?;
+            ProjectionResolver::resolve(ctx.required_columns(), scan_tuple)?;
         let layout = RelationLayout::from_relation(&ctx.relation)?;
-        let snapshot =
-            ManagedTableReadView::for_snapshot(relation_oid, &ctx.snapshot)?
-                .into_read_snapshot()?;
+        let snapshot = ManagedTableReadView::for_relation_snapshot(
+            &ctx.relation,
+            &ctx.snapshot,
+        )?
+        .into_read_snapshot()?;
         let schema_id = snapshot.schema().schema_id();
         let predicates = ScanPredicates::new(
             StablePruningPredicate::new(IcebergBoundPredicate::conjoin_pruning(

@@ -12,9 +12,10 @@ use pgrx::pg_sys;
 use super::{
     LoadedTableMetadata, LoadedTableRead, ManagedTableActionLog, ManagedTransaction,
 };
+use crate::isolation::PgTransactionIsolation;
+use crate::managed_table::ManagedResult;
 use crate::managed_table::catalog::local_storage::LocalTableRoot;
 use crate::managed_table::catalog::metadata_table::IcebergMetadata;
-use crate::managed_table::{ManagedResult, ManagedTableError};
 
 impl ManagedTransaction {
     /// Current-definition entry point for planning and maintenance.
@@ -23,7 +24,7 @@ impl ManagedTransaction {
     /// any transaction-local schema update and file delta for this relation.
     /// Executor reads use `table_metadata_at` instead, retaining their PG
     /// snapshot when choosing the committed metadata pointer.
-    pub fn current_table_metadata(
+    pub(in crate::managed_table) fn current_table_metadata(
         &self,
         relid: pg_sys::Oid,
         file_io: &FileIO,
@@ -41,6 +42,7 @@ impl ManagedTransaction {
         snapshot: &SnapshotHandle<'_>,
         local_root: Option<&LocalTableRoot>,
     ) -> ManagedResult<LoadedTableRead> {
+        PgTransactionIsolation::current()?;
         let read_command_id = snapshot.command_id();
         {
             let inner = self.inner.borrow();
@@ -49,9 +51,7 @@ impl ManagedTransaction {
             }
         }
         let current = IcebergMetadata::get(relid)?;
-        let current_location = current
-            .metadata_location
-            .ok_or(ManagedTableError::MetadataLocationNull)?;
+        let current_location = current.metadata_location;
         // Local CREATE/TRUNCATE bootstrap an empty generation. Repeated
         // TRUNCATE can clear and reuse its directory, so directory equality
         // alone cannot make an earlier JSON valid. The existing rebuild state
@@ -77,9 +77,7 @@ impl ManagedTransaction {
         };
         let (location, maintenance_due_at, has_data_baseline) = match data {
             Some(data) => {
-                let location = data
-                    .metadata_location
-                    .ok_or(ManagedTableError::MetadataLocationNull)?;
+                let location = data.metadata_location;
                 if local_root.is_none_or(|root| root.contains_path(&location)) {
                     (location, data.maintenance_due_at, true)
                 } else {
@@ -92,7 +90,7 @@ impl ManagedTransaction {
             }
             None => (current_location.clone(), current.maintenance_due_at, false),
         };
-        let metadata = self.committed_metadata(relid, file_io, &location)?;
+        let metadata = self.load_committed_metadata(relid, file_io, &location)?;
         let snapshot_id = if has_data_baseline {
             metadata.current_snapshot_id()
         } else {
@@ -103,10 +101,10 @@ impl ManagedTransaction {
         let current_metadata = if current_location == location {
             None
         } else {
-            Some(self.committed_metadata(relid, file_io, &current_location)?)
+            Some(self.load_committed_metadata(relid, file_io, &current_location)?)
         };
         let definition = current_metadata.as_ref().unwrap_or(&metadata);
-        let actions = TableMetadataView::actions(self, relid, file_io);
+        let actions = TableMetadataView::actions(self, relid);
         let (read_schema, delta) = match actions {
             Some(actions) => (
                 actions.read_schema(definition)?,
@@ -137,7 +135,7 @@ impl ManagedTransaction {
     /// snapshot: it bundles `register_table` with the metadata read so a
     /// caller cannot accidentally observe metadata without enrolling the
     /// table in the tracker.
-    pub fn begin_table_modify(
+    pub(in crate::managed_table) fn begin_table_modify(
         &self,
         relid: pg_sys::Oid,
         file_io: &FileIO,
@@ -167,7 +165,7 @@ impl ManagedTransaction {
     /// Callers still choose `location` from the catalog under their own
     /// visibility rules on every read; only the parse of that immutable file
     /// is shared. A failed read leaves the previous entry in place.
-    fn committed_metadata(
+    pub(in crate::managed_table) fn load_committed_metadata(
         &self,
         relid: pg_sys::Oid,
         file_io: &FileIO,
@@ -220,15 +218,13 @@ impl TableMetadataView {
     fn actions(
         tracker: &ManagedTransaction,
         relid: pg_sys::Oid,
-        file_io: &FileIO,
     ) -> Option<Rc<ManagedTableActionLog>> {
-        let mut inner = tracker.inner.borrow_mut();
-        inner.tables.get_mut(&relid).map(|state| {
-            if state.file_io.is_none() {
-                state.file_io = Some(file_io.clone());
-            }
-            Rc::clone(&state.transaction.actions)
-        })
+        tracker
+            .inner
+            .borrow()
+            .tables
+            .get(&relid)
+            .map(|state| Rc::clone(&state.transaction.actions))
     }
 
     fn load(
@@ -236,13 +232,12 @@ impl TableMetadataView {
         relid: pg_sys::Oid,
         file_io: &FileIO,
     ) -> ManagedResult<Self> {
-        let actions = Self::actions(tracker, relid, file_io);
+        PgTransactionIsolation::current()?;
+        let actions = Self::actions(tracker, relid);
 
         let catalog_metadata = IcebergMetadata::get(relid)?;
-        let location = catalog_metadata
-            .metadata_location
-            .ok_or(ManagedTableError::MetadataLocationNull)?;
-        let committed = tracker.committed_metadata(relid, file_io, &location)?;
+        let location = catalog_metadata.metadata_location;
+        let committed = tracker.load_committed_metadata(relid, file_io, &location)?;
         let metadata = match &actions {
             Some(actions) => actions.overlay_metadata(committed)?,
             None => committed,

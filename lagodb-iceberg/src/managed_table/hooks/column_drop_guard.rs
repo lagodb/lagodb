@@ -12,23 +12,15 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use lagodb_core::hooks::HookError;
-use lagodb_core::transaction::{self, TransactionResource};
+use lagodb_core::transaction::{self, SavepointStack, TransactionResource};
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
 type ColumnDropKey = (pg_sys::Oid, i32);
 
-#[derive(Debug)]
-struct AuthorizationFrame {
-    // Frames are LIFO utility-command scopes; nest_level is independently the
-    // PostgreSQL savepoint level used when ERROR skips the utility post-hook.
-    nest_level: i32,
-    allowed: HashSet<ColumnDropKey>,
-}
-
 #[derive(Debug, Default)]
 struct ColumnDropAuthorizationResource {
-    frames: RefCell<Vec<AuthorizationFrame>>,
+    frames: RefCell<SavepointStack<HashSet<ColumnDropKey>>>,
 }
 
 thread_local! {
@@ -46,10 +38,7 @@ impl ControlledColumnDrops {
         }
 
         let resource = Self::current();
-        resource.frames.borrow_mut().push(AuthorizationFrame {
-            nest_level: unsafe { pg_sys::GetCurrentTransactionNestLevel() },
-            allowed,
-        });
+        resource.frames.borrow_mut().push(allowed);
     }
 
     pub(crate) fn consume(relid: pg_sys::Oid, attnum: i32) -> bool {
@@ -63,7 +52,7 @@ impl ControlledColumnDrops {
             // let nested utility commands consume an outer statement's grant.
             frames
                 .last_mut()
-                .is_some_and(|frame| frame.allowed.remove(&(relid, attnum)))
+                .is_some_and(|allowed| allowed.remove(&(relid, attnum)))
         })
     }
 
@@ -73,13 +62,13 @@ impl ControlledColumnDrops {
             let Some(resource) = slot.as_ref() else {
                 return Err(Self::incomplete_authorization_error(0));
             };
-            let Some(frame) = resource.frames.borrow_mut().pop() else {
+            let Some(allowed) = resource.frames.borrow_mut().pop() else {
                 return Err(Self::incomplete_authorization_error(0));
             };
-            if frame.allowed.is_empty() {
+            if allowed.is_empty() {
                 Ok(())
             } else {
-                Err(Self::incomplete_authorization_error(frame.allowed.len()))
+                Err(Self::incomplete_authorization_error(allowed.len()))
             }
         })
     }
@@ -131,16 +120,12 @@ impl TransactionResource for ColumnDropAuthorizationResource {
     }
 
     fn on_commit_sub(&self, current_nest_level: i32) {
-        for frame in self.frames.borrow_mut().iter_mut() {
-            if frame.nest_level >= current_nest_level {
-                frame.nest_level = current_nest_level - 1;
-            }
-        }
+        self.frames
+            .borrow_mut()
+            .promote_to_parent(current_nest_level);
     }
 
     fn on_abort_sub(&self, current_nest_level: i32) {
-        self.frames
-            .borrow_mut()
-            .retain(|frame| frame.nest_level < current_nest_level);
+        self.frames.borrow_mut().rollback_to(current_nest_level);
     }
 }

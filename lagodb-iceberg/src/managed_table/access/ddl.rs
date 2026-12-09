@@ -1,14 +1,9 @@
 use crate::managed_table::IcebergTableAm;
 use crate::managed_table::catalog::table_truncate::ManagedTableTruncate;
 use lagodb_core::prelude::*;
-use pgrx::pg_sys;
+use pgrx::{PgSqlErrorCode, pg_sys};
 
 impl AmDdl for IcebergTableAm {
-    fn truncate(rel: &RelationHandle<'_>) -> AmResult<()> {
-        ManagedTableTruncate::execute(rel, None)?;
-        Ok(())
-    }
-
     fn relation_set_new_filelocator(
         rel: &RelationHandle,
         newrlocator: &RelFileLocator,
@@ -28,6 +23,19 @@ impl AmDdl for IcebergTableAm {
     }
 
     fn relation_nontransactional_truncate(rel: &RelationHandle) -> AmResult<()> {
-        Self::truncate(rel)
+        ManagedTableTruncate::execute(rel, None)?;
+        Ok(())
+    }
+
+    fn relation_copy_data(
+        _rel: &RelationHandle,
+        _newrlocator: &RelFileLocator,
+    ) -> AmResult<()> {
+        Err(PgReportError::from_parts(
+            PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "cannot ALTER TABLE SET TABLESPACE for Iceberg relations: storage identity migration is not supported",
+            None,
+            None,
+        ))
     }
 }

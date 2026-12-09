@@ -20,20 +20,12 @@ use std::mem;
 
 use lagodb_core::prelude::*;
 use pgrx::pg_sys;
-use rand::Rng;
 
 use super::AnalyzePreparation;
 use super::cursor::AnalyzeBatchCursor;
 
-impl AnalyzePreparation {
-    fn emit_all_candidates(self, sample_budget: u64) -> AmResult<AnalyzeBatchCursor> {
-        let seed = rand::rng().random::<u64>();
-        self.open_cursor(sample_budget, 1, seed, |_| 0.0)
-    }
-}
-
 /// Aggregate state for the two PostgreSQL ANALYZE callbacks.
-pub(crate) struct AnalyzeScanState {
+pub(in super::super) struct AnalyzeScanState {
     virtual_blocks: u64,
     phase: AnalyzeScanPhase,
 }
@@ -57,12 +49,12 @@ enum AnalyzeScanPhase {
 }
 
 impl AnalyzeScanState {
-    pub(crate) fn pending(
+    pub(in super::super) fn pending(
         preparation: AnalyzePreparation,
         sample_budget: u64,
     ) -> Self {
         Self {
-            virtual_blocks: preparation.virtual_blocks,
+            virtual_blocks: preparation.virtual_blocks(),
             phase: AnalyzeScanPhase::Pending {
                 preparation,
                 sample_budget,
@@ -72,7 +64,7 @@ impl AnalyzeScanState {
 
     /// The block number is opaque: PostgreSQL's `BlockSampler` draws it below
     /// the relation size this AM reported, and each block is one ticket.
-    pub(crate) fn next_block(
+    pub(in super::super) fn next_block(
         &mut self,
         _block: pg_sys::BlockNumber,
     ) -> AmResult<bool> {
@@ -81,8 +73,9 @@ impl AnalyzeScanState {
                 preparation,
                 sample_budget,
             } => {
-                let physical_rows = preparation.population.physical_rows;
-                let mut cursor = preparation.emit_all_candidates(sample_budget)?;
+                let physical_rows = preparation.physical_rows();
+                let mut cursor =
+                    preparation.open_cursor(sample_budget, 1, |_| 0.0)?;
                 cursor.next_ticket();
                 self.phase = AnalyzeScanPhase::Emitting {
                     cursor,
@@ -103,7 +96,7 @@ impl AnalyzeScanState {
         }
     }
 
-    pub(crate) fn next_tuple(
+    pub(in super::super) fn next_tuple(
         &mut self,
         out: &mut SlotDatumWriter<'_>,
     ) -> AmResult<AnalyzeTupleOutcome> {

@@ -33,7 +33,7 @@ impl<'borrow, 'relation> ManagedSchemaEvolution<'borrow, 'relation> {
         if !update.requires_existing_schema_preflight() {
             return Ok(());
         }
-        let context = StorageContext::for_write(self.relation)?;
+        let context = StorageContext::for_read(self.relation)?;
         let file_io = context.into_file_io();
         let loaded = ManagedTransaction::current()
             .current_table_metadata(self.relation.oid(), &file_io)?;

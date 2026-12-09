@@ -1,6 +1,6 @@
 //! Managed-table storage identity.
 
-use lagodb_core::catalog::{current_database_name_bytes, get_namespace_name_bytes};
+use lagodb_core::catalog::current_database_name_bytes;
 use lagodb_core::handles::RelationHandle;
 use lagodb_core::object_cleanup::ObjectTreeTarget;
 use lagodb_core::options::TableOptions;
@@ -35,8 +35,7 @@ impl ManagedTableLocation {
     ) -> ManagedResult<Self> {
         match storage.object_tablespace() {
             Some(tablespace) => {
-                let schema = get_namespace_name_bytes(rel.namespace_oid())
-                    .ok_or(ManagedTableError::NamespaceNull)?;
+                let schema = rel.namespace_name_bytes();
                 let encoded_schema = Self::encode_name(&schema);
                 let encoded_table = Self::encode_name(rel.relation_name().as_bytes());
                 let relation_oid = u32::from(rel.oid());

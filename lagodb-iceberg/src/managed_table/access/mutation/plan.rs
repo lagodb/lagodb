@@ -1,37 +1,19 @@
 //! Immutable command and validation decisions for one mutation session.
 
+use std::mem;
+
 use iceberg_lite::expr::Predicate;
 use iceberg_lite::spec::TableProperties;
-use iceberg_lite::transaction::{IsolationLevel, RowLevelCommand};
+use iceberg_lite::transaction::{
+    IsolationLevel, RowDeltaValidation, RowLevelCommand,
+};
 use pgrx::pg_sys;
 
 use super::row_identity::IcebergModifyScanContext;
 use crate::error::IcebergError;
 use crate::isolation::PgTransactionIsolation;
 use crate::managed_table::ManagedResult;
-
-#[derive(Debug)]
-pub(super) enum ConflictValidationScope {
-    StaticTarget(Predicate),
-    WholeTable,
-}
-
-impl ConflictValidationScope {
-    fn from_predicate(predicate: Predicate) -> Self {
-        if predicate == Predicate::AlwaysTrue {
-            Self::WholeTable
-        } else {
-            Self::StaticTarget(predicate)
-        }
-    }
-
-    pub(super) fn into_predicate(self) -> Predicate {
-        match self {
-            Self::StaticTarget(predicate) => predicate,
-            Self::WholeTable => Predicate::AlwaysTrue,
-        }
-    }
-}
+use crate::write::MutationOutput;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModifyCommand {
@@ -55,7 +37,7 @@ impl ModifyCommand {
         }
     }
 
-    pub(super) fn validation_command(self) -> Option<RowLevelCommand> {
+    fn row_level_command(self) -> Option<RowLevelCommand> {
         match self {
             Self::Insert => None,
             Self::Delete => Some(RowLevelCommand::Delete),
@@ -75,80 +57,69 @@ impl ModifyCommand {
             Self::Merge => Some(table_properties.write_merge_isolation_level()?),
         })
     }
-
-    fn effective_isolation_level(
-        self,
-        table_properties: TableProperties<'_>,
-        transaction_isolation: PgTransactionIsolation,
-    ) -> ManagedResult<Option<IsolationLevel>> {
-        Ok(self
-            .table_isolation_level(table_properties)?
-            .map(|table_isolation| {
-                transaction_isolation.effective_iceberg(table_isolation)
-            }))
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TargetDependency {
-    Independent,
-    ReadRequired(Option<i64>),
-}
-
-impl TargetDependency {
-    pub(super) fn from_context(
-        scan_context: Option<&IcebergModifyScanContext>,
-    ) -> Self {
-        scan_context.map_or(Self::Independent, |context| {
-            Self::ReadRequired(context.starting_snapshot_id)
-        })
-    }
-
-    pub(super) fn required_snapshot(self) -> ManagedResult<Option<i64>> {
-        match self {
-            Self::ReadRequired(snapshot_id) => Ok(snapshot_id),
-            Self::Independent => Err(IcebergError::InvariantViolated(
-                "independent mutation has no target snapshot",
-            )
-            .into()),
-        }
-    }
-}
-
-/// Immutable decisions used by validation and by the final statement output.
-#[derive(Debug)]
-pub(super) struct ValidationPlan {
-    pub(super) command: ModifyCommand,
-    pub(super) target_dependency: TargetDependency,
-    pub(super) isolation_level: Option<IsolationLevel>,
-    pub(super) conflict_scope: Option<ConflictValidationScope>,
+/// Closed conflict-validation plan for one relation-local mutation session.
+///
+/// Pure inserts (`INSERT`, `COPY`) and target-less `MERGE` branches produce
+/// [`Self::None`]; row-level commands bound to a target scan capture their
+/// complete validation state once when the modify session opens.
+#[derive(Debug, PartialEq)]
+pub(super) enum ValidationPlan {
+    None,
+    RowDelta {
+        command: RowLevelCommand,
+        starting_snapshot_id: Option<i64>,
+        isolation_level: IsolationLevel,
+        conflict_filter: Predicate,
+    },
 }
 
 impl ValidationPlan {
     pub(super) fn new(
         command: ModifyCommand,
-        target_dependency: TargetDependency,
         table_properties: TableProperties<'_>,
         transaction_isolation: PgTransactionIsolation,
         scan_context: Option<&IcebergModifyScanContext>,
     ) -> ManagedResult<Self> {
-        let isolation_level = command
-            .effective_isolation_level(table_properties, transaction_isolation)?;
-        let conflict_scope = if command.validation_command().is_some() {
-            scan_context.map(|context| {
-                ConflictValidationScope::from_predicate(
-                    context.conflict_filter.clone(),
-                )
-            })
-        } else {
-            None
+        let Some((row_command, table_isolation)) = command
+            .row_level_command()
+            .zip(command.table_isolation_level(table_properties)?)
+        else {
+            return Ok(Self::None);
         };
-        Ok(Self {
-            command,
-            target_dependency,
-            isolation_level,
-            conflict_scope,
+        let Some(context) = scan_context else {
+            return Ok(Self::None);
+        };
+        Ok(Self::RowDelta {
+            command: row_command,
+            starting_snapshot_id: context.starting_snapshot_id,
+            isolation_level: transaction_isolation.effective_iceberg(table_isolation),
+            conflict_filter: context.conflict_filter.clone(),
         })
+    }
+
+    pub(super) fn take_row_delta_validation(
+        &mut self,
+        output: &MutationOutput,
+    ) -> Option<RowDeltaValidation> {
+        let plan = mem::replace(self, Self::None);
+        if !output.has_delta() {
+            return None;
+        }
+        match plan {
+            Self::None => None,
+            Self::RowDelta {
+                command,
+                starting_snapshot_id,
+                isolation_level,
+                conflict_filter,
+            } => Some(
+                RowDeltaValidation::new(command, conflict_filter, isolation_level)
+                    .with_starting_snapshot_id(starting_snapshot_id)
+                    .with_referenced_data_files(output.referenced_data_files()),
+            ),
+        }
     }
 }
 
@@ -159,10 +130,11 @@ mod tests {
 
     use iceberg_lite::expr::Predicate;
     use iceberg_lite::spec::TableProperties;
-    use iceberg_lite::transaction::IsolationLevel;
+    use iceberg_lite::transaction::{IsolationLevel, RowLevelCommand};
 
     use super::super::IcebergModifyScanContext;
-    use super::{ModifyCommand, TargetDependency};
+    use super::{ModifyCommand, ValidationPlan};
+    use crate::isolation::PgTransactionIsolation;
     use crate::write::MutationTaskInventory;
 
     #[test]
@@ -208,16 +180,39 @@ mod tests {
     }
 
     #[test]
-    fn target_dependency_separates_independent_and_required_reads() {
+    fn validation_plan_distinguishes_independent_and_target_bound_mutations() {
+        let raw_properties = HashMap::new();
+        let properties = TableProperties::new(&raw_properties);
         let empty_scan = IcebergModifyScanContext::new(
             None,
             Predicate::AlwaysTrue,
             Rc::new(MutationTaskInventory::new(Vec::new())),
         );
-        let empty_table_read = TargetDependency::from_context(Some(&empty_scan));
-        assert_eq!(empty_table_read.required_snapshot().unwrap(), None);
 
-        let independent = TargetDependency::from_context(None);
-        assert_eq!(independent, TargetDependency::Independent);
+        let target_bound = ValidationPlan::new(
+            ModifyCommand::Delete,
+            properties,
+            PgTransactionIsolation::ReadCommitted,
+            Some(&empty_scan),
+        )
+        .unwrap();
+        assert_eq!(
+            target_bound,
+            ValidationPlan::RowDelta {
+                command: RowLevelCommand::Delete,
+                starting_snapshot_id: None,
+                isolation_level: IsolationLevel::Serializable,
+                conflict_filter: Predicate::AlwaysTrue,
+            }
+        );
+
+        let independent = ValidationPlan::new(
+            ModifyCommand::Merge,
+            properties,
+            PgTransactionIsolation::ReadCommitted,
+            None,
+        )
+        .unwrap();
+        assert_eq!(independent, ValidationPlan::None);
     }
 }

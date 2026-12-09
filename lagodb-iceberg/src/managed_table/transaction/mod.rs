@@ -53,18 +53,18 @@ use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
 use crate::error::IcebergError;
+use crate::isolation::PgTransactionIsolation;
+use crate::managed_table::ManagedResult;
 use crate::managed_table::catalog::metadata_table::IcebergMetadata;
 use crate::managed_table::maintenance::{
     AutomaticMaintenanceNotifier, PreparedVacuum,
 };
-use crate::managed_table::{ManagedResult, ManagedTableError};
 use crate::write::{
     ActiveWriteGuard, ExclusiveTransactionAction, RelationMutationRegistry,
     StagedWrite, TableActionLog, TablePropertyUpdate, TableTransactionState,
 };
 
-pub use self::loaded_metadata::LoadedTableMetadata;
-pub(crate) use self::loaded_metadata::LoadedTableRead;
+pub(super) use self::loaded_metadata::{LoadedTableMetadata, LoadedTableRead};
 
 type ManagedTableActionLog = TableActionLog<PreparedVacuum, String>;
 type ManagedTableTransaction = TableTransactionState<PreparedVacuum, String>;
@@ -107,7 +107,7 @@ impl ManagedTransactionInner {
 /// handle is reset on commit / top-level abort, so a fresh
 /// `ManagedTransaction` is created for the next transaction.
 #[derive(Debug)]
-pub struct ManagedTransaction {
+pub(super) struct ManagedTransaction {
     inner: RefCell<ManagedTransactionInner>,
 }
 
@@ -120,7 +120,7 @@ thread_local! {
 impl ManagedTransaction {
     /// Whether this backend has transaction-local actions whose relation view
     /// cannot be reconstructed independently by a PostgreSQL parallel worker.
-    pub(crate) fn has_local_actions(relid: pg_sys::Oid) -> bool {
+    pub(super) fn has_local_actions(relid: pg_sys::Oid) -> bool {
         CURRENT.with(|slot| {
             let slot = slot.borrow();
             slot.as_ref().is_some_and(|tracker| {
@@ -140,7 +140,7 @@ impl ManagedTransaction {
     /// lagodb-core's transaction framework, pinned at top-level
     /// (`nest_level = 1`) so it survives any savepoint abort and can run
     /// `commit_all` in `on_pre_commit`.
-    pub fn current() -> Rc<ManagedTransaction> {
+    pub(super) fn current() -> Rc<ManagedTransaction> {
         CURRENT.with(|slot| {
             let mut slot = slot.borrow_mut();
             if let Some(existing) = slot.as_ref() {
@@ -191,7 +191,7 @@ impl ManagedTransaction {
 
     /// Statement write/DDL path: record a prepared Iceberg schema update
     /// without generating metadata files immediately.
-    pub fn stage_schema_update(
+    pub(super) fn stage_schema_update(
         &self,
         relid: pg_sys::Oid,
         update: PreparedSchemaUpdate,
@@ -258,14 +258,14 @@ impl ManagedTransaction {
 
     /// Stage a full-table truncate against the metadata location visible when
     /// PostgreSQL invokes the table AM truncate callback.
-    pub fn stage_truncate(
+    pub(super) fn stage_truncate(
         &self,
         relid: pg_sys::Oid,
         file_io: &FileIO,
     ) -> ManagedResult<()> {
-        let expected_metadata_location = IcebergMetadata::get(relid)?
-            .metadata_location
-            .ok_or(ManagedTableError::MetadataLocationNull)?;
+        PgTransactionIsolation::current()?;
+        let expected_metadata_location =
+            IcebergMetadata::get(relid)?.metadata_location;
         let command_id = current_command_id(true);
         self.stage_table_mutation(relid, file_io, |state, nest_level| {
             state.stage_truncate(nest_level, command_id, expected_metadata_location)
@@ -275,7 +275,7 @@ impl ManagedTransaction {
     /// Mark an Iceberg relation as dropped. DROP always creates tracker state
     /// so PREPARE can reject the non-serializable lifecycle action and
     /// savepoint rollback can restore any earlier actions.
-    pub fn stage_drop(relid: pg_sys::Oid) -> ManagedResult<()> {
+    pub(super) fn stage_drop(relid: pg_sys::Oid) -> ManagedResult<()> {
         let tracker = Self::current();
         let nest_level = current_nest_level();
         let mut inner = tracker.inner.borrow_mut();
@@ -352,12 +352,11 @@ impl ManagedTransaction {
         if state.transaction.actions.is_dropped() {
             return Ok(None);
         }
-        let file_io = state.file_io.clone().ok_or_else(|| {
-            ManagedTableError::ManagedTransaction(format!(
-                "table {} has staged Iceberg metadata changes without FileIO",
-                relid
-            ))
-        })?;
+        let file_io = state.file_io.clone().ok_or(
+            IcebergError::InvariantViolated(
+                "managed table has staged Iceberg metadata changes without FileIO",
+            ),
+        )?;
         Ok(Some(TableCommitInput {
             actions: Rc::clone(&state.transaction.actions),
             file_io,

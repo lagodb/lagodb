@@ -458,9 +458,7 @@ impl ResolvedIcebergOptions {
     /// metadata and are resolved from table properties when a session opens.
     pub(super) fn into_cache(self) -> IcebergTableOptionCache {
         IcebergTableOptionCache {
-            format_version: self.format_version,
             compression: self.compression,
-            write_format: self.write_format,
         }
     }
 }

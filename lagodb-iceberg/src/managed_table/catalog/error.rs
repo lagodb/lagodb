@@ -8,7 +8,7 @@ use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetadataCatalogOperation {
+pub(crate) enum MetadataCatalogOperation {
     Access,
     Insert,
     Read,
@@ -29,7 +29,7 @@ impl Display for MetadataCatalogOperation {
 }
 
 #[derive(Error, Debug)]
-pub enum MetadataCatalogError {
+pub(crate) enum MetadataCatalogError {
     #[error("failed to {operation}")]
     Operation {
         operation: MetadataCatalogOperation,

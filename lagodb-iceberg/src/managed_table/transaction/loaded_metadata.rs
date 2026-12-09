@@ -26,11 +26,11 @@ const TOTAL_DELETE_FILES: &str = "total-delete-files";
 /// twice. Returned by [`super::ManagedTransaction::current_table_metadata`] and
 /// [`super::ManagedTransaction::begin_table_modify`].
 #[derive(Debug)]
-pub struct LoadedTableMetadata {
-    pub location: String,
-    pub maintenance_due_at: Option<pg_sys::TimestampTz>,
-    pub metadata: TableMetadataRef,
-    pub delta: Option<Arc<SnapshotDelta>>,
+pub(in crate::managed_table) struct LoadedTableMetadata {
+    pub(in crate::managed_table) location: String,
+    pub(in crate::managed_table) maintenance_due_at: Option<pg_sys::TimestampTz>,
+    pub(in crate::managed_table) metadata: TableMetadataRef,
+    pub(in crate::managed_table) delta: Option<Arc<SnapshotDelta>>,
 }
 
 /// Metadata context and an explicitly selected data baseline for one read.

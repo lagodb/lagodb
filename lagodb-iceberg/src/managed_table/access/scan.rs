@@ -21,8 +21,7 @@ mod mutation;
 use lagodb_core::prelude::*;
 use pgrx::{PgSqlErrorCode, pg_sys};
 
-use crate::error::IcebergError;
-use crate::managed_table::access::analyze::{AnalyzePreparation, AnalyzeScanState};
+use super::analyze::{AnalyzePreparation, AnalyzeScanState};
 use crate::managed_table::{IcebergTableAm, ManagedTableReadView};
 use crate::scan::{PreparedScan, ScanPredicates, SlotCursor};
 use crate::schema::{IcebergTableKind, RelationLayout};
@@ -33,22 +32,7 @@ pub(crate) use mutation::PreparedModifySeqScan;
 
 /// PostgreSQL-facing scan session for the Iceberg table AM.
 pub struct IcebergScan {
-    state: IcebergScanState,
-}
-
-/// Descriptor-derived relation facts used while a scan session is constructed.
-struct ScanRelation {
-    oid: pg_sys::Oid,
-    layout: RelationLayout,
-}
-
-impl ScanRelation {
-    fn from_relation(relation: &RelationHandle) -> Result<Self, IcebergError> {
-        Ok(Self {
-            oid: relation.oid(),
-            layout: RelationLayout::from_relation(relation)?,
-        })
-    }
+    state: TableAmScanState,
 }
 
 struct RegularScanState {
@@ -58,19 +42,21 @@ struct RegularScanState {
 
 impl RegularScanState {
     fn begin(
-        relation: &ScanRelation,
+        relation: &RelationHandle,
+        layout: &RelationLayout,
         snapshot: &SnapshotHandle,
         _keys: &OwnedScanKeys,
     ) -> AmResult<Self> {
         // Bind while the callback borrows PG's registered snapshot. Retain
         // only owned Iceberg state; no SnapshotHandle escapes this callback.
-        let snapshot = ManagedTableReadView::for_snapshot(relation.oid, snapshot)?
-            .into_read_snapshot()?;
+        let snapshot =
+            ManagedTableReadView::for_relation_snapshot(relation, snapshot)?
+                .into_read_snapshot()?;
         let mut prepared = PreparedScan::full(
             IcebergTableKind::Managed,
             snapshot,
             ScanPredicates::unfiltered(),
-            &relation.layout,
+            layout,
         )?;
         let cursor = prepared.open_cursor()?;
         Ok(Self { prepared, cursor })
@@ -114,17 +100,17 @@ impl RegularScanState {
 
 // Row-producing cursors stay inline. ManagedMutationScan keeps only its cold
 // rescan resources indirect, so scan_getnextslot adds no pointer traversal.
-enum IcebergScanState {
+enum TableAmScanState {
     Regular(RegularScanState),
     Mutation(ManagedMutationScan),
     Analyze(Box<AnalyzeScanState>),
 }
 
-impl IcebergScanState {
+impl TableAmScanState {
     #[cfg(any(feature = "pg17", feature = "pg18"))]
-    fn analyze(_rel: &RelationHandle, relation: &ScanRelation) -> AmResult<Self> {
+    fn analyze(rel: &RelationHandle, layout: &RelationLayout) -> AmResult<Self> {
         Ok(Self::Analyze(Box::new(AnalyzeScanState::pending(
-            Self::prepare_analyze(relation)?,
+            Self::prepare_analyze(rel, layout)?,
         ))))
     }
 
@@ -136,26 +122,30 @@ impl IcebergScanState {
     /// Every admitted column type uses a built-in analyzer unless a superuser
     /// replaces it with `ALTER TYPE ... SET (ANALYZE = ...)`.
     #[cfg(any(feature = "pg15", feature = "pg16"))]
-    fn analyze(rel: &RelationHandle, relation: &ScanRelation) -> AmResult<Self> {
+    fn analyze(rel: &RelationHandle, layout: &RelationLayout) -> AmResult<Self> {
         let sample_budget = rel.analyze_sample_budget()?;
         Ok(Self::Analyze(Box::new(AnalyzeScanState::pending(
-            Self::prepare_analyze(relation)?,
+            Self::prepare_analyze(rel, layout)?,
             sample_budget,
         ))))
     }
 
-    fn prepare_analyze(relation: &ScanRelation) -> AmResult<AnalyzePreparation> {
-        let view = ManagedTableReadView::for_active_snapshot(relation.oid)?;
+    fn prepare_analyze(
+        rel: &RelationHandle,
+        layout: &RelationLayout,
+    ) -> AmResult<AnalyzePreparation> {
+        let view = ManagedTableReadView::for_relation_active_snapshot(rel)?;
         let storage_bytes = view.storage_bytes()?;
         let snapshot = view.into_read_snapshot()?;
         let prepared = PreparedScan::full(
             IcebergTableKind::Managed,
             snapshot,
             ScanPredicates::unfiltered(),
-            &relation.layout,
+            layout,
         )?;
         Ok(AnalyzePreparation::try_new(
-            prepared.analyze_input(storage_bytes)?,
+            prepared.into_analyze_input()?,
+            storage_bytes,
         )?)
     }
 }
@@ -174,13 +164,13 @@ impl AmScanSession for IcebergScan {
         flags: ScanFlags,
         keys: &OwnedScanKeys,
     ) -> AmResult<Self> {
-        let relation = ScanRelation::from_relation(rel)?;
+        let layout = RelationLayout::from_relation(rel)?;
         let state = if flags.is_analyze() {
-            IcebergScanState::analyze(rel, &relation)?
+            TableAmScanState::analyze(rel, &layout)?
         } else {
             let snapshot = snapshot.expect("regular AM scans have a PG snapshot");
-            IcebergScanState::Regular(RegularScanState::begin(
-                &relation, snapshot, keys,
+            TableAmScanState::Regular(RegularScanState::begin(
+                rel, &layout, snapshot, keys,
             )?)
         };
         Ok(Self { state })
@@ -194,14 +184,14 @@ impl AmScanSession for IcebergScan {
         out: &mut SlotDatumWriter<'_>,
     ) -> AmResult<bool> {
         match &mut self.state {
-            IcebergScanState::Regular(state) => state.next_into_slot(direction, out),
-            IcebergScanState::Mutation(state) => {
+            TableAmScanState::Regular(state) => state.next_into_slot(direction, out),
+            TableAmScanState::Mutation(state) => {
                 // ModifyTable target scans run forward. RETURNING cursor
                 // movement reads the portal's tuplestore instead.
                 state.next_into_slot(out)
             }
             // ANALYZE samples through its own callbacks, never scan_getnextslot.
-            IcebergScanState::Analyze(_) => {
+            TableAmScanState::Analyze(_) => {
                 unreachable!("PostgreSQL ANALYZE never calls scan_getnextslot")
             }
         }
@@ -223,12 +213,12 @@ impl AmScanSession for IcebergScan {
         _allow_pagemode: bool,
     ) -> AmResult<()> {
         match &mut self.state {
-            IcebergScanState::Regular(state) => state.rescan(keys),
-            IcebergScanState::Mutation(state) => {
+            TableAmScanState::Regular(state) => state.rescan(keys),
+            TableAmScanState::Mutation(state) => {
                 state.rescan(None)?;
                 Ok(())
             }
-            IcebergScanState::Analyze(_) => {
+            TableAmScanState::Analyze(_) => {
                 unreachable!("PostgreSQL never rescans an ANALYZE scan")
             }
         }
@@ -247,8 +237,8 @@ impl AmScanSession for IcebergScan {
         block: pg_sys::BlockNumber,
     ) -> AmResult<bool> {
         match &mut self.state {
-            IcebergScanState::Analyze(state) => state.next_block(block),
-            IcebergScanState::Regular(_) | IcebergScanState::Mutation(_) => {
+            TableAmScanState::Analyze(state) => state.next_block(block),
+            TableAmScanState::Regular(_) | TableAmScanState::Mutation(_) => {
                 unreachable!("PostgreSQL samples blocks only from an ANALYZE scan")
             }
         }
@@ -260,8 +250,8 @@ impl AmScanSession for IcebergScan {
         stream: &AnalyzeReadStreamHandle,
     ) -> AmResult<bool> {
         match &mut self.state {
-            IcebergScanState::Analyze(state) => state.next_block(stream),
-            IcebergScanState::Regular(_) | IcebergScanState::Mutation(_) => {
+            TableAmScanState::Analyze(state) => state.next_block(stream),
+            TableAmScanState::Regular(_) | TableAmScanState::Mutation(_) => {
                 unreachable!("PostgreSQL samples blocks only from an ANALYZE scan")
             }
         }
@@ -273,8 +263,8 @@ impl AmScanSession for IcebergScan {
         out: &mut SlotDatumWriter<'_>,
     ) -> AmResult<AnalyzeTupleOutcome> {
         match &mut self.state {
-            IcebergScanState::Analyze(state) => state.next_tuple(out),
-            IcebergScanState::Regular(_) | IcebergScanState::Mutation(_) => {
+            TableAmScanState::Analyze(state) => state.next_tuple(out),
+            TableAmScanState::Regular(_) | TableAmScanState::Mutation(_) => {
                 unreachable!("PostgreSQL samples tuples only from an ANALYZE scan")
             }
         }

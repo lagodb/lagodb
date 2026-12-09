@@ -16,9 +16,9 @@ use crate::predicate::IcebergBoundPredicate;
 use crate::scan::{
     PreparedScan, ReaderPredicate, ScanPredicates, StablePruningPredicate,
 };
-use crate::schema::IcebergTableKind;
+use crate::schema::{IcebergTableKind, RelationLayout};
 
-use super::{IcebergScan, IcebergScanState, ScanRelation};
+use super::{IcebergScan, TableAmScanState};
 
 /// Native SeqScan mutation target prepared before ModifyTable binds it.
 ///
@@ -36,9 +36,10 @@ impl PreparedModifySeqScan {
         filters: BoundFilterSet<'_, IcebergBoundPredicate>,
         needed_columns: NeededColumns<'_>,
     ) -> ManagedResult<Self> {
-        let relation = ScanRelation::from_relation(relation)?;
-        let snapshot = ManagedTableReadView::for_snapshot(relation.oid, snapshot)?
-            .into_read_snapshot()?;
+        let layout = RelationLayout::from_relation(relation)?;
+        let snapshot =
+            ManagedTableReadView::for_relation_snapshot(relation, snapshot)?
+                .into_read_snapshot()?;
         let schema_id = snapshot.schema().schema_id();
         // PostgreSQL SeqScan supplies no quals to TableAM. ModifyTable's explicit
         // channel binds constants and external parameters for this execution.
@@ -62,7 +63,7 @@ impl PreparedModifySeqScan {
                 IcebergTableKind::Managed,
                 snapshot,
                 predicates,
-                &relation.layout,
+                &layout,
             )?,
             NeededColumns::Subset(attnos) => {
                 // Native SeqScan keeps the full relation descriptor. Prune
@@ -72,7 +73,7 @@ impl PreparedModifySeqScan {
                     snapshot,
                     attnos,
                     predicates,
-                    &relation.layout,
+                    &layout,
                 )?
             }
         };
@@ -85,7 +86,7 @@ impl PreparedModifySeqScan {
             IcebergBoundPredicate::conjoin_pruning(filters.static_values())
                 .unwrap_or(Predicate::AlwaysTrue);
         Ok(Self {
-            relation_oid: relation.oid,
+            relation_oid: relation.oid(),
             prepared: PreparedManagedMutationScan::prepare(
                 prepared,
                 conflict_filter,
@@ -104,7 +105,7 @@ impl PreparedModifySeqScan {
         binding: ModifyScanBinding<IcebergModifyQueryState>,
     ) -> ManagedResult<IcebergScan> {
         Ok(IcebergScan {
-            state: IcebergScanState::Mutation(ManagedMutationScan::new(
+            state: TableAmScanState::Mutation(ManagedMutationScan::new(
                 self.prepared,
                 binding,
                 self.relation_oid,

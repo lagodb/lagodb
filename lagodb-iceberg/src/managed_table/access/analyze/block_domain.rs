@@ -17,7 +17,7 @@ use pgrx::pg_sys;
 /// scan, whose live-row correction cancels both the ticket and block counts
 /// when they come from one snapshot, but it can distort inherited sample shares
 /// when different child sizes map to the same block count.
-pub(crate) struct AnalyzeBlockDomain;
+pub(in super::super) struct AnalyzeBlockDomain;
 
 impl AnalyzeBlockDomain {
     /// PostgreSQL 15 and 16's `acquire_sample_rows()` calls `PrefetchBuffer()` on
@@ -33,7 +33,7 @@ impl AnalyzeBlockDomain {
     const MAX_BLOCKS: u64 = pg_sys::RELSEG_SIZE as u64;
 
     /// `storage_bytes` in `BLCKSZ` pages, capped below `InvalidBlockNumber`.
-    pub(crate) fn pages(storage_bytes: u64) -> pg_sys::BlockNumber {
+    pub(in super::super) fn pages(storage_bytes: u64) -> pg_sys::BlockNumber {
         let pages = storage_bytes
             .div_ceil(u64::from(pg_sys::BLCKSZ))
             .min(u64::from(u32::MAX - 1));
@@ -42,20 +42,20 @@ impl AnalyzeBlockDomain {
     }
 
     #[cfg(any(feature = "pg15", feature = "pg16"))]
-    pub(crate) fn blocks(storage_bytes: u64) -> u64 {
+    pub(super) fn blocks(storage_bytes: u64) -> u64 {
         storage_bytes
             .div_ceil(Self::BYTES_PER_BLOCK)
             .min(Self::MAX_BLOCKS)
     }
 
     #[cfg(any(feature = "pg17", feature = "pg18"))]
-    pub(crate) fn blocks(storage_bytes: u64) -> u64 {
+    pub(super) fn blocks(storage_bytes: u64) -> u64 {
         u64::from(Self::pages(storage_bytes))
     }
 
     /// The `table_relation_size` that yields [`Self::blocks`]. PostgreSQL only
     /// reads this value through `RelationGetNumberOfBlocksInFork()`.
-    pub(crate) fn relation_size(storage_bytes: u64) -> u64 {
+    pub(in super::super) fn relation_size(storage_bytes: u64) -> u64 {
         Self::blocks(storage_bytes) * u64::from(pg_sys::BLCKSZ)
     }
 }

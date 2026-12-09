@@ -4,8 +4,8 @@ use iceberg_lite::spec::{ManifestContentType, Snapshot, TableMetadata};
 use iceberg_lite::table::Table;
 use pgrx::check_for_interrupts;
 
+use crate::managed_table::ManagedResult;
 use crate::managed_table::storage::ManagedFileIoBackend;
-use crate::managed_table::{ManagedResult, ManagedTableError};
 
 use super::error::IcebergVacuumError;
 use super::types::ManagedTableRoot;
@@ -189,14 +189,11 @@ impl IcebergReachabilityPlanner {
                 CandidateKind::Statistics => &mut result.statistics,
                 CandidateKind::Metadata => &mut result.metadata,
             };
-            *counter =
-                counter
-                    .checked_add(1)
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "reachability candidate count overflow".to_owned(),
-                        ),
-                    })?;
+            *counter = counter.checked_add(1).ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "reachability candidate count overflow",
+                )
+            })?;
         }
         result.paths = candidates.into_keys().collect();
         orphan_candidates.retain(|path| !result.paths.contains(path));

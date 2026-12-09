@@ -1,8 +1,10 @@
 use std::ffi::CStr;
+use std::fmt::Write;
 
 use iceberg_lite::overlay::DeleteFileIdentity;
 use iceberg_lite::scan::FileScanTask;
 use iceberg_lite::spec::DataFile;
+use lagodb_core::diag::report_notice;
 use lagodb_core::table_maintenance::{
     TableMaintenanceBudget, TableMaintenanceCommandTime, TableMaintenanceMetric,
     TableMaintenanceMode, TableMaintenanceReport,
@@ -31,9 +33,7 @@ impl ManagedTableRoot {
             || root.split('/').any(|segment| segment == "..")
             || actual.trim_end_matches('/') != root
         {
-            return Err(ManagedTableError::Vacuum {
-                source: IcebergVacuumError::UnsafePath(actual.to_owned()),
-            });
+            return Err(IcebergVacuumError::UnsafePath(actual.to_owned()).into());
         }
         let child_prefix = format!("{root}/");
         Ok(Self { root, child_prefix })
@@ -41,9 +41,7 @@ impl ManagedTableRoot {
 
     pub(crate) fn ensure_table_location(&self, location: &str) -> ManagedResult<()> {
         if location.trim_end_matches('/') != self.root {
-            return Err(ManagedTableError::Vacuum {
-                source: IcebergVacuumError::UnsafePath(location.to_owned()),
-            });
+            return Err(IcebergVacuumError::UnsafePath(location.to_owned()).into());
         }
         Ok(())
     }
@@ -52,9 +50,7 @@ impl ManagedTableRoot {
         if path.split('/').any(|segment| segment == "..")
             || !path.starts_with(&self.child_prefix)
         {
-            return Err(ManagedTableError::Vacuum {
-                source: IcebergVacuumError::UnsafePath(path.to_owned()),
-            });
+            return Err(IcebergVacuumError::UnsafePath(path.to_owned()).into());
         }
         Ok(())
     }
@@ -179,16 +175,14 @@ impl ExclusiveTransactionAction for PreparedVacuum {
     type Error = ManagedTableError;
 
     fn conflict_error(&self) -> ManagedTableError {
-        ManagedTableError::Vacuum {
-            source: IcebergVacuumError::ActionConflict,
-        }
+        IcebergVacuumError::ActionConflict.into()
     }
 }
 
 impl PreparedVacuum {
     pub(crate) fn report_success(&self, report: &TableMaintenanceReport) {
         if self.verbose {
-            lagodb_core::diag::report_notice(format_args!(
+            report_notice(format_args!(
                 "Iceberg VACUUM: groups={}, input_files={}, input_bytes={}, output_files={}, output_bytes={}, expired_snapshots={}, rewritten_manifests={}, queued_deletions={}, cas_retries={}",
                 report.groups_rewritten,
                 report.input_objects,
@@ -201,8 +195,6 @@ impl PreparedVacuum {
                 report.cas_retries,
             ));
             if !report.provider_metrics().is_empty() {
-                use std::fmt::Write;
-
                 let mut metrics = String::new();
                 for (index, metric) in report.provider_metrics().iter().enumerate() {
                     if index != 0 {
@@ -215,9 +207,7 @@ impl PreparedVacuum {
                         metric.value
                     );
                 }
-                lagodb_core::diag::report_notice(format_args!(
-                    "Iceberg VACUUM stages: {metrics}"
-                ));
+                report_notice(format_args!("Iceberg VACUUM stages: {metrics}"));
             }
         }
     }

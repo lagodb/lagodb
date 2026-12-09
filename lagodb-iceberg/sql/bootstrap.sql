@@ -2,7 +2,7 @@ CREATE SCHEMA iceberg;
 
 CREATE TABLE iceberg.iceberg_metadata (
     relid regclass NOT NULL,
-    metadata_location text,
+    metadata_location text NOT NULL,
     previous_metadata_location text,
     maintenance_due_at timestamptz,
     -- Transaction-consistent projection of the current default partition

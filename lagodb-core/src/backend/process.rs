@@ -33,6 +33,21 @@ impl BackendProcess {
         }
     }
 
+    /// Whether this backend is an autovacuum worker process.
+    #[inline]
+    pub fn is_autovacuum_worker() -> bool {
+        // SAFETY: `MyBackendType` is initialized before extension code runs on
+        // the backend main thread.
+        unsafe { pg_sys::MyBackendType == pg_sys::BackendType::B_AUTOVAC_WORKER }
+    }
+
+    /// Whether this backend is a PostgreSQL parallel query worker (`ParallelWorkerNumber >= 0`).
+    #[inline]
+    pub fn is_parallel_worker() -> bool {
+        // SAFETY: `ParallelWorkerNumber` is backend-local process state (`-1` in leaders).
+        unsafe { pg_sys::ParallelWorkerNumber >= 0 }
+    }
+
     /// Whether a query cancel or backend termination request is waiting.
     #[inline]
     pub fn query_interrupt_pending() -> bool {

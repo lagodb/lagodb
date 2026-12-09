@@ -12,7 +12,7 @@ use lagodb_core::storage::tablespace::TablespaceStorage;
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
-pub struct IcebergObjectAccessHook;
+struct IcebergObjectAccessHook;
 
 impl ObjectAccessHook for IcebergObjectAccessHook {
     fn filter(&self) -> ObjectAccessFilter {
@@ -136,8 +136,7 @@ impl IcebergObjectAccessHook {
             return Ok(());
         };
         let relation = RelationGuard::open_relation(oid, pg_sys::NoLock as _)?;
-        // SAFETY: PG owns the DDL lock and the guard pins rd_rel.
-        let type_oid = unsafe { (*(*relation.as_raw()).rd_rel).reltype };
+        let type_oid = relation.as_handle().row_type_oid();
         // Only the existing type identity and its dependents are needed, not
         // the changed attribute's pre-command-counter-increment catalog tuple.
         // Reject through the existing FFI boundary so PG rolls back the DDL.
@@ -223,6 +222,6 @@ impl IcebergObjectAccessHook {
     }
 }
 
-pub fn init_hook() {
+pub(super) fn init_hook() {
     hooks::register_object_access_hook(Box::new(IcebergObjectAccessHook));
 }

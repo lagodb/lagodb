@@ -1,63 +1,22 @@
-//! Delete-aware ANALYZE read plan and slot-writing cursor.
+//! Delete-aware ANALYZE candidate-merging and slot-writing cursor.
 
 use std::cmp::Ordering;
 use std::iter::Enumerate;
-use std::ops::Range;
 use std::vec;
 
-use iceberg_lite::arrow::SelectedRowsReadRequest;
-use iceberg_lite::scan::{FileScanTask, TableScan};
+use iceberg_lite::scan::TableScan;
 use lagodb_arrow::ArrowColumnDecoder;
 use lagodb_core::prelude::*;
 
-use super::returned::ReturnedRows;
-use super::sampling::SampledPosition;
-use crate::error::IcebergError;
-use crate::managed_table::ManagedResult;
+use super::population::{AnalyzePlannedSample, AnalyzeReadPlan, ExpectedPositions};
+use super::returned::{ReturnedRows, RowIdentity};
+use crate::error::{IcebergError, IcebergResult};
 use crate::scan::batch::InterruptibleArrowBatches;
 
 const TUPLES_PER_SYNTHETIC_BLOCK: u32 = 2048;
 
 // Every u32 sample ordinal maps below the trigger-row TID block range.
 const _: () = assert!(u32::MAX / TUPLES_PER_SYNTHETIC_BLOCK < TRIGGER_ROW_BLOCK_BASE);
-
-pub(super) enum AnalyzeReadPlan {
-    Selected {
-        requests: Vec<SelectedRowsReadRequest>,
-        files: Vec<ExpectedFile>,
-    },
-    Full {
-        tasks: Vec<FileScanTask>,
-        files: Vec<ExpectedFile>,
-    },
-}
-
-impl AnalyzeReadPlan {
-    /// # Safety
-    /// `decoder` must be built for the projection of `scan`.
-    pub(super) unsafe fn open(
-        self,
-        scan: &TableScan,
-        decoder: ArrowColumnDecoder,
-    ) -> ManagedResult<(ReturnedRows, ExpectedCursor)> {
-        let (batches, files) = match self {
-            Self::Selected { requests, files } => {
-                (scan.to_arrow_with_selected_rows(requests)?, files)
-            }
-            Self::Full { tasks, files } => {
-                (scan.to_arrow_with_validated_tasks(tasks)?, files)
-            }
-        };
-        let (paths, positions) = files
-            .into_iter()
-            .map(|file| (file.path, file.positions))
-            .unzip();
-        let source = InterruptibleArrowBatches(batches);
-        // SAFETY: the caller pairs `decoder` with this scan's projection.
-        let returned = unsafe { ReturnedRows::new(source, decoder, paths) };
-        Ok((returned, ExpectedCursor::new(positions)))
-    }
-}
 
 /// Merges the planned candidates with the reader's visible rows and splits
 /// the candidate ordinals across PostgreSQL's sampling tickets.
@@ -72,22 +31,41 @@ pub(super) struct AnalyzeBatchCursor {
 }
 
 impl AnalyzeBatchCursor {
-    pub(super) fn new(
-        returned: ReturnedRows,
-        expected: ExpectedCursor,
+    /// Open the delete-aware ANALYZE reader and merge cursor for `sample`.
+    ///
+    /// # Safety
+    /// `decoder` must be built for the projection of `scan`.
+    pub(super) unsafe fn open(
+        sample: AnalyzePlannedSample,
+        scan: &TableScan,
+        decoder: ArrowColumnDecoder,
         tickets: u64,
-        candidate_count: u32,
         live_weight: f64,
-    ) -> Self {
-        Self {
+    ) -> IcebergResult<Self> {
+        let (batches, files) = match sample.read_plan {
+            AnalyzeReadPlan::Selected { requests, files } => {
+                (scan.to_arrow_with_selected_rows(requests)?, files)
+            }
+            AnalyzeReadPlan::Full { tasks, files } => {
+                (scan.to_arrow_with_validated_tasks(tasks)?, files)
+            }
+        };
+        let (paths, positions) = files
+            .into_iter()
+            .map(|file| (file.path, file.positions))
+            .unzip();
+        let source = InterruptibleArrowBatches(batches);
+        // SAFETY: the caller pairs `decoder` with this scan's projection.
+        let returned = unsafe { ReturnedRows::new(source, decoder, paths) };
+        Ok(Self {
             returned,
-            expected,
+            expected: ExpectedCursor::new(positions),
             tickets,
             next_ticket: 0,
             ticket_end: 0,
-            candidate_count,
+            candidate_count: sample.candidate_count,
             live_weight,
-        }
+        })
     }
 
     #[cfg(any(feature = "pg15", feature = "pg16"))]
@@ -111,15 +89,14 @@ impl AnalyzeBatchCursor {
     pub(super) fn next_tuple(
         &mut self,
         out: &mut SlotDatumWriter<'_>,
-    ) -> AmResult<AnalyzeTupleOutcome> {
+    ) -> IcebergResult<AnalyzeTupleOutcome> {
         while let Some(expected) = self.expected.peek_before(self.ticket_end) {
             match self.returned.current()? {
                 Some(returned) => match returned.identity().cmp(&expected) {
                     Ordering::Less => {
                         return Err(IcebergError::InvariantViolated(
                             "ANALYZE reader returned rows out of planned order",
-                        )
-                        .into());
+                        ));
                     }
                     Ordering::Equal => {
                         let ordinal = self.expected.ordinal();
@@ -157,45 +134,12 @@ impl AnalyzeBatchCursor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct RowIdentity {
-    pub(super) file_index: usize,
-    pub(super) position: u64,
-}
-
-pub(super) struct ExpectedFile {
-    pub(super) path: Box<str>,
-    pub(super) positions: ExpectedPositions,
-}
-
-/// One planned file's candidate positions, in ascending order.
-pub(super) enum ExpectedPositions {
-    Selected(vec::IntoIter<SampledPosition>),
-    All(Range<u64>),
-}
-
-impl Iterator for ExpectedPositions {
-    type Item = SampledPosition;
-
-    fn next(&mut self) -> Option<SampledPosition> {
-        match self {
-            Self::Selected(positions) => positions.next(),
-            Self::All(positions) => {
-                positions.next().map(|position| SampledPosition {
-                    position,
-                    multiplicity: 1,
-                })
-            }
-        }
-    }
-}
-
 /// Planned candidate observations in reader order. A physical row sampled
 /// with replacement stays at the head for each of its observations.
 ///
 /// The sampler assigns exactly `candidate_count` observations, so the head
 /// exists whenever the ordinal is below a ticket boundary.
-pub(super) struct ExpectedCursor {
+struct ExpectedCursor {
     files: Enumerate<vec::IntoIter<ExpectedPositions>>,
     file_index: usize,
     positions: ExpectedPositions,
@@ -265,6 +209,7 @@ impl ExpectedCursor {
 }
 #[cfg(test)]
 mod tests {
+    use super::super::sampling::SampledPosition;
     use super::*;
 
     #[test]

@@ -35,10 +35,7 @@ pub(crate) enum ManagedTableError {
     MetadataCatalog(#[from] MetadataCatalogError),
 
     #[error(transparent)]
-    Vacuum { source: IcebergVacuumError },
-
-    #[error("managed transaction error: {0}")]
-    ManagedTransaction(String),
+    Vacuum(#[from] IcebergVacuumError),
 
     #[error(
         "failed to commit metadata for relid {relid} after {max_retries} retries due to concurrent updates"
@@ -78,12 +75,6 @@ pub(crate) enum ManagedTableError {
     #[error("managed Iceberg table location {location:?} is still pending deletion")]
     ManagedTableLocationCleanupPending { location: String },
 
-    #[error("namespace name is null")]
-    NamespaceNull,
-
-    #[error("metadata location is null")]
-    MetadataLocationNull,
-
     #[error("\"{relation}\" is not a managed Iceberg table")]
     NotManagedTable { relation: String },
 
@@ -102,11 +93,10 @@ impl SqlStateError for ManagedTableError {
             Self::Iceberg(error) => error.sql_error_code(),
             Self::Filter(error) => error.sql_error_code(),
             Self::MetadataCatalog(error) => error.sql_error_code(),
-            Self::Vacuum { source } => source.sql_error_code(),
+            Self::Vacuum(source) => source.sql_error_code(),
             Self::TablespaceStorageError(error) => error.sql_error_code(),
             Self::TableOptionError(error) => error.sql_error_code(),
             Self::ObjectCleanupError(error) => error.sql_error_code(),
-            Self::ManagedTransaction(_) => PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
             Self::MetadataCommitConflict { .. }
             | Self::TruncateCommitConflict { .. } => {
                 PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE
@@ -124,9 +114,6 @@ impl SqlStateError for ManagedTableError {
             Self::ManagedTableLocationCleanupPending { .. } => {
                 PgSqlErrorCode::ERRCODE_OBJECT_IN_USE
             }
-            Self::NamespaceNull | Self::MetadataLocationNull => {
-                PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT
-            }
             Self::NotManagedTable { .. } => PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
             Self::InvalidPartitionDefinition(_) => {
                 PgSqlErrorCode::ERRCODE_INVALID_OBJECT_DEFINITION
@@ -142,7 +129,7 @@ impl SqlStateError for ManagedTableError {
             Self::Iceberg(error) => Some(error),
             Self::Filter(error) => Some(error),
             Self::MetadataCatalog(error) => Some(error),
-            Self::Vacuum { source } => Some(source),
+            Self::Vacuum(source) => Some(source),
             Self::TablespaceStorageError(error) => Some(error),
             Self::TableOptionError(error) => Some(error),
             Self::ObjectCleanupError(error) => Some(error),

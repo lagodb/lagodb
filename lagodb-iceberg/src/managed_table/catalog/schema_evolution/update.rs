@@ -1,15 +1,13 @@
 //! Managed schema-evolution operations prepared against a loaded table.
 
-use std::collections::HashMap;
-
 use iceberg_lite::table::Table;
 use iceberg_lite::transaction::{AddColumn, PreparedSchemaUpdate, Transaction};
-use lagodb_core::datum::PgType;
 use lagodb_core::handles::RelationHandle;
 
-use super::super::schema_builder::column_type_to_iceberg_type;
+use super::super::schema_builder::ManagedSchema;
 use crate::error::IcebergError;
 use crate::managed_table::ManagedResult;
+use crate::schema::RelationLayout;
 
 #[derive(Debug, Clone)]
 enum SchemaEvolutionOp {
@@ -94,25 +92,24 @@ impl SchemaEvolutionUpdate {
         relation: &RelationHandle<'_>,
         table: &Table,
     ) -> ManagedResult<PreparedSchemaUpdate> {
-        let columns = self
+        let layout = self
             .has_add_column()
-            .then(|| RelationColumns::capture(relation))
+            .then(|| RelationLayout::from_relation(relation))
             .transpose()?;
         let mut action = Transaction::new(table).update_schema();
         for op in &self.ops {
             action = match op {
                 SchemaEvolutionOp::AddNullableColumn { name } => {
-                    let columns = columns
+                    let layout = layout
                         .as_ref()
-                        .expect("ADD COLUMN captures relation columns above");
-                    let pg_type = columns.column_type(name)?;
+                        .expect("ADD COLUMN captures relation layout above");
+                    let pg_type = layout
+                        .live_column_by_name(name)
+                        .ok_or_else(|| IcebergError::ColumnNotFound(name.clone()))?
+                        .pg_type();
                     action.add_column(AddColumn::optional(
                         name.as_str(),
-                        column_type_to_iceberg_type(
-                            name,
-                            pg_type.oid,
-                            pg_type.typmod,
-                        )?,
+                        ManagedSchema::column_type(pg_type)?,
                     ))
                 }
                 SchemaEvolutionOp::DropColumn { name } => {
@@ -156,36 +153,5 @@ impl SchemaEvolutionUpdate {
         self.ops
             .iter()
             .any(|op| !matches!(op, SchemaEvolutionOp::AddNullableColumn { .. }))
-    }
-}
-
-#[derive(Debug)]
-struct RelationColumns {
-    by_name: HashMap<String, PgType>,
-}
-
-impl RelationColumns {
-    fn capture(relation: &RelationHandle<'_>) -> ManagedResult<Self> {
-        let mut by_name = HashMap::new();
-        for column in relation.live_columns().iter() {
-            let name = column.name().to_str().map_err(|_| {
-                IcebergError::SchemaBuildError(
-                    "PostgreSQL column names must be valid UTF-8 for Iceberg"
-                        .to_owned(),
-                )
-            })?;
-            by_name.insert(
-                name.to_owned(),
-                PgType::new(column.type_oid(), column.type_mod()),
-            );
-        }
-        Ok(Self { by_name })
-    }
-
-    fn column_type(&self, name: &str) -> ManagedResult<PgType> {
-        self.by_name
-            .get(name)
-            .copied()
-            .ok_or_else(|| IcebergError::ColumnNotFound(name.to_owned()).into())
     }
 }

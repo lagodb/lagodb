@@ -1,9 +1,9 @@
-pub mod analyze;
-pub mod ddl;
-pub mod index;
-pub mod mutation;
-pub mod relation;
-pub mod scan;
+mod analyze;
+mod ddl;
+pub(super) mod index;
+pub(super) mod mutation;
+mod relation;
+pub(super) mod scan;
 
 #[cfg(feature = "pg_test")]
 mod pg_test;

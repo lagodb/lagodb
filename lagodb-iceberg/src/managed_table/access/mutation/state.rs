@@ -1,29 +1,25 @@
 //! Runtime state for one relation-local mutation session.
 
-use std::collections::BTreeSet;
-
 use iceberg_lite::io::FileIO;
 use iceberg_lite::spec::FormatVersion;
-use iceberg_lite::transaction::{RowDeltaValidation, RowLevelCommand};
 use lagodb_core::handles::RelationHandle;
 use lagodb_core::prelude::*;
 use lagodb_core::transaction::current_nest_level;
 use pgrx::pg_sys;
 
-use super::plan::{TargetDependency, ValidationPlan};
+use super::plan::{ModifyCommand, ValidationPlan};
 use super::row_identity::{IcebergModifyQueryState, IcebergModifyScanContext};
 use crate::config::mutation_buffer_flush_bytes;
 use crate::error::IcebergError;
 use crate::isolation::PgTransactionIsolation;
 use crate::managed_table::ManagedResult;
-use crate::managed_table::access::mutation::plan::ModifyCommand;
 use crate::managed_table::options::IcebergTableOptions;
 use crate::managed_table::storage::StorageContext;
 use crate::managed_table::transaction::ManagedTransaction;
 use crate::schema::{IcebergTableKind, RelationLayout};
 use crate::write::{
-    DataFileSink, DeleteSink, MutationClaim, MutationOutput, MutationSession,
-    MutationSinks, SyntheticTid,
+    DataFileSink, DeleteSink, MutationClaim, MutationSession, MutationSinks,
+    SyntheticTid,
 };
 
 /// Iceberg mutation state for INSERT/UPDATE/DELETE/MERGE/COPY operations.
@@ -186,7 +182,6 @@ impl IcebergModifyState {
         let nest_level = current_nest_level();
         let (query_state, cmd_type, actions, scan_context) = context.into_parts();
         let command = ModifyCommand::from_pg(cmd_type)?;
-        let target_dependency = TargetDependency::from_context(scan_context.as_ref());
         let transaction_isolation = PgTransactionIsolation::current()?;
         let rel_oid = rel.oid();
         let ctx = StorageContext::for_write(rel)?;
@@ -196,9 +191,11 @@ impl IcebergModifyState {
         // pending changes, and returns the base metadata in one step.
         let tracker = ManagedTransaction::current();
         let loaded = tracker.begin_table_modify(rel_oid, &file_io)?;
-        let writes_position_deletes =
-            actions.writes_position_deletes() && scan_context.is_some();
-        if writes_position_deletes
+        let position_delete_context = actions
+            .writes_position_deletes()
+            .then_some(scan_context.as_ref())
+            .flatten();
+        if position_delete_context.is_some()
             && loaded.metadata.format_version() < FormatVersion::V2
         {
             return Err(IcebergError::NotImplemented(
@@ -208,13 +205,12 @@ impl IcebergModifyState {
         }
         let validation = ValidationPlan::new(
             command,
-            target_dependency,
             loaded.metadata.table_properties(),
             transaction_isolation,
             scan_context.as_ref(),
         )?;
         let needs_parquet_writer = actions.writes_rows()
-            || (writes_position_deletes
+            || (position_delete_context.is_some()
                 && DeleteSink::requires_parquet_writer(
                     loaded.metadata.format_version(),
                 ));
@@ -245,15 +241,9 @@ impl IcebergModifyState {
             None
         };
 
-        let delete_sink = if writes_position_deletes {
+        let delete_sink = if let Some(context) = position_delete_context {
             let registry =
                 query_state.update(|state| state.relation_registry(rel_oid))?;
-            let task_inventory = scan_context
-                .as_ref()
-                .ok_or(IcebergError::InvariantViolated(
-                    "position-delete write has no mutation scan context",
-                ))?
-                .task_inventory();
             Some(DeleteSink::new(
                 &file_io,
                 &loaded.metadata,
@@ -261,7 +251,7 @@ impl IcebergModifyState {
                 registry,
                 command_id,
                 nest_level,
-                task_inventory,
+                context.task_inventory(),
             )?)
         } else {
             None
@@ -280,59 +270,9 @@ impl IcebergModifyState {
         })
     }
 
-    fn row_delta_validation(
-        &self,
-        output: &MutationOutput,
-    ) -> ManagedResult<Option<(RowLevelCommand, Option<i64>)>> {
-        if !output.has_delta() {
-            return Ok(None);
-        }
-        let Some(command) = self.validation.command.validation_command() else {
-            return Ok(None);
-        };
-        match self.validation.target_dependency {
-            TargetDependency::Independent => Ok(None),
-            dependency => Ok(Some((command, dependency.required_snapshot()?))),
-        }
-    }
-
-    fn build_validation(
-        &mut self,
-        command: RowLevelCommand,
-        starting_snapshot_id: Option<i64>,
-        referenced_data_files: BTreeSet<String>,
-    ) -> ManagedResult<RowDeltaValidation> {
-        let Some(isolation_level) = self.validation.isolation_level else {
-            return Err(IcebergError::InvariantViolated(
-                "row-level mutation validation has no effective isolation level",
-            )
-            .into());
-        };
-        let conflict_filter = self
-            .validation
-            .conflict_scope
-            .take()
-            .ok_or(IcebergError::InvariantViolated(
-                "row-delta conflict scope was already consumed",
-            ))?
-            .into_predicate();
-        let validation =
-            RowDeltaValidation::new(command, conflict_filter, isolation_level)
-                .with_starting_snapshot_id(starting_snapshot_id)
-                .with_referenced_data_files(referenced_data_files);
-        Ok(validation)
-    }
-
     fn finish_and_stage(&mut self) -> ManagedResult<()> {
         let output = self.session.finish()?;
-        let validation = match self.row_delta_validation(&output)? {
-            Some((command, starting_snapshot_id)) => Some(self.build_validation(
-                command,
-                starting_snapshot_id,
-                output.referenced_data_files(),
-            )?),
-            None => None,
-        };
+        let validation = self.validation.take_row_delta_validation(&output);
         let write = output.into_staged_write(self.command_id, validation)?;
         ManagedTransaction::current().stage_write(
             self.rel_oid,

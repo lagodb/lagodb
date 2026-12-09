@@ -1,12 +1,14 @@
 //! Iceberg VACUUM failures and their SQLSTATE classification.
 
+use std::borrow::Cow;
+
 use lagodb_core::diag::SqlStateError;
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
-pub enum IcebergVacuumError {
+pub(crate) enum IcebergVacuumError {
     #[error("gc.enabled must be true")]
     GcDisabled,
     #[error(
@@ -14,13 +16,23 @@ pub enum IcebergVacuumError {
     )]
     ActionConflict,
     #[error("invalid Iceberg VACUUM policy: {0}")]
-    InvalidPolicy(String),
+    InvalidPolicy(Cow<'static, str>),
     #[error("Iceberg VACUUM path is outside the relation-owned table root: {0}")]
     UnsafePath(String),
     #[error("resource limit exceeded: {0}")]
-    ResourceLimit(String),
+    ResourceLimit(Cow<'static, str>),
     #[error("Iceberg relation {relid} unexpectedly owns a PostgreSQL TOAST relation")]
     UnexpectedToastRelation { relid: pg_sys::Oid },
+}
+
+impl IcebergVacuumError {
+    pub(super) fn invalid_policy(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::InvalidPolicy(message.into())
+    }
+
+    pub(super) fn resource_limit(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::ResourceLimit(message.into())
+    }
 }
 
 impl SqlStateError for IcebergVacuumError {

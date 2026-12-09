@@ -120,6 +120,19 @@ impl<'a> RelationHandle<'a> {
         unsafe { (*self.rd_rel()).relowner }
     }
 
+    /// Composite row-type OID (`pg_class.reltype`) associated with this relation.
+    #[inline]
+    pub fn row_type_oid(&self) -> pg_sys::Oid {
+        unsafe { (*self.rd_rel()).reltype }
+    }
+
+    /// Raw bytes of this open relation's schema name in the database encoding.
+    #[inline]
+    pub fn namespace_name_bytes(&self) -> Vec<u8> {
+        crate::catalog::get_namespace_name_bytes(self.namespace_oid())
+            .expect("open relation must belong to a live pg_namespace entry")
+    }
+
     /// Row estimate last persisted by PostgreSQL ANALYZE, or a negative value
     /// when the relation has never been analyzed.
     #[inline]

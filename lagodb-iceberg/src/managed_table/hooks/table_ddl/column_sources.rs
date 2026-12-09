@@ -117,7 +117,7 @@ impl ColumnSource {
         unsafe {
             let (acl, object) = if kind == pg_sys::RELKIND_COMPOSITE_TYPE {
                 (
-                    CatalogObject::Type((*(*rel.as_raw()).rd_rel).reltype).aclcheck(
+                    CatalogObject::Type(rel.row_type_oid()).aclcheck(
                         pg_sys::GetUserId(),
                         pg_sys::ACL_USAGE as pg_sys::AclMode,
                     ),

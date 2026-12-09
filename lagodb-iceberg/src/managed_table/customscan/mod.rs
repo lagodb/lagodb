@@ -44,9 +44,9 @@ use crate::predicate::{
     IcebergBoundPredicate, IcebergFilterPlanner, IcebergPlannedPredicate,
     PredicateStorageContract,
 };
-use crate::scan::{ReaderScanCost, ScanVolume};
+use crate::scan::{ReaderScanCost, ScanError, ScanVolume};
 
-use scan_state::IcebergScanState;
+use scan_state::CustomScanState;
 
 /// Zero-sized marker for the Iceberg [`LagodbCustomScanProvider`].
 pub(crate) struct IcebergCustomScanProvider;
@@ -134,8 +134,8 @@ impl From<ManagedTableError> for CustomScanError {
     }
 }
 
-impl From<crate::scan::ScanError> for CustomScanError {
-    fn from(err: crate::scan::ScanError) -> Self {
+impl From<ScanError> for CustomScanError {
+    fn from(err: ScanError) -> Self {
         CustomScanError::provider(err)
     }
 }
@@ -148,7 +148,7 @@ impl LagodbCustomScanProvider for IcebergCustomScanProvider {
     const TABLE_AM_SEQ_SCAN: TableAmSeqScan = TableAmSeqScan::ReplaceWhenProvided;
 
     type PrivateData = NoPrivateData;
-    type State = IcebergScanState;
+    type State = CustomScanState;
 
     /// True when the relation uses the Iceberg access method.
     fn supports_relation(ctx: &RelationContext<'_>) -> bool {
@@ -183,7 +183,7 @@ impl LagodbCustomScanProvider for IcebergCustomScanProvider {
     }
 
     fn begin(ctx: BeginContext<'_, Self>) -> Result<Self::State, CustomScanError> {
-        IcebergScanState::begin(ctx)
+        CustomScanState::begin(ctx)
     }
 
     fn start(
@@ -196,15 +196,15 @@ impl LagodbCustomScanProvider for IcebergCustomScanProvider {
     fn next_slot<'a>(
         ctx: NextSlotContext<'a, Self>,
     ) -> Result<NextSlotResult<'a>, CustomScanError> {
-        IcebergScanState::next_slot(ctx)
+        CustomScanState::next_slot(ctx)
     }
 
     fn rescan(ctx: ReScanContext<'_, Self>) -> Result<(), CustomScanError> {
-        IcebergScanState::rescan(ctx)
+        CustomScanState::rescan(ctx)
     }
 
     fn end(ctx: EndContext<'_, Self>) -> Result<(), CustomScanError> {
-        IcebergScanState::end(ctx)
+        CustomScanState::end(ctx)
     }
 
     fn scan_task_metrics(state: &Self::State) -> Option<TableScanTaskMetrics> {

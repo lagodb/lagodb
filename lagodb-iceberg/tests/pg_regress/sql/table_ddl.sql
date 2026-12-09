@@ -488,7 +488,7 @@ CREATE TABLE dml_lifecycle.after_ctas_t (
 INSERT INTO dml_lifecycle.after_ctas_t VALUES (99);
 SELECT * FROM dml_lifecycle.after_ctas_t ORDER BY id;
 
--- Storage relocation remains unsupported; TRUNCATE has explicit AM lifecycle.
+-- Same-tablespace SET TABLESPACE is a PostgreSQL no-op; TRUNCATE has explicit AM lifecycle.
 \set VERBOSITY sqlstate
 ALTER TABLE dml_lifecycle.after_ctas_t SET ACCESS METHOD heap;
 ALTER TABLE dml_lifecycle.after_ctas_t SET TABLESPACE pg_default;

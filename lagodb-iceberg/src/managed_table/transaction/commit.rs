@@ -7,12 +7,12 @@
 use std::time::Instant;
 
 use iceberg_lite::io::FileIO;
-use iceberg_lite::spec::TableMetadata;
 use iceberg_lite::table::Table;
 use iceberg_lite::transaction::Transaction;
 use lagodb_core::diag;
 use pgrx::pg_sys;
 
+use crate::error::IcebergError;
 use crate::managed_table::catalog::bridge::{IcebergTableId, StagedCatalog};
 use crate::managed_table::catalog::error::MetadataCatalogError;
 use crate::managed_table::catalog::metadata_table::{
@@ -35,6 +35,7 @@ struct PublishedAttempt<'a> {
 }
 
 struct TableCommitCoordinator<'a> {
+    tracker: &'a ManagedTransaction,
     relid: pg_sys::Oid,
     plan: TableCommitPlan<'a, PreparedVacuum, String>,
     file_io: FileIO,
@@ -46,6 +47,7 @@ struct TableCommitCoordinator<'a> {
 
 impl<'a> TableCommitCoordinator<'a> {
     fn new(
+        tracker: &'a ManagedTransaction,
         relid: pg_sys::Oid,
         plan: TableCommitPlan<'a, PreparedVacuum, String>,
         file_io: FileIO,
@@ -60,6 +62,7 @@ impl<'a> TableCommitCoordinator<'a> {
             MaintenanceScheduleUpdate::Preserve
         };
         Self {
+            tracker,
             relid,
             plan,
             file_io,
@@ -91,9 +94,7 @@ impl<'a> TableCommitCoordinator<'a> {
         &self,
         retry_count: u32,
     ) -> ManagedResult<Option<PublishedAttempt<'a>>> {
-        let latest_location = IcebergMetadata::get(self.relid)?
-            .metadata_location
-            .ok_or(ManagedTableError::MetadataLocationNull)?;
+        let latest_location = IcebergMetadata::get(self.relid)?.metadata_location;
         let schedule = match self.plan.exclusive_action {
             Some(vacuum) => vacuum
                 .completion_token
@@ -133,9 +134,11 @@ impl<'a> TableCommitCoordinator<'a> {
             .plan
             .apply_to_transaction(tx, base_table.metadata())?
             .commit(&catalog)?;
-        let new_location = updated_table
-            .metadata_location()
-            .ok_or(ManagedTableError::MetadataLocationNull)?;
+        let new_location = updated_table.metadata_location().ok_or(
+            IcebergError::InvariantViolated(
+                "materialized Iceberg table has no metadata location",
+            ),
+        )?;
         let vacuum = vacuum_attempt
             .map(|attempt| attempt.finish(&updated_table))
             .transpose()?;
@@ -160,7 +163,11 @@ impl<'a> TableCommitCoordinator<'a> {
     }
 
     fn base_table(&self, metadata_location: &str) -> ManagedResult<Table> {
-        let metadata = TableMetadata::read_from(&self.file_io, metadata_location)?;
+        let metadata = self.tracker.load_committed_metadata(
+            self.relid,
+            &self.file_io,
+            metadata_location,
+        )?;
         Ok(Table::builder()
             .metadata_location(metadata_location)
             .metadata(metadata)
@@ -205,9 +212,9 @@ impl<'a> TableCommitCoordinator<'a> {
     ) -> ManagedResult<Option<bool>> {
         match IcebergMetadata::cas_update(
             self.relid,
-            Some(latest_location),
+            latest_location,
             CasUpdate {
-                metadata_location: Some(new_location),
+                metadata_location: new_location,
                 previous_metadata_location: Some(latest_location),
                 maintenance_schedule: schedule,
             },
@@ -254,9 +261,13 @@ impl ManagedTransaction {
             else {
                 continue;
             };
-            automatic_maintenance_wakeup |=
-                TableCommitCoordinator::new(relid, actions.commit_plan()?, file_io)
-                    .commit()?;
+            automatic_maintenance_wakeup |= TableCommitCoordinator::new(
+                self,
+                relid,
+                actions.commit_plan()?,
+                file_io,
+            )
+            .commit()?;
         }
         Ok(automatic_maintenance_wakeup)
     }

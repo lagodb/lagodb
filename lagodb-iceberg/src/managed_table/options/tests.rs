@@ -112,10 +112,8 @@ fn compact_cache_remains_valid_after_copy() {
 
     let copied = cache;
 
-    assert_eq!(size_of_val(&cache), 3);
-    assert_eq!(copied.format_version, FormatVersion::V1);
+    assert_eq!(size_of_val(&cache), 1);
     assert_eq!(copied.compression.as_str(), "snappy");
-    assert_eq!(copied.write_format.as_str(), "parquet");
     assert_eq!(copied.compression.parquet(), ParquetCompression::SNAPPY);
 }
 

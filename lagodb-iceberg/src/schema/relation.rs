@@ -136,6 +136,11 @@ impl RelationLayout {
     }
 
     #[inline]
+    pub(crate) fn live_column_by_name(&self, name: &str) -> Option<&LiveColumn> {
+        self.live_columns().find(|column| column.name() == name)
+    }
+
+    #[inline]
     pub(crate) fn live_columns(&self) -> LiveColumns<'_> {
         LiveColumns {
             inner: self.attributes.iter(),

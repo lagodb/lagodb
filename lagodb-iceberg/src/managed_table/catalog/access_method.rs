@@ -23,7 +23,7 @@ use pgrx::pg_sys;
 use crate::managed_table::constants::ICEBERG_AM_NAME;
 
 /// Iceberg table access-method identity.
-pub struct IcebergAccessMethod;
+pub(in crate::managed_table) struct IcebergAccessMethod;
 
 impl IcebergAccessMethod {
     /// Resolve the OID of the Iceberg AM in `pg_am`, or `None` if it has not
@@ -42,7 +42,7 @@ impl IcebergAccessMethod {
     /// which has its own invalidation tied to catalog changes; that is the
     /// correct caching layer for AM identity.
     #[inline]
-    pub fn oid() -> Option<pg_sys::Oid> {
+    pub(in crate::managed_table) fn oid() -> Option<pg_sys::Oid> {
         // SAFETY: `get_table_am_oid` is a syscache lookup; it is safe to call
         // from any backend context where catalog access is permitted, which
         // covers every site that can reach an Iceberg hook.
@@ -52,7 +52,7 @@ impl IcebergAccessMethod {
 
     /// True iff `am` is the Iceberg AM OID and the AM is currently registered.
     #[inline]
-    pub fn matches_oid(am: pg_sys::Oid) -> bool {
+    pub(in crate::managed_table) fn matches_oid(am: pg_sys::Oid) -> bool {
         Self::oid().is_some_and(|iceberg| am == iceberg)
     }
 
@@ -63,13 +63,13 @@ impl IcebergAccessMethod {
     /// iceberg`). Callers are responsible for converting from raw FFI
     /// pointers; this signature stays in safe Rust.
     #[inline]
-    pub fn matches_name(name: &CStr) -> bool {
+    pub(in crate::managed_table) fn matches_name(name: &CStr) -> bool {
         name.to_bytes() == ICEBERG_AM_NAME.to_bytes()
     }
 }
 
 /// Predicates that ask whether a relation belongs to the Iceberg AM.
-pub trait IcebergRelationExt {
+pub(in crate::managed_table) trait IcebergRelationExt {
     /// True iff this relation's access method is Iceberg.
     fn is_iceberg(&self) -> bool;
 }

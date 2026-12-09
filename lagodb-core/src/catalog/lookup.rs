@@ -174,3 +174,60 @@ pub fn get_tablespace_oid(
         .execute()
     }
 }
+
+/// Look up a function's `pg_proc.oid` by `(proname, proargtypes, pronamespace)`,
+/// returning `InvalidOid` when absent.
+pub fn get_proc_oid(
+    proname: &CStr,
+    arg_types: &[pg_sys::Oid],
+    pronamespace: pg_sys::Oid,
+) -> pg_sys::Oid {
+    let arg_len = i32::try_from(arg_types.len())
+        .expect("PostgreSQL function argument count fits i32");
+    // SAFETY: `buildoidvector` copies `arg_types` into a palloc'd `oidvector`
+    // that matches `PROCNAMEARGSNSP`'s `(proname, proargtypes, pronamespace)` key,
+    // and `pfree` releases it before returning.
+    unsafe {
+        let arguments = pg_sys::buildoidvector(arg_types.as_ptr(), arg_len);
+        let oid = pg_sys::GetSysCacheOid(
+            pg_sys::SysCacheIdentifier::PROCNAMEARGSNSP as i32,
+            pg_sys::Anum_pg_proc_oid as pg_sys::AttrNumber,
+            pg_sys::Datum::from(proname.as_ptr()),
+            pg_sys::Datum::from(arguments as usize),
+            pg_sys::Datum::from(pronamespace),
+            pg_sys::Datum::from(0),
+        );
+        pg_sys::pfree(arguments.cast());
+        oid
+    }
+}
+
+/// Resolve the `pg_type.oid` of `type_name` owned by installed `extension_name`
+/// in that extension's installation schema, or `None` when the extension is not
+/// installed or does not own that type.
+pub fn find_extension_type_oid(
+    extension_name: &CStr,
+    type_name: &CStr,
+) -> Option<pg_sys::Oid> {
+    // SAFETY: `missing_ok = true` returns `InvalidOid` when absent; `TYPENAMENSP`
+    // expects `(typname, typnamespace)` and `getExtensionOfObject` accepts any OID.
+    unsafe {
+        let extension = pg_sys::get_extension_oid(extension_name.as_ptr(), true);
+        if extension == pg_sys::InvalidOid {
+            return None;
+        }
+        let namespace = get_extension_schema(extension);
+        let type_oid = pg_sys::GetSysCacheOid(
+            pg_sys::SysCacheIdentifier::TYPENAMENSP as i32,
+            pg_sys::Anum_pg_type_oid as pg_sys::AttrNumber,
+            pg_sys::Datum::from(type_name.as_ptr()),
+            pg_sys::Datum::from(namespace),
+            pg_sys::Datum::from(0),
+            pg_sys::Datum::from(0),
+        );
+        (type_oid != pg_sys::InvalidOid
+            && pg_sys::getExtensionOfObject(pg_sys::TypeRelationId, type_oid)
+                == extension)
+            .then_some(type_oid)
+    }
+}

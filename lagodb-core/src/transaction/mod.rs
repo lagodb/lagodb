@@ -34,6 +34,9 @@ use pgrx::pg_guard;
 use pgrx::pg_sys;
 
 pub mod cleanup;
+mod savepoint_stack;
+
+pub use savepoint_stack::SavepointStack;
 
 pub type TransactionResult<T> = Result<T, PgReportError>;
 

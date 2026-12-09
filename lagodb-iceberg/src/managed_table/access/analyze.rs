@@ -18,39 +18,38 @@ mod returned;
 mod sampling;
 
 #[cfg(any(feature = "pg15", feature = "pg16"))]
-pub(crate) use block_callback::AnalyzeScanState;
-pub(crate) use block_domain::AnalyzeBlockDomain;
-pub(crate) use population::AnalyzePopulation;
+pub(super) use block_callback::AnalyzeScanState;
+pub(super) use block_domain::AnalyzeBlockDomain;
 #[cfg(any(feature = "pg17", feature = "pg18"))]
-pub(crate) use read_stream::AnalyzeScanState;
+pub(super) use read_stream::AnalyzeScanState;
 
 use iceberg_lite::scan::TableScan;
 use lagodb_arrow::ArrowColumnDecoder;
-use lagodb_core::prelude::*;
-use rand::SeedableRng;
-use rand::rngs::StdRng;
 
 use self::cursor::AnalyzeBatchCursor;
-use crate::error::IcebergError;
-use crate::managed_table::ManagedResult;
+use self::population::AnalyzePopulation;
+use crate::error::{IcebergError, IcebergResult};
 use crate::managed_table::gucs::analyze_max_data_files;
 use crate::scan::AnalyzeScanInput;
 
 /// Deferred ANALYZE plan. PostgreSQL's ticket count is not available until
 /// the first `scan_analyze_next_block` callback.
-pub(crate) struct AnalyzePreparation {
+pub(super) struct AnalyzePreparation {
     scan: TableScan,
     population: AnalyzePopulation,
     decoder: ArrowColumnDecoder,
     virtual_blocks: u64,
 }
+
 impl AnalyzePreparation {
-    pub(crate) fn try_new(input: AnalyzeScanInput) -> ManagedResult<Self> {
+    pub(super) fn try_new(
+        input: AnalyzeScanInput,
+        storage_bytes: u64,
+    ) -> IcebergResult<Self> {
         let AnalyzeScanInput {
             scan,
             tasks,
             decoder,
-            storage_bytes,
         } = input;
         let population = AnalyzePopulation::try_new(tasks)?;
         let virtual_blocks = AnalyzeBlockDomain::blocks(storage_bytes);
@@ -59,8 +58,7 @@ impl AnalyzePreparation {
         if population.physical_rows != 0 && virtual_blocks == 0 {
             return Err(IcebergError::InvariantViolated(
                 "non-empty Iceberg population has zero virtual ANALYZE blocks",
-            )
-            .into());
+            ));
         }
         Ok(Self {
             scan,
@@ -70,6 +68,14 @@ impl AnalyzePreparation {
         })
     }
 
+    const fn virtual_blocks(&self) -> u64 {
+        self.virtual_blocks
+    }
+
+    const fn physical_rows(&self) -> u64 {
+        self.population.physical_rows
+    }
+
     /// Select up to `requested_candidates` rows and open a reader that splits
     /// them across `tickets` callbacks. `live_weight` receives the number of
     /// candidates actually selected and returns each visible row's weight.
@@ -77,10 +83,9 @@ impl AnalyzePreparation {
         self,
         requested_candidates: u64,
         tickets: u64,
-        seed: u64,
         live_weight: impl FnOnce(u32) -> f64,
-    ) -> AmResult<AnalyzeBatchCursor> {
-        let mut rng = StdRng::seed_from_u64(seed);
+    ) -> IcebergResult<AnalyzeBatchCursor> {
+        let mut rng = rand::rng();
         let max_data_files = analyze_max_data_files();
         let sample = self.population.locality_plan(
             requested_candidates,
@@ -91,14 +96,14 @@ impl AnalyzePreparation {
         // SAFETY: AnalyzeScanInput supplies the scan and decoder from one
         // ReadSchemaBinding. Sampling changes selected rows, not the scan
         // projection.
-        let (returned, expected) =
-            unsafe { sample.read_plan.open(&self.scan, self.decoder) }?;
-        Ok(AnalyzeBatchCursor::new(
-            returned,
-            expected,
-            tickets,
-            sample.candidate_count,
-            weight,
-        ))
+        unsafe {
+            AnalyzeBatchCursor::open(
+                sample,
+                &self.scan,
+                self.decoder,
+                tickets,
+                weight,
+            )
+        }
     }
 }

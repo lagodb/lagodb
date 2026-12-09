@@ -1,20 +1,21 @@
 //! Stable Iceberg file population and ANALYZE read-plan construction.
 
 use std::collections::HashSet;
+use std::ops::Range;
+use std::vec;
 
 use iceberg_lite::arrow::SelectedRowsReadRequest;
 use iceberg_lite::scan::FileScanTask;
 use iceberg_lite::{Error, ErrorKind};
 use rand::Rng;
 
-use super::cursor::{AnalyzeReadPlan, ExpectedFile, ExpectedPositions};
-use super::sampling::AnalyzeSampler;
-use crate::managed_table::ManagedResult;
+use super::sampling::{AnalyzeSampler, SampledPosition};
+use crate::error::IcebergResult;
 
 /// Immutable whole-snapshot population captured before sampling begins.
-pub(crate) struct AnalyzePopulation {
-    files: Box<[AnalyzeFile]>,
-    zero_row_files: Box<[AnalyzeFile]>,
+pub(super) struct AnalyzePopulation {
+    files: Vec<AnalyzeFile>,
+    zero_row_files: Vec<AnalyzeFile>,
     pub(super) physical_rows: u64,
 }
 
@@ -26,7 +27,7 @@ struct AnalyzeFile {
 impl AnalyzePopulation {
     /// `tasks` come from iceberg-lite's `plan_files()`, which builds one
     /// whole-file task per live data file with its manifest record count.
-    pub(super) fn try_new(tasks: Vec<FileScanTask>) -> ManagedResult<Self> {
+    pub(super) fn try_new(tasks: Vec<FileScanTask>) -> IcebergResult<Self> {
         // The reader maps batches back to planned files by path.
         let has_duplicate_path = {
             let mut paths = HashSet::with_capacity(tasks.len());
@@ -61,8 +62,8 @@ impl AnalyzePopulation {
         }
 
         Ok(Self {
-            files: files.into_boxed_slice(),
-            zero_row_files: zero_row_files.into_boxed_slice(),
+            files,
+            zero_row_files,
             physical_rows,
         })
     }
@@ -75,7 +76,7 @@ impl AnalyzePopulation {
         requested_candidates: u64,
         max_data_files: usize,
         rng: &mut R,
-    ) -> ManagedResult<AnalyzePlannedSample> {
+    ) -> IcebergResult<AnalyzePlannedSample> {
         let file_count = self.files.len() + self.zero_row_files.len();
         let (read_plan, candidate_count) = if requested_candidates
             >= self.physical_rows
@@ -99,7 +100,7 @@ impl AnalyzePopulation {
         requested_candidates: u64,
         max_data_files: usize,
         rng: &mut R,
-    ) -> ManagedResult<(AnalyzeReadPlan, u64)> {
+    ) -> IcebergResult<(AnalyzeReadPlan, u64)> {
         let record_counts = self
             .files
             .iter()
@@ -112,7 +113,7 @@ impl AnalyzePopulation {
             rng,
         );
 
-        let mut files = self.files.into_vec().into_iter().enumerate();
+        let mut files = self.files.into_iter().enumerate();
         let mut requests = Vec::with_capacity(sampling.files.len());
         let mut expected_files = Vec::with_capacity(sampling.files.len());
         for sample in sampling.files {
@@ -161,4 +162,42 @@ impl AnalyzePopulation {
 pub(super) struct AnalyzePlannedSample {
     pub(super) read_plan: AnalyzeReadPlan,
     pub(super) candidate_count: u32,
+}
+
+pub(super) enum AnalyzeReadPlan {
+    Selected {
+        requests: Vec<SelectedRowsReadRequest>,
+        files: Vec<ExpectedFile>,
+    },
+    Full {
+        tasks: Vec<FileScanTask>,
+        files: Vec<ExpectedFile>,
+    },
+}
+
+pub(super) struct ExpectedFile {
+    pub(super) path: Box<str>,
+    pub(super) positions: ExpectedPositions,
+}
+
+/// One planned file's candidate positions, in ascending order.
+pub(super) enum ExpectedPositions {
+    Selected(vec::IntoIter<SampledPosition>),
+    All(Range<u64>),
+}
+
+impl Iterator for ExpectedPositions {
+    type Item = SampledPosition;
+
+    fn next(&mut self) -> Option<SampledPosition> {
+        match self {
+            Self::Selected(positions) => positions.next(),
+            Self::All(positions) => {
+                positions.next().map(|position| SampledPosition {
+                    position,
+                    multiplicity: 1,
+                })
+            }
+        }
+    }
 }

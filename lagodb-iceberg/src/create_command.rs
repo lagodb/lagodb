@@ -3,18 +3,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lagodb_core::transaction::{self, TransactionResource};
+use lagodb_core::transaction::{self, SavepointStack, TransactionResource};
 use pgrx::pg_sys;
-
-#[derive(Debug, Clone, Copy)]
-struct CreateCommand {
-    created_relation: Option<pg_sys::Oid>,
-    nest_level: i32,
-}
 
 #[derive(Debug, Default)]
 struct CreateCommandResource {
-    commands: RefCell<Vec<CreateCommand>>,
+    commands: RefCell<SavepointStack<Option<pg_sys::Oid>>>,
 }
 
 thread_local! {
@@ -26,10 +20,7 @@ pub(crate) struct CreateCommandStack;
 impl CreateCommandStack {
     pub(crate) fn begin() {
         let resource = Self::current();
-        resource.commands.borrow_mut().push(CreateCommand {
-            created_relation: None,
-            nest_level: unsafe { pg_sys::GetCurrentTransactionNestLevel() },
-        });
+        resource.commands.borrow_mut().push(None);
     }
 
     pub(crate) fn has_pending() -> bool {
@@ -39,7 +30,7 @@ impl CreateCommandStack {
                     .commands
                     .borrow()
                     .last()
-                    .is_some_and(|command| command.created_relation.is_none())
+                    .is_some_and(Option::is_none)
             })
         })
     }
@@ -54,7 +45,7 @@ impl CreateCommandStack {
                     .commands
                     .borrow()
                     .iter()
-                    .any(|command| command.created_relation == Some(oid))
+                    .any(|&created_relation| created_relation == Some(oid))
             })
         })
     }
@@ -68,7 +59,7 @@ impl CreateCommandStack {
             let command = commands
                 .last_mut()
                 .expect("relation post-create event must have command state");
-            command.created_relation = Some(oid);
+            *command = Some(oid);
         });
     }
 
@@ -77,12 +68,11 @@ impl CreateCommandStack {
             let resource = resource
                 .as_ref()
                 .expect("successful CREATE must have command resource");
-            let command = resource
+            resource
                 .commands
                 .borrow_mut()
                 .pop()
-                .expect("successful CREATE must have pre-hook state");
-            command.created_relation
+                .expect("successful CREATE must have pre-hook state")
         })
     }
 
@@ -123,16 +113,12 @@ impl TransactionResource for CreateCommandResource {
     }
 
     fn on_commit_sub(&self, current_nest_level: i32) {
-        for command in self.commands.borrow_mut().iter_mut() {
-            if command.nest_level >= current_nest_level {
-                command.nest_level = current_nest_level - 1;
-            }
-        }
+        self.commands
+            .borrow_mut()
+            .promote_to_parent(current_nest_level);
     }
 
     fn on_abort_sub(&self, current_nest_level: i32) {
-        self.commands
-            .borrow_mut()
-            .retain(|command| command.nest_level < current_nest_level);
+        self.commands.borrow_mut().rollback_to(current_nest_level);
     }
 }

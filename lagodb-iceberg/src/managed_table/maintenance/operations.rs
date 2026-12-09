@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use iceberg_lite::io::FileIO;
-use iceberg_lite::spec::TableMetadata;
+use iceberg_lite::spec::DataContentType;
 use iceberg_lite::table::Table;
 use lagodb_core::handles::RelationHandle;
 use lagodb_core::table_maintenance::{
@@ -11,6 +11,8 @@ use lagodb_core::table_maintenance::{
     TableMaintenanceStats,
 };
 
+use crate::isolation::PgTransactionIsolation;
+use crate::managed_table::ManagedResult;
 use crate::managed_table::catalog::bridge::IcebergTableId;
 use crate::managed_table::catalog::metadata_table::{
     IcebergMetadata, MaintenanceCandidate, MaintenanceCompletionToken,
@@ -19,9 +21,9 @@ use crate::managed_table::catalog::table_location::ManagedTableLocation;
 use crate::managed_table::options::IcebergTableOptions;
 use crate::managed_table::storage::StorageContext;
 use crate::managed_table::transaction::{LoadedTableMetadata, ManagedTransaction};
-use crate::managed_table::{ManagedResult, ManagedTableError};
 
 use super::error::IcebergVacuumError;
+use super::injection_points::IcebergInjectionPoints;
 use super::planner::VacuumPlanner;
 use super::types::{
     ManagedTableRoot, PreparedExpiration, PreparedManifestRewrite,
@@ -48,11 +50,10 @@ struct MaintenanceTarget {
 impl MaintenanceTarget {
     fn load(request: &TableMaintenanceRequest<'_>) -> ManagedResult<Self> {
         if request.relation.toast_relation_oid().is_some() {
-            return Err(ManagedTableError::Vacuum {
-                source: IcebergVacuumError::UnexpectedToastRelation {
-                    relid: request.relation.oid(),
-                },
-            });
+            return Err(IcebergVacuumError::UnexpectedToastRelation {
+                relid: request.relation.oid(),
+            }
+            .into());
         }
 
         let expected_table_location =
@@ -81,11 +82,11 @@ pub(crate) struct IcebergTableMaintenance;
 
 impl IcebergTableMaintenance {
     fn checked_count(value: usize, description: &'static str) -> ManagedResult<u64> {
-        u64::try_from(value).map_err(|_| ManagedTableError::Vacuum {
-            source: IcebergVacuumError::ResourceLimit(format!(
+        Ok(u64::try_from(value).map_err(|_| {
+            IcebergVacuumError::resource_limit(format!(
                 "{description} does not fit u64"
-            )),
-        })
+            ))
+        })?)
     }
 
     /// Explicit VACUUM of one relation.
@@ -140,11 +141,10 @@ impl IcebergTableMaintenance {
         let planning_started = Instant::now();
         let plan = VacuumPlanner::plan(&table, policy, &owned_table_root)?;
         let planning_ms = u64::try_from(planning_started.elapsed().as_millis())
-            .map_err(|_| ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "VACUUM planning duration does not fit u64 milliseconds"
-                        .to_owned(),
-                ),
+            .map_err(|_| {
+                IcebergVacuumError::resource_limit(
+                    "VACUUM planning duration does not fit u64 milliseconds",
+                )
             })?;
         let policy = plan.policy;
         let starting_snapshot_id = plan.starting_snapshot_id;
@@ -179,105 +179,91 @@ impl IcebergTableMaintenance {
             for group in plan.rewrite_groups {
                 let outputs =
                     RewriteGroupWriter::rewrite(&table, &group, &writer_properties)?;
-                report.groups_rewritten = report
-                    .groups_rewritten
-                    .checked_add(1)
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "rewrite group count overflow".to_owned(),
-                        ),
+                report.groups_rewritten =
+                    report.groups_rewritten.checked_add(1).ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "rewrite group count overflow",
+                        )
                     })?;
                 report.input_objects = report
                     .input_objects
                     .checked_add(u64::try_from(group.inputs.len()).map_err(|_| {
-                        ManagedTableError::Vacuum {
-                            source: IcebergVacuumError::ResourceLimit(
-                                "input file count does not fit u64".to_owned(),
-                            ),
-                        }
+                        IcebergVacuumError::resource_limit(
+                            "input file count does not fit u64",
+                        )
                     })?)
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "input file count overflow".to_owned(),
-                        ),
+                    .ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "input file count overflow",
+                        )
                     })?;
                 report.input_bytes = report
                     .input_bytes
                     .checked_add(group.input_bytes)
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "input byte count overflow".to_owned(),
-                        ),
+                    .ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "input byte count overflow",
+                        )
                     })?;
                 report.output_objects = report
                     .output_objects
                     .checked_add(u64::try_from(outputs.len()).map_err(|_| {
-                        ManagedTableError::Vacuum {
-                            source: IcebergVacuumError::ResourceLimit(
-                                "output file count does not fit u64".to_owned(),
-                            ),
-                        }
+                        IcebergVacuumError::resource_limit(
+                            "output file count does not fit u64",
+                        )
                     })?)
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "output file count overflow".to_owned(),
-                        ),
+                    .ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "output file count overflow",
+                        )
                     })?;
                 let output_bytes = outputs
                     .iter()
                     .try_fold(0_u64, |bytes, file| {
                         bytes.checked_add(file.file_size_in_bytes())
                     })
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "output byte count overflow".to_owned(),
-                        ),
+                    .ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "output byte count overflow",
+                        )
                     })?;
                 let output_rows = outputs
                     .iter()
                     .try_fold(0_u64, |rows, file| {
                         rows.checked_add(file.record_count())
                     })
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "rewritten row count overflow".to_owned(),
-                        ),
+                    .ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "rewritten row count overflow",
+                        )
                     })?;
                 rewritten_rows =
                     rewritten_rows.checked_add(output_rows).ok_or_else(|| {
-                        ManagedTableError::Vacuum {
-                            source: IcebergVacuumError::ResourceLimit(
-                                "rewritten row count overflow".to_owned(),
-                            ),
-                        }
+                        IcebergVacuumError::resource_limit(
+                            "rewritten row count overflow",
+                        )
                     })?;
                 report.output_bytes = report
                     .output_bytes
                     .checked_add(output_bytes)
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                    source: IcebergVacuumError::ResourceLimit(
-                        "output byte count overflow".to_owned(),
-                    ),
+                    .ok_or_else(|| {
+                    IcebergVacuumError::resource_limit("output byte count overflow")
                 })?;
                 input_files.extend(group.inputs.into_iter().map(|input| input.file));
                 output_files.extend(outputs);
             }
         }
         if !output_files.is_empty() {
-            super::injection_points::IcebergInjectionPoints::VACUUM_AFTER_REWRITE
-                .run();
+            IcebergInjectionPoints::VACUUM_AFTER_REWRITE.run();
         }
         record_metric(&mut report, c"rewritten_rows", rewritten_rows)?;
         record_metric(
             &mut report,
             c"rewrite_ms",
             u64::try_from(rewrite_started.elapsed().as_millis()).map_err(|_| {
-                ManagedTableError::Vacuum {
-                    source: IcebergVacuumError::ResourceLimit(
-                        "VACUUM rewrite duration does not fit u64 milliseconds"
-                            .to_owned(),
-                    ),
-                }
+                IcebergVacuumError::resource_limit(
+                    "VACUUM rewrite duration does not fit u64 milliseconds",
+                )
             })?,
         )?;
 
@@ -299,10 +285,10 @@ impl IcebergTableMaintenance {
                     .command_time
                     .unix_epoch_ms()
                     .checked_sub(policy.orphan_retention_ms)
-                    .ok_or_else(|| ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "orphan retention cutoff underflow".to_owned(),
-                        ),
+                    .ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "orphan retention cutoff underflow",
+                        )
                     })?,
             })
         } else {
@@ -313,11 +299,9 @@ impl IcebergTableMaintenance {
                 &mut report,
                 c"orphan_cutoff_ms",
                 u64::try_from(orphan_cleanup.older_than_ms).map_err(|_| {
-                    ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::InvalidPolicy(
-                            "orphan cutoff predates the Unix epoch".to_owned(),
-                        ),
-                    }
+                    IcebergVacuumError::invalid_policy(
+                        "orphan cutoff predates the Unix epoch",
+                    )
                 })?,
             )?;
         }
@@ -352,11 +336,14 @@ impl IcebergTableMaintenance {
     pub(crate) fn inspect(
         relation: &RelationHandle<'_>,
     ) -> ManagedResult<TableMaintenanceStats> {
+        PgTransactionIsolation::current()?;
         let storage = StorageContext::for_read(relation)?;
-        let location = IcebergMetadata::get(relation.oid())?
-            .metadata_location
-            .ok_or(ManagedTableError::MetadataLocationNull)?;
-        let metadata = TableMetadata::read_from(storage.file_io(), &location)?;
+        let location = IcebergMetadata::get(relation.oid())?.metadata_location;
+        let metadata = ManagedTransaction::current().load_committed_metadata(
+            relation.oid(),
+            storage.file_io(),
+            &location,
+        )?;
         let table = Table::builder()
             .metadata_location(location)
             .metadata(metadata)
@@ -372,29 +359,29 @@ impl IcebergTableMaintenance {
         for task in &tasks {
             current_data_bytes = current_data_bytes
                 .checked_add(task.file_size_in_bytes)
-                .ok_or_else(|| ManagedTableError::Vacuum {
-                    source: IcebergVacuumError::ResourceLimit(
-                        "current data byte count overflow".to_owned(),
-                    ),
+                .ok_or_else(|| {
+                    IcebergVacuumError::resource_limit(
+                        "current data byte count overflow",
+                    )
                 })?;
             for delete in &task.deletes {
                 if delete_paths.insert(delete.file_path()) {
                     current_content_bytes = current_content_bytes
                         .checked_add(delete.file_size_in_bytes())
-                        .ok_or_else(|| ManagedTableError::Vacuum {
-                            source: IcebergVacuumError::ResourceLimit(
-                                "current content byte count overflow".to_owned(),
-                            ),
+                        .ok_or_else(|| {
+                            IcebergVacuumError::resource_limit(
+                                "current content byte count overflow",
+                            )
                         })?;
                 }
             }
         }
         current_content_bytes = current_content_bytes
             .checked_add(current_data_bytes)
-            .ok_or_else(|| ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "current content byte count overflow".to_owned(),
-                ),
+            .ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "current content byte count overflow",
+                )
             })?;
         let mut retained = HashMap::new();
         let mut visited_manifest_lists = HashSet::new();
@@ -413,8 +400,7 @@ impl IcebergTableMaintenance {
                 for entry in manifest.entries() {
                     if entry.is_alive() {
                         retained.entry(entry.file_path().to_owned()).or_insert((
-                            entry.data_file().content_type()
-                                == iceberg_lite::spec::DataContentType::Data,
+                            entry.data_file().content_type() == DataContentType::Data,
                             entry.file_size_in_bytes(),
                         ));
                     }
@@ -424,19 +410,19 @@ impl IcebergTableMaintenance {
         let retained_content_bytes = retained
             .values()
             .try_fold(0_u64, |total, (_, bytes)| total.checked_add(*bytes))
-            .ok_or_else(|| ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "retained content byte count overflow".to_owned(),
-                ),
+            .ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "retained content byte count overflow",
+                )
             })?;
         let retained_data_bytes = retained
             .values()
             .filter(|(data, _)| *data)
             .try_fold(0_u64, |total, (_, bytes)| total.checked_add(*bytes))
-            .ok_or_else(|| ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "retained data byte count overflow".to_owned(),
-                ),
+            .ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "retained data byte count overflow",
+                )
             })?;
         Ok(TableMaintenanceStats {
             provider: String::new(),
@@ -447,11 +433,9 @@ impl IcebergTableMaintenance {
             )?,
             current_content_objects: Self::checked_count(
                 tasks.len().checked_add(delete_paths.len()).ok_or_else(|| {
-                    ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "current content object count overflow".to_owned(),
-                        ),
-                    }
+                    IcebergVacuumError::resource_limit(
+                        "current content object count overflow",
+                    )
                 })?,
                 "current content object count",
             )?,

@@ -1,27 +1,62 @@
-//! ALTER TABLE parse-tree planning and schema-evolution target resolution.
+//! ALTER TABLE parse-tree planning and Iceberg AM probes.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, c_char};
 
-use lagodb_core::catalog::has_inheritance_children;
-use lagodb_core::handles::{RelationGuard, RelationHandle};
-use lagodb_core::hooks::{HookError, UtilityHookError};
+use lagodb_core::hooks::HookError;
 use lagodb_core::options::TableOptionAlterations;
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
 use super::column_types::ColumnDefExt;
-use crate::managed_table::catalog::schema_evolution::{
-    ManagedSchemaEvolution, SchemaEvolutionUpdate,
-};
-use crate::managed_table::catalog::{IcebergAccessMethod, IcebergRelationExt};
+use crate::error::IcebergError;
+use crate::managed_table::catalog::IcebergAccessMethod;
+use crate::managed_table::catalog::schema_evolution::SchemaEvolutionUpdate;
 use crate::managed_table::options::ICEBERG_TABLE_OPTIONS;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum AlterTableRejection {
+    Unsupported(&'static str),
+    InvalidUtf8ColumnName,
+}
+
+impl AlterTableRejection {
+    pub(super) fn into_hook_error(self) -> HookError {
+        match self {
+            Self::Unsupported(message) => HookError::with_code(
+                PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+                message,
+            ),
+            Self::InvalidUtf8ColumnName => IcebergError::SchemaBuildError(
+                "PostgreSQL column names must be valid UTF-8 for Iceberg".to_owned(),
+            )
+            .into(),
+        }
+    }
+}
+
+/// Validate a non-null PostgreSQL parse-tree column name pointer as UTF-8.
+///
+/// # Safety
+///
+/// `ptr` must be a non-null, NUL-terminated C string owned by the current
+/// utility statement's parse-tree memory context.
+pub(super) unsafe fn parse_tree_column_name<'a>(
+    ptr: *const c_char,
+) -> Result<&'a str, IcebergError> {
+    debug_assert!(!ptr.is_null());
+    // SAFETY: guaranteed by the caller for PostgreSQL parse-tree identifiers.
+    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| {
+        IcebergError::SchemaBuildError(
+            "PostgreSQL column names must be valid UTF-8 for Iceberg".to_owned(),
+        )
+    })
+}
 
 #[derive(Debug, Default)]
 pub(super) struct AlterTableIcebergOperations {
-    pub(super) sets_tablespace: bool,
     pub(super) alters_table_options: bool,
     pub(super) schema_update: SchemaEvolutionUpdate,
-    pub(super) unsupported_schema_operation: Option<String>,
+    pub(super) rejection: Option<AlterTableRejection>,
     required_lockmode: pg_sys::LOCKMODE,
 }
 
@@ -50,10 +85,6 @@ struct AlterTableSchemaPlan {
     ops: Vec<PlannedSchemaOp>,
 }
 
-pub(super) enum SchemaEvolutionTarget {
-    ManagedRelation(pg_sys::Oid),
-}
-
 /// Parse-tree probes that decide whether a DDL statement targets the Iceberg
 /// AM. These live in the hook layer because they depend on PostgreSQL
 /// parse-tree types; the catalog layer only owns the AM identity itself.
@@ -62,14 +93,11 @@ pub(super) struct IcebergStmtProbe;
 impl IcebergStmtProbe {
     /// True iff the cluster-default `default_table_access_method` is Iceberg.
     fn default_is_iceberg() -> bool {
-        // SAFETY: `default_table_access_method` is a process-wide GUC value
-        // exposed as a `*const c_char` and is null-terminated for the duration
-        // of the GUC machinery's lifetime.
-        let default = unsafe { pg_sys::default_table_access_method };
-        if default.is_null() {
-            return false;
-        }
-        IcebergAccessMethod::matches_name(unsafe { CStr::from_ptr(default) })
+        // SAFETY: PostgreSQL's boot value keeps `default_table_access_method`
+        // set to a valid NUL-terminated C string for the backend's lifetime.
+        IcebergAccessMethod::matches_name(unsafe {
+            CStr::from_ptr(pg_sys::default_table_access_method)
+        })
     }
 
     /// True iff the user-supplied AM pointer (or the cluster default, if the
@@ -113,13 +141,9 @@ impl IcebergStmtProbe {
     pub(super) fn create_table_as_stmt_uses_iceberg(
         stmt: &pg_sys::CreateTableAsStmt,
     ) -> bool {
-        if stmt.into.is_null() {
-            return false;
-        }
-
+        // SAFETY: PostgreSQL's grammar always populates `CreateTableAsStmt.into`,
+        // and `into.accessMethod` is owned by the same parse-tree node.
         let into = unsafe { &*stmt.into };
-        // SAFETY: `into.accessMethod` is owned by the same parse-tree node we
-        // were handed by the utility hook.
         unsafe { Self::explicit_or_default_is_iceberg(into.accessMethod) }
     }
 }
@@ -158,121 +182,9 @@ impl AlterTableSchemaPlan {
     }
 }
 
-impl SchemaEvolutionTarget {
-    pub(super) fn resolve(
-        rel: &RelationHandle<'_>,
-    ) -> Result<Option<Self>, UtilityHookError> {
-        if !rel.is_iceberg() {
-            return Ok(None);
-        }
-
-        match rel.relkind() as u8 {
-            pg_sys::RELKIND_RELATION => Ok(Some(Self::ManagedRelation(rel.oid()))),
-            _ => Err(HookError::with_code(
-                PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
-                "schema evolution is only supported for physical Iceberg relations",
-            )),
-        }
-    }
-
-    fn for_each_physical_relation<F>(&self, mut f: F) -> Result<(), UtilityHookError>
-    where
-        F: FnMut(&RelationHandle<'_>) -> Result<(), UtilityHookError>,
-    {
-        // Callers acquire the target lock before constructing this target,
-        // matching PostgreSQL's ALTER TABLE path. Open with NoLock here so we do
-        // not introduce a weaker pre-lock or a lock upgrade path that differs
-        // from tablecmds.c.
-        let Self::ManagedRelation(relid) = self;
-        let guard =
-            RelationGuard::open_table(*relid, pg_sys::NoLock as pg_sys::LOCKMODE)?;
-        let rel = guard.as_handle();
-        f(&rel)
-    }
-
-    /// PostgreSQL recurses these commands into inheritance children, whose
-    /// Iceberg schemas would keep the old columns. Evolving them here would
-    /// repeat PostgreSQL's attinhcount, column-merge and multiple-parent rules.
-    fn reject_inheritance_children(&self) -> Result<(), UtilityHookError> {
-        let Self::ManagedRelation(relid) = self;
-        // Callers hold AccessExclusiveLock, which keeps new children out.
-        if has_inheritance_children(*relid)? {
-            return Err(HookError::with_code(
-                PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
-                "schema evolution is not supported on an Iceberg table with inheritance children",
-            ));
-        }
-        Ok(())
-    }
-
-    /// `recurse` is the statement's `RangeVar.inh`. ONLY leaves children alone:
-    /// PostgreSQL rejects ADD and RENAME there itself, and the DROP forms keep
-    /// the children's own columns and constraints.
-    pub(super) fn preflight(
-        &self,
-        update: &SchemaEvolutionUpdate,
-        recurse: bool,
-    ) -> Result<(), UtilityHookError> {
-        if recurse {
-            self.reject_inheritance_children()?;
-        }
-        self.for_each_physical_relation(|rel| {
-            ManagedSchemaEvolution::new(rel).preflight(update)?;
-            Ok(())
-        })
-    }
-
-    pub(super) fn stage(
-        &self,
-        update: &SchemaEvolutionUpdate,
-    ) -> Result<(), UtilityHookError> {
-        self.for_each_physical_relation(|rel| {
-            ManagedSchemaEvolution::new(rel).stage(update)?;
-            Ok(())
-        })
-    }
-
-    pub(super) fn controlled_column_drop_keys(
-        &self,
-        update: &SchemaEvolutionUpdate,
-    ) -> Result<Vec<(pg_sys::Oid, i32)>, UtilityHookError> {
-        let names: Vec<&str> = update.drop_column_names().collect();
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut keys = Vec::new();
-        self.for_each_physical_relation(|rel| {
-            let columns = rel.live_columns();
-            for name in &names {
-                let column = columns
-                    .iter()
-                    .find(|column| column.name().to_bytes() == name.as_bytes())
-                    .ok_or_else(|| {
-                        HookError::with_code(
-                            PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
-                            format!(
-                                "column \"{}\" does not exist on Iceberg relation \"{}\"",
-                                name,
-                                rel.relation_name().as_c_str().to_string_lossy()
-                            ),
-                        )
-                    })?;
-                keys.push((rel.oid(), i32::from(column.attno())));
-            }
-            Ok(())
-        })?;
-        Ok(keys)
-    }
-}
-
 impl AlterTableIcebergOperations {
     pub(super) fn from_command_list(cmds: *mut pg_sys::List) -> Self {
         let mut result = Self::default();
-        if cmds.is_null() {
-            return result;
-        }
-
         let mut schema_plan = AlterTableSchemaPlan::default();
         result.alters_table_options = unsafe {
             TableOptionAlterations::commands_contain_options(
@@ -285,30 +197,26 @@ impl AlterTableIcebergOperations {
             // Serialize catalog replacement and rd_amcache invalidation.
             result.require_lock(pg_sys::AccessExclusiveLock as _);
         }
-        let len = unsafe { pg_sys::list_length(cmds) };
-        for idx in 0..len {
-            let cmd = unsafe {
-                pg_sys::list_nth(cmds, idx) as *const pg_sys::AlterTableCmd
+        for idx in 0..unsafe { pg_sys::list_length(cmds) } {
+            // SAFETY: an `AlterTableStmt.cmds` list holds live `AlterTableCmd` nodes.
+            let command = unsafe {
+                &*pg_sys::list_nth(cmds, idx).cast::<pg_sys::AlterTableCmd>()
             };
-            if cmd.is_null() {
-                continue;
-            }
 
             // CREATE TABLE LIKE expands copied defaults, generated expressions,
             // and CHECK constraints into internal ALTER subcommands. PG owns
             // their installation on the new table; they are not schema evolution.
-            if unsafe { Self::is_create_table_expansion(&*cmd) } {
+            if unsafe { Self::is_create_table_expansion(command) } {
                 continue;
             }
-            match unsafe { (*cmd).subtype } {
-                // Core's provider hierarchy guard rejects the change. Its lookup
-                // runs after this hook's, so this one must not take a weaker lock.
-                pg_sys::AlterTableType::AT_SetAccessMethod => {
+            match command.subtype {
+                // Core's provider hierarchy guard rejects AT_SetAccessMethod,
+                // and AmDdl::relation_copy_data rejects actual tablespace
+                // storage migration. Both run after this hook's lookup, so
+                // neither subcommand may take a weaker lock here.
+                pg_sys::AlterTableType::AT_SetAccessMethod
+                | pg_sys::AlterTableType::AT_SetTableSpace => {
                     result.require_lock(pg_sys::AccessExclusiveLock as _);
-                }
-                pg_sys::AlterTableType::AT_SetTableSpace => {
-                    result.require_lock(pg_sys::AccessExclusiveLock as _);
-                    result.sets_tablespace = true;
                 }
                 pg_sys::AlterTableType::AT_SetLogged
                 | pg_sys::AlterTableType::AT_SetUnLogged => {
@@ -319,19 +227,19 @@ impl AlterTableIcebergOperations {
                 }
                 pg_sys::AlterTableType::AT_AddColumn => {
                     result.require_lock(pg_sys::AccessExclusiveLock as _);
-                    if let Some(op) = result.inspect_add_column(cmd) {
+                    if let Some(op) = result.inspect_add_column(command) {
                         schema_plan.push(AlterTableSchemaPass::AddColumn, idx, op);
                     }
                 }
                 pg_sys::AlterTableType::AT_DropColumn => {
                     result.require_lock(pg_sys::AccessExclusiveLock as _);
-                    if let Some(op) = result.inspect_drop_column(cmd) {
+                    if let Some(op) = result.inspect_drop_column(command) {
                         schema_plan.push(AlterTableSchemaPass::Drop, idx, op);
                     }
                 }
                 pg_sys::AlterTableType::AT_DropNotNull => {
                     result.require_lock(pg_sys::AccessExclusiveLock as _);
-                    if let Some(op) = result.inspect_drop_not_null(cmd) {
+                    if let Some(op) = result.inspect_drop_not_null(command) {
                         schema_plan.push(AlterTableSchemaPass::Drop, idx, op);
                     }
                 }
@@ -354,7 +262,7 @@ impl AlterTableIcebergOperations {
                     );
                 }
                 pg_sys::AlterTableType::AT_AddConstraint => {
-                    result.require_lock(Self::add_constraint_lockmode(cmd));
+                    result.require_lock(Self::add_constraint_lockmode(command));
                     result.reject_schema_operation(
                         "column constraints, identity, and generated columns are not supported for Iceberg relations",
                     );
@@ -416,16 +324,10 @@ impl AlterTableIcebergOperations {
         }
     }
 
-    fn add_constraint_lockmode(
-        cmd: *const pg_sys::AlterTableCmd,
-    ) -> pg_sys::LOCKMODE {
-        let command = unsafe { &*cmd };
-        if command.def.is_null() {
-            return pg_sys::AccessExclusiveLock as _;
-        }
-
-        let constraint = command.def as *const pg_sys::Constraint;
-        if unsafe { (*constraint).contype } == pg_sys::ConstrType::CONSTR_FOREIGN {
+    fn add_constraint_lockmode(command: &pg_sys::AlterTableCmd) -> pg_sys::LOCKMODE {
+        // SAFETY: `AT_AddConstraint` always populates `def` with a `Constraint`.
+        let constraint = unsafe { &*command.def.cast::<pg_sys::Constraint>() };
+        if constraint.contype == pg_sys::ConstrType::CONSTR_FOREIGN {
             pg_sys::ShareRowExclusiveLock as _
         } else {
             pg_sys::AccessExclusiveLock as _
@@ -433,23 +335,35 @@ impl AlterTableIcebergOperations {
     }
 
     pub(super) fn has_guarded_operation(&self) -> bool {
-        self.sets_tablespace
-            || self.alters_table_options
+        self.alters_table_options
             || !self.schema_update.is_empty()
-            || self.unsupported_schema_operation.is_some()
+            || self.rejection.is_some()
     }
 
-    fn reject_schema_operation(&mut self, message: impl Into<String>) {
-        if self.unsupported_schema_operation.is_none() {
-            self.unsupported_schema_operation = Some(message.into());
+    fn reject_schema_operation(&mut self, message: &'static str) {
+        if self.rejection.is_none() {
+            self.rejection = Some(AlterTableRejection::Unsupported(message));
+        }
+    }
+
+    fn parse_column_name(&mut self, ptr: *const c_char) -> Option<String> {
+        // SAFETY: PostgreSQL's grammar guarantees non-null column name pointers
+        // on AT_AddColumn, AT_DropColumn, and AT_DropNotNull parse-tree nodes.
+        match unsafe { parse_tree_column_name(ptr) } {
+            Ok(name) => Some(name.to_owned()),
+            Err(_) => {
+                if self.rejection.is_none() {
+                    self.rejection = Some(AlterTableRejection::InvalidUtf8ColumnName);
+                }
+                None
+            }
         }
     }
 
     fn inspect_add_column(
         &mut self,
-        cmd: *const pg_sys::AlterTableCmd,
+        command: &pg_sys::AlterTableCmd,
     ) -> Option<AlterTableSchemaOp> {
-        let command = unsafe { &*cmd };
         if command.missing_ok {
             self.reject_schema_operation(
                 "ALTER TABLE ADD COLUMN IF NOT EXISTS is not supported for Iceberg relations",
@@ -457,15 +371,9 @@ impl AlterTableIcebergOperations {
             return None;
         }
 
-        let coldef = command.def as *const pg_sys::ColumnDef;
-        if coldef.is_null() {
-            self.reject_schema_operation(
-                "invalid ALTER TABLE ADD COLUMN command tree for Iceberg schema evolution",
-            );
-            return None;
-        }
-
-        let coldef = unsafe { &*coldef };
+        // SAFETY: PostgreSQL's grammar always populates `def` with a `ColumnDef`
+        // for `AT_AddColumn`.
+        let coldef = unsafe { &*command.def.cast::<pg_sys::ColumnDef>() };
         if coldef.is_serial_pseudo_type() {
             self.reject_schema_operation(
                 "ALTER TABLE ADD COLUMN with SERIAL is not supported for Iceberg relations",
@@ -505,22 +413,14 @@ impl AlterTableIcebergOperations {
             return None;
         }
 
-        match super::optional_string_from_ptr(coldef.colname) {
-            Some(name) => Some(AlterTableSchemaOp::AddNullableColumn(name)),
-            None => {
-                self.reject_schema_operation(
-                    "invalid ALTER TABLE ADD COLUMN command tree for Iceberg schema evolution",
-                );
-                None
-            }
-        }
+        self.parse_column_name(coldef.colname)
+            .map(AlterTableSchemaOp::AddNullableColumn)
     }
 
     fn inspect_drop_column(
         &mut self,
-        cmd: *const pg_sys::AlterTableCmd,
+        command: &pg_sys::AlterTableCmd,
     ) -> Option<AlterTableSchemaOp> {
-        let command = unsafe { &*cmd };
         if command.missing_ok {
             self.reject_schema_operation(
                 "ALTER TABLE DROP COLUMN IF EXISTS is not supported for Iceberg relations",
@@ -534,50 +434,26 @@ impl AlterTableIcebergOperations {
             return None;
         }
 
-        match super::optional_string_from_ptr(command.name) {
-            Some(name) => Some(AlterTableSchemaOp::DropColumn(name)),
-            None => {
-                self.reject_schema_operation(
-                    "invalid ALTER TABLE DROP COLUMN command tree for Iceberg schema evolution",
-                );
-                None
-            }
-        }
+        self.parse_column_name(command.name)
+            .map(AlterTableSchemaOp::DropColumn)
     }
 
     fn inspect_drop_not_null(
         &mut self,
-        cmd: *const pg_sys::AlterTableCmd,
+        command: &pg_sys::AlterTableCmd,
     ) -> Option<AlterTableSchemaOp> {
-        let command = unsafe { &*cmd };
-        match super::optional_string_from_ptr(command.name) {
-            Some(name) => Some(AlterTableSchemaOp::DropNotNull(name)),
-            None => {
-                self.reject_schema_operation(
-                    "invalid ALTER TABLE ALTER COLUMN DROP NOT NULL command tree for Iceberg schema evolution",
-                );
-                None
-            }
-        }
+        self.parse_column_name(command.name)
+            .map(AlterTableSchemaOp::DropNotNull)
     }
 
     fn has_extra_column_constraints(coldef: &pg_sys::ColumnDef) -> bool {
-        if coldef.constraints.is_null() {
-            return false;
-        }
-
-        let len = unsafe { pg_sys::list_length(coldef.constraints) };
-        for idx in 0..len {
-            let constraint = unsafe { pg_sys::list_nth(coldef.constraints, idx) }
-                as *const pg_sys::Constraint;
-            if constraint.is_null() {
-                return true;
-            }
-            let contype = unsafe { (*constraint).contype };
-            if contype != pg_sys::ConstrType::CONSTR_NULL {
-                return true;
-            }
-        }
-        false
+        (0..unsafe { pg_sys::list_length(coldef.constraints) }).any(|idx| {
+            // SAFETY: `ColumnDef.constraints` cells hold live `Constraint` nodes.
+            let constraint = unsafe {
+                &*pg_sys::list_nth(coldef.constraints, idx)
+                    .cast::<pg_sys::Constraint>()
+            };
+            constraint.contype != pg_sys::ConstrType::CONSTR_NULL
+        })
     }
 }

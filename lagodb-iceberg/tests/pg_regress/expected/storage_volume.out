@@ -317,6 +317,15 @@ ALTER TABLE storage_volume_move_candidate SET TABLESPACE iceberg_guard_dist_rena
 ERROR:  volume-backed tablespaces may only contain managed Iceberg tables
 \set VERBOSITY default
 DROP TABLE storage_volume_move_candidate;
+-- Actual tablespace migration of Iceberg storage is rejected by the TableAM;
+-- same-tablespace MoveAll remains a PostgreSQL no-op.
+CREATE TABLE storage_volume_iceberg_move_candidate (id integer) USING iceberg;
+\set VERBOSITY terse
+ALTER TABLE storage_volume_iceberg_move_candidate SET TABLESPACE iceberg_guard_native;
+ERROR:  cannot ALTER TABLE SET TABLESPACE for Iceberg relations: storage identity migration is not supported
+ALTER TABLE ALL IN TABLESPACE pg_default SET TABLESPACE pg_default;
+\set VERBOSITY default
+DROP TABLE storage_volume_iceberg_move_candidate;
 -- Native options take effect and can be cleared on both kinds of tablespace.
 ALTER TABLESPACE iceberg_guard_dist_renamed SET (seq_page_cost = 1.25);
 ALTER TABLESPACE iceberg_guard_native SET (seq_page_cost = 1.25);

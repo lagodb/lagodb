@@ -2,14 +2,13 @@
 
 use super::type_mapping::ManagedTypeMapping;
 use crate::error::{IcebergError, IcebergResult};
+use crate::schema::RelationLayout;
 use iceberg_lite::spec::{
     ListType, NestedField, NestedFieldRef, PrimitiveType, SCHEMA_NAME_DELIMITER,
     Schema, StructType, Type,
 };
 use lagodb_core::datum::PgType;
-use lagodb_core::handles::RelationHandle;
 use pgrx::pg_sys;
-use std::ffi::CStr;
 use std::sync::Arc;
 
 /// Builder for an Iceberg [`Schema`] from a sequence of PostgreSQL columns.
@@ -126,45 +125,30 @@ impl SchemaBuilder {
     }
 }
 
-/// Build an Iceberg [`Schema`] from the live (non-dropped) columns of a
-/// PostgreSQL relation.
-///
-/// This entry point owns
-/// the `TupleDesc` unsafe boundary so callers stay on safe Rust: the
-/// relation handle keeps the descriptor and its attributes alive.
-pub(crate) fn tuple_desc_to_schema(rel: &RelationHandle) -> IcebergResult<Schema> {
-    let tuple_desc = rel.tuple_desc_handle();
-    let attrs = tuple_desc.attributes();
+/// Managed PostgreSQL-to-Iceberg schema construction entry points.
+pub(super) struct ManagedSchema;
 
-    let mut builder = SchemaBuilder::new();
-    for attr in attrs {
-        if attr.attisdropped {
-            continue;
+impl ManagedSchema {
+    /// Build an Iceberg [`Schema`] from a relation's UTF-8-validated [`RelationLayout`].
+    pub(super) fn from_layout(layout: &RelationLayout) -> IcebergResult<Schema> {
+        let mut builder = SchemaBuilder::new();
+        for column in layout.live_columns() {
+            builder.add_field(
+                column.name(),
+                column.pg_type(),
+                column.is_required(),
+            )?;
         }
-        // SAFETY: `attname.data` is a NUL-terminated `NameData` array owned
-        // by the descriptor; valid for the borrow of `attrs`.
-        let name = unsafe {
-            CStr::from_ptr(attr.attname.data.as_ptr())
-                .to_string_lossy()
-                .into_owned()
-        };
-        let pg_type = PgType::new(attr.atttypid, attr.atttypmod);
-        builder.add_field(name, pg_type, attr.attnotnull)?;
+        builder.build()
     }
-    builder.build()
-}
 
-/// Convert one PostgreSQL column type for schema evolution.
-///
-/// The returned [`Type`] must not be inserted directly into an Iceberg schema:
-/// nested list/map/struct field ids, if any, are placeholders allocated only to
-/// build a well-formed type. `iceberg-lite`'s schema update planner rewrites
-/// every id against the current table metadata when the column is prepared.
-pub(crate) fn column_type_to_iceberg_type(
-    _column_name: &str,
-    type_oid: pg_sys::Oid,
-    typmod: i32,
-) -> IcebergResult<Type> {
-    let pg_type = PgType::new(type_oid, typmod);
-    SchemaBuilder::new().convert(pg_type)
+    /// Convert one PostgreSQL column type for schema evolution.
+    ///
+    /// The returned [`Type`] must not be inserted directly into an Iceberg schema:
+    /// nested list/map/struct field ids, if any, are placeholders allocated only to
+    /// build a well-formed type. `iceberg-lite`'s schema update planner rewrites
+    /// every id against the current table metadata when the column is prepared.
+    pub(super) fn column_type(pg_type: PgType) -> IcebergResult<Type> {
+        SchemaBuilder::new().convert(pg_type)
+    }
 }

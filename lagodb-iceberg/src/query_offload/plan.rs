@@ -30,8 +30,13 @@ pub(super) struct ManagedScanPlan {
 
 impl ManagedScanPlan {
     fn bind(&self, executor: &ExecutorHandle<'_>) -> Result<BoundScan, Error> {
-        let view = ManagedTableReadView::for_snapshot(
+        let relation_guard = RelationGuard::open_table(
             self.relation_oid,
+            pg_sys::NoLock as pg_sys::LOCKMODE,
+        )?;
+        let relation = relation_guard.as_handle();
+        let view = ManagedTableReadView::for_relation_snapshot(
+            &relation,
             &executor.snapshot(),
         )?;
         let task_grouping = TaskGroupingConfig::from_properties(view.properties());
@@ -41,11 +46,7 @@ impl ManagedScanPlan {
                 PlanProjection::count_projection(Arc::clone(snapshot.schema()))
             }
             PlanProjection::Columns(attnos) => {
-                let relation = RelationGuard::open_table(
-                    self.relation_oid,
-                    pg_sys::NoLock as pg_sys::LOCKMODE,
-                )?;
-                let layout = RelationLayout::from_relation(&relation.as_handle())?;
+                let layout = RelationLayout::from_relation(&relation)?;
                 PlanProjection::column_projection(
                     attnos,
                     Arc::clone(snapshot.schema()),

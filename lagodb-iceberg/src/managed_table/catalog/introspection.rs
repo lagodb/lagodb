@@ -13,9 +13,7 @@ use pgrx::PgRelation;
 use pgrx::prelude::*;
 
 use super::IcebergRelationExt;
-use crate::managed_table::storage::StorageContext;
-use crate::managed_table::transaction::ManagedTransaction;
-use crate::managed_table::{ManagedResult, ManagedTableError};
+use crate::managed_table::{ManagedResult, ManagedTableError, ManagedTableReadView};
 
 /// Column order of `iceberg.partition_spec`.
 type PartitionSpecRow = (i32, i32, i32, String, i32, Option<String>, String);
@@ -46,10 +44,8 @@ impl PartitionSpecField {
                     .into_owned(),
             });
         }
-        let storage = StorageContext::for_read(relation)?;
-        let loaded = ManagedTransaction::current()
-            .current_table_metadata(relation.oid(), storage.file_io())?;
-        Ok(Self::from_metadata(&loaded.metadata))
+        let view = ManagedTableReadView::for_relation(relation)?;
+        Ok(Self::from_metadata(view.metadata()))
     }
 
     /// Source columns resolve against the current schema, which carries this

@@ -295,10 +295,7 @@ impl PreparedScan {
         self.storage.definition.starting_snapshot_id()
     }
 
-    pub(crate) fn analyze_input(
-        &self,
-        storage_bytes: u64,
-    ) -> IcebergResult<AnalyzeScanInput> {
+    pub(crate) fn into_analyze_input(self) -> IcebergResult<AnalyzeScanInput> {
         let scan = self
             .storage
             .definition
@@ -307,8 +304,7 @@ impl PreparedScan {
         Ok(AnalyzeScanInput {
             scan,
             tasks,
-            decoder: self.decoder.clone(),
-            storage_bytes,
+            decoder: self.decoder,
         })
     }
 
@@ -348,7 +344,6 @@ pub(crate) struct AnalyzeScanInput {
     pub(crate) scan: TableScan,
     pub(crate) tasks: Vec<FileScanTask>,
     pub(crate) decoder: ArrowColumnDecoder,
-    pub(crate) storage_bytes: u64,
 }
 
 /// Positioned batch stream (`_file`, `_pos`) paired with its slot decoder.

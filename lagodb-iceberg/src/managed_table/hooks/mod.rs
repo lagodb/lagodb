@@ -4,8 +4,7 @@
 //! parser they happen to call:
 //!
 //! - `table_ddl` — `CREATE TABLE` lifecycle plus guards against DDL forms we
-//!   do not support yet (`CREATE TABLE AS`, `ALTER TABLE SET TABLESPACE`,
-//!   `ALTER TABLE ALL IN TABLESPACE`).
+//!   do not support yet (`CREATE TABLE AS`, unsupported `ALTER TABLE` forms).
 //! - `enum_ddl` — prevents label renames while managed columns depend on the
 //!   enum's text representation, including through native containers.
 //! - `database_storage_policy` — rejects database-template cloning and
@@ -26,10 +25,10 @@ mod column_drop_guard;
 mod database_storage_inventory;
 mod database_storage_policy;
 mod enum_ddl;
-pub mod object_access;
-pub mod table_ddl;
+mod object_access;
+pub(super) mod table_ddl;
 
-pub fn init_hooks() {
+pub(super) fn init_hooks() {
     database_storage_policy::init_hook();
     table_ddl::init_hook();
     enum_ddl::init_hook();

@@ -1,9 +1,8 @@
 use super::analyze::AnalyzeBlockDomain;
-use crate::managed_table::storage::StorageContext;
-use crate::managed_table::transaction::ManagedTransaction;
 use crate::managed_table::{
     IcebergTableAm, IcebergTableProvider, ManagedResult, ManagedTableReadView,
 };
+use lagodb_core::backend::BackendProcess;
 use lagodb_core::diag::PgReportError;
 use lagodb_core::prelude::*;
 use lagodb_core::table_maintenance::{
@@ -37,7 +36,7 @@ impl AmRelation for IcebergTableAm {
             return Ok(0);
         }
 
-        let view = ManagedTableReadView::for_active_snapshot(rel.oid())?;
+        let view = ManagedTableReadView::for_relation_active_snapshot(rel)?;
         Ok(AnalyzeBlockDomain::relation_size(view.storage_bytes()?))
     }
 
@@ -48,9 +47,7 @@ impl AmRelation for IcebergTableAm {
     ) -> AmResult<()> {
         rel.with_vacuum_report(|| {
             // The maintenance worker owns unattended Iceberg maintenance.
-            if unsafe {
-                pg_sys::MyBackendType == pg_sys::BackendType::B_AUTOVAC_WORKER
-            } {
+            if BackendProcess::is_autovacuum_worker() {
                 return Ok(());
             }
             let command_time = TableMaintenanceCommandTime::now()
@@ -81,11 +78,9 @@ impl RelationStats {
     /// `RelationGetNumberOfBlocks()` raises storage errors, size estimation
     /// reports metadata failures instead of planning with defaults.
     fn load(rel: &RelationHandle) -> ManagedResult<Self> {
-        let ctx = StorageContext::for_read(rel)?;
-        let loaded = ManagedTransaction::current()
-            .current_table_metadata(rel.oid(), ctx.file_io())?;
-        let (rows, bytes) = loaded.relation_stats(ctx.file_io())?;
-        let may_have_row_deletes = loaded.may_have_row_deletes()?;
+        let view = ManagedTableReadView::for_relation(rel)?;
+        let (rows, bytes) = view.relation_stats()?;
+        let may_have_row_deletes = view.may_have_row_deletes()?;
 
         Ok(Self {
             rows,

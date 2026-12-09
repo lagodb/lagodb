@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
 use iceberg_lite::overlay::DeleteFileIdentity;
-use iceberg_lite::scan::FileScanTask;
-use iceberg_lite::spec::{DataFile, TableProperties};
+use iceberg_lite::scan::{FileScanTask, FileScanTaskDeleteFile};
+use iceberg_lite::spec::{DataFile, Struct, TableProperties};
 use iceberg_lite::table::Table;
 use lagodb_core::table_maintenance::TableMaintenanceMode;
 
 use crate::error::IcebergError;
-use crate::managed_table::{ManagedResult, ManagedTableError};
+use crate::managed_table::ManagedResult;
 
 use super::error::IcebergVacuumError;
 use super::types::{
@@ -31,11 +31,11 @@ pub(crate) struct VacuumPlanner;
 
 impl VacuumPlanner {
     fn count(value: usize, description: &'static str) -> ManagedResult<u64> {
-        u64::try_from(value).map_err(|_| ManagedTableError::Vacuum {
-            source: IcebergVacuumError::ResourceLimit(format!(
+        Ok(u64::try_from(value).map_err(|_| {
+            IcebergVacuumError::resource_limit(format!(
                 "{description} does not fit u64"
-            )),
-        })
+            ))
+        })?)
     }
 
     fn materialized_delete_files(groups: &[RewriteGroup]) -> Vec<DeleteFileIdentity> {
@@ -69,9 +69,7 @@ impl VacuumPlanner {
         Self::validate_budget(policy)?;
         let properties = table.metadata().table_properties();
         if !properties.gc_enabled()? {
-            return Err(ManagedTableError::Vacuum {
-                source: IcebergVacuumError::GcDisabled,
-            });
+            return Err(IcebergVacuumError::GcDisabled.into());
         }
         let target_file_size_bytes = Self::validate_properties(properties)?;
         for property in [
@@ -80,11 +78,10 @@ impl VacuumPlanner {
             "write.metadata.path",
         ] {
             if table.metadata().properties().contains_key(property) {
-                return Err(ManagedTableError::Vacuum {
-                    source: IcebergVacuumError::InvalidPolicy(format!(
-                        "managed Iceberg tables cannot override {property}"
-                    )),
-                });
+                return Err(IcebergVacuumError::invalid_policy(format!(
+                    "managed Iceberg tables cannot override {property}"
+                ))
+                .into());
             }
         }
 
@@ -111,11 +108,9 @@ impl VacuumPlanner {
         }
 
         let target_bytes = u64::try_from(target_file_size_bytes).map_err(|_| {
-            ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "write.target-file-size-bytes does not fit u64".to_owned(),
-                ),
-            }
+            IcebergVacuumError::resource_limit(
+                "write.target-file-size-bytes does not fit u64",
+            )
         })?;
         let scan_plan = table
             .scan()
@@ -182,10 +177,10 @@ impl VacuumPlanner {
             .try_fold(0_u64, |total, candidate| {
                 total.checked_add(candidate.file.file_size_in_bytes())
             })
-            .ok_or_else(|| ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "eligible input byte count overflow".to_owned(),
-                ),
+            .ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "eligible input byte count overflow",
+                )
             })?;
 
         let mut groups = Self::bin_pack(candidates, target_bytes, policy)?;
@@ -209,24 +204,26 @@ impl VacuumPlanner {
         metrics.eligible_groups = Self::count(groups.len(), "eligible group count")?;
         Self::apply_command_budget(&mut groups, policy)?;
         metrics.selected_groups = Self::count(groups.len(), "selected group count")?;
-        metrics.selected_files = groups.iter().try_fold(0_u64, |total, group| {
-            total
-                .checked_add(Self::count(group.inputs.len(), "selected file count")?)
-                .ok_or_else(|| ManagedTableError::Vacuum {
-                    source: IcebergVacuumError::ResourceLimit(
-                        "selected file count overflow".to_owned(),
-                    ),
-                })
-        })?;
-        metrics.selected_bytes = groups.iter().try_fold(0_u64, |total, group| {
-            total.checked_add(group.input_bytes).ok_or_else(|| {
-                ManagedTableError::Vacuum {
-                    source: IcebergVacuumError::ResourceLimit(
-                        "selected input byte count overflow".to_owned(),
-                    ),
-                }
-            })
-        })?;
+        metrics.selected_files =
+            groups
+                .iter()
+                .try_fold(0_u64, |total, group| -> ManagedResult<u64> {
+                    let group_files =
+                        Self::count(group.inputs.len(), "selected file count")?;
+                    Ok(total.checked_add(group_files).ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "selected file count overflow",
+                        )
+                    })?)
+                })?;
+        metrics.selected_bytes = groups
+            .iter()
+            .try_fold(0_u64, |total, group| total.checked_add(group.input_bytes))
+            .ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "selected input byte count overflow",
+                )
+            })?;
 
         let materialized_delete_identities = Self::materialized_delete_files(&groups);
         Ok(VacuumPlan {
@@ -240,44 +237,50 @@ impl VacuumPlanner {
     }
 
     fn validate_properties(properties: TableProperties<'_>) -> ManagedResult<usize> {
-        let invalid = |message: &'static str| ManagedTableError::Vacuum {
-            source: IcebergVacuumError::InvalidPolicy(message.to_owned()),
-        };
+        let invalid =
+            |message: &'static str| IcebergVacuumError::invalid_policy(message);
         let target_file_size_bytes = properties.write_target_file_size_bytes()?;
         if target_file_size_bytes == 0 {
             return Err(invalid(
                 "write.target-file-size-bytes must be greater than zero",
-            ));
+            )
+            .into());
         }
         if properties.max_snapshot_age_ms()? < 0 {
             return Err(invalid(
                 "history.expire.max-snapshot-age-ms must not be negative",
-            ));
+            )
+            .into());
         }
         if properties.min_snapshots_to_keep()? == 0 {
             return Err(invalid(
                 "history.expire.min-snapshots-to-keep must be greater than zero",
-            ));
+            )
+            .into());
         }
         if properties.max_ref_age_ms()? < 0 {
             return Err(invalid(
                 "history.expire.max-ref-age-ms must not be negative",
-            ));
+            )
+            .into());
         }
         if properties.metadata_previous_versions_max()? == 0 {
             return Err(invalid(
                 "write.metadata.previous-versions-max must be greater than zero",
-            ));
+            )
+            .into());
         }
         if properties.manifest_min_count_to_merge()? == 0 {
             return Err(invalid(
                 "commit.manifest.min-count-to-merge must be greater than zero",
-            ));
+            )
+            .into());
         }
         if properties.manifest_target_size_bytes()? == 0 {
             return Err(invalid(
                 "commit.manifest.target-size-bytes must be greater than zero",
-            ));
+            )
+            .into());
         }
         Ok(target_file_size_bytes)
     }
@@ -288,19 +291,17 @@ impl VacuumPlanner {
             || policy.budget.max_input_objects == 0
             || policy.budget.max_input_bytes == 0
         {
-            return Err(ManagedTableError::Vacuum {
-                source: IcebergVacuumError::InvalidPolicy(
-                    "VACUUM object and byte budgets must be greater than zero"
-                        .to_owned(),
-                ),
-            });
+            return Err(IcebergVacuumError::invalid_policy(
+                "VACUUM object and byte budgets must be greater than zero",
+            )
+            .into());
         }
         Ok(())
     }
 
     fn is_delete_heavy(
         file: &DataFile,
-        deletes: &[iceberg_lite::scan::FileScanTaskDeleteFile],
+        deletes: &[FileScanTaskDeleteFile],
     ) -> ManagedResult<bool> {
         if file.record_count() == 0 {
             return Ok(false);
@@ -311,13 +312,12 @@ impl VacuumPlanner {
                 delete.referenced_data_file_path() == Some(file.file_path())
             })
             .try_fold(0_u64, |total, delete| {
-                total.checked_add(delete.record_count()).ok_or_else(|| {
-                    ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(
-                            "file-scoped deleted-row count overflow".to_owned(),
-                        ),
-                    }
-                })
+                total.checked_add(delete.record_count())
+            })
+            .ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "file-scoped deleted-row count overflow",
+                )
             })?;
         Ok(u128::from(deleted_rows) * u128::from(PERCENT_SCALE)
             >= u128::from(file.record_count()) * u128::from(DELETE_RATIO_PERCENT))
@@ -335,10 +335,8 @@ impl VacuumPlanner {
                 .cmp(&left.file.file_size_in_bytes())
                 .then_with(|| left.file.file_path().cmp(right.file.file_path()))
         });
-        let mut partitions: HashMap<
-            (i32, iceberg_lite::spec::Struct),
-            Vec<RewriteCandidate>,
-        > = HashMap::new();
+        let mut partitions: HashMap<(i32, Struct), Vec<RewriteCandidate>> =
+            HashMap::new();
         for candidate in candidates {
             let file = &candidate.file;
             partitions
@@ -349,10 +347,10 @@ impl VacuumPlanner {
 
         let mut accepted = Vec::new();
         let max_group_objects = usize::try_from(policy.budget.max_group_objects)
-            .map_err(|_| ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "vacuum_max_group_objects does not fit backend usize".to_owned(),
-                ),
+            .map_err(|_| {
+                IcebergVacuumError::resource_limit(
+                    "vacuum_max_group_objects does not fit backend usize",
+                )
             })?;
         for (_, files) in partitions {
             let mut bins: Vec<RewriteGroup> = Vec::new();
@@ -364,13 +362,12 @@ impl VacuumPlanner {
                 } = candidate;
                 let file_bytes = file.file_size_in_bytes();
                 if file_bytes > policy.budget.max_group_bytes {
-                    return Err(ManagedTableError::Vacuum {
-                        source: IcebergVacuumError::ResourceLimit(format!(
-                            "eligible input {} is {} bytes, above vacuum_max_group_mb",
-                            file.file_path(),
-                            file_bytes
-                        )),
-                    });
+                    return Err(IcebergVacuumError::resource_limit(format!(
+                        "eligible input {} is {} bytes, above vacuum_max_group_mb",
+                        file.file_path(),
+                        file_bytes
+                    ))
+                    .into());
                 }
                 let destination = bins.iter_mut().find(|group| {
                     group.inputs.len() < max_group_objects
@@ -382,10 +379,10 @@ impl VacuumPlanner {
                     group.input_bytes = group
                         .input_bytes
                         .checked_add(file_bytes)
-                        .ok_or_else(|| ManagedTableError::Vacuum {
-                            source: IcebergVacuumError::ResourceLimit(
-                                "rewrite group byte count overflow".to_owned(),
-                            ),
+                        .ok_or_else(|| {
+                            IcebergVacuumError::resource_limit(
+                                "rewrite group byte count overflow",
+                            )
                         })?;
                     group.delete_heavy |= delete_heavy;
                     group.inputs.push(RewriteInput { file, task });
@@ -404,12 +401,9 @@ impl VacuumPlanner {
                     group.input_bytes.div_ceil(target_bytes).max(1);
                 let input_count =
                     u64::try_from(group.inputs.len()).map_err(|_| {
-                        ManagedTableError::Vacuum {
-                            source: IcebergVacuumError::ResourceLimit(
-                                "rewrite group input count does not fit u64"
-                                    .to_owned(),
-                            ),
-                        }
+                        IcebergVacuumError::resource_limit(
+                            "rewrite group input count does not fit u64",
+                        )
                     })?;
                 let reduces_files = expected_outputs < input_count;
                 let repairs_oversize = group.inputs.iter().any(|input| {
@@ -444,11 +438,9 @@ impl VacuumPlanner {
         let mut keep = 0_usize;
         for group in groups.iter() {
             let objects = u64::try_from(group.inputs.len()).map_err(|_| {
-                ManagedTableError::Vacuum {
-                    source: IcebergVacuumError::ResourceLimit(
-                        "rewrite group input count does not fit u64".to_owned(),
-                    ),
-                }
+                IcebergVacuumError::resource_limit(
+                    "rewrite group input count does not fit u64",
+                )
             })?;
             let next_objects = selected_objects.checked_add(objects);
             let next_bytes = selected_bytes.checked_add(group.input_bytes);
@@ -459,16 +451,15 @@ impl VacuumPlanner {
             if would_exceed && keep > 0 {
                 break;
             }
-            selected_objects =
-                next_objects.ok_or_else(|| ManagedTableError::Vacuum {
-                    source: IcebergVacuumError::ResourceLimit(
-                        "selected input object count overflow".to_owned(),
-                    ),
-                })?;
-            selected_bytes = next_bytes.ok_or_else(|| ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "selected input byte count overflow".to_owned(),
-                ),
+            selected_objects = next_objects.ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "selected input object count overflow",
+                )
+            })?;
+            selected_bytes = next_bytes.ok_or_else(|| {
+                IcebergVacuumError::resource_limit(
+                    "selected input byte count overflow",
+                )
             })?;
             keep += 1;
         }

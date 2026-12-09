@@ -28,8 +28,8 @@ use lagodb_core::object_cleanup::{
 use lagodb_core::table_maintenance::TableMaintenanceReport;
 use pgrx::pg_sys;
 
+use crate::managed_table::ManagedResult;
 use crate::managed_table::storage::ManagedFileIoBackend;
-use crate::managed_table::{ManagedResult, ManagedTableError};
 use crate::storage::PostCommitFileDeleteBatch;
 
 use super::error::IcebergVacuumError;
@@ -71,11 +71,9 @@ impl VacuumCleanup {
             return Ok(VacuumCleanupRegistration::default());
         }
         let count = u64::try_from(candidates.len()).map_err(|_| {
-            ManagedTableError::Vacuum {
-                source: IcebergVacuumError::ResourceLimit(
-                    "cleanup candidate count does not fit u64".to_owned(),
-                ),
-            }
+            IcebergVacuumError::resource_limit(
+                "cleanup candidate count does not fit u64",
+            )
         })?;
         match ManagedFileIoBackend::from_file_io(file_io)? {
             ManagedFileIoBackend::Local(_) => {

@@ -1,5 +1,6 @@
 //! Ownership shared by ordinary AM scans and ModifyTable-bound target scans.
 
+use pgrx::memcxt::PgMemoryContexts;
 use pgrx::pg_sys;
 
 use crate::am_lifecycle::SessionContext;
@@ -14,7 +15,7 @@ pub(crate) struct TableScanState<T> {
     pub(super) am_instance: T,
     pub(super) scan_keys: OwnedScanKeys,
     pub(super) row: Row,
-    pub(super) tmp_ctx: MemoryContextHandle,
+    tmp_ctx: MemoryContextHandle,
     /// Bound only if this scan uses one of the Row-returning callbacks. The
     /// normal `scan_getnextslot` path may be slot-first and provider-physical.
     row_codec: Option<RowDatumCodec>,
@@ -68,6 +69,41 @@ impl<T> TableScanState<T> {
         unsafe { self.tmp_ctx.reset() };
     }
 
+    /// Reset the per-fetch memory context, select it as current, initialize a
+    /// slot-first writer whose dropped attributes read as NULL, and run
+    /// `fetch`. Restores the caller's memory context before returning so
+    /// subsequent PostgreSQL calls (such as `ExecCopySlotHeapTuple` or error
+    /// reporting) run in the caller's context while `tmp_ctx` stays alive
+    /// until the next fetch.
+    ///
+    /// # Safety
+    ///
+    /// Call at callback entry before anything switches into `tmp_ctx`, only
+    /// once the previous fetch's slot contents are no longer used. `slot` must
+    /// be the initialized slot PostgreSQL passed to this fetch callback, with
+    /// this relation's tuple descriptor.
+    #[inline]
+    pub(super) unsafe fn with_slot_writer<R>(
+        &mut self,
+        slot: *mut pg_sys::TupleTableSlot,
+        fetch: impl FnOnce(&mut T, &mut SlotDatumWriter<'_>) -> R,
+    ) -> R {
+        // SAFETY: the caller guarantees `tmp_ctx` is not current and the
+        // previous fetch's slot datums are no longer used.
+        unsafe { self.reset_tmp_context() };
+        let tmp_ctx = self.tmp_ctx;
+        // SAFETY: `tmp_ctx` stays live until the next fetch reset or scan
+        // teardown. Switching into it ensures pass-by-reference datums
+        // allocated during `fetch` belong to `tmp_ctx`, and `switch_to`
+        // restores the caller's context on return.
+        unsafe {
+            PgMemoryContexts::For(tmp_ctx.as_ptr()).switch_to(|_| {
+                let mut columns = self.slot_writer(slot);
+                fetch(&mut self.am_instance, &mut columns)
+            })
+        }
+    }
+
     /// Open a slot-first output writer whose dropped attributes read as NULL.
     ///
     /// The returned writer does not borrow `self`, so the caller can drive the
@@ -77,7 +113,7 @@ impl<T> TableScanState<T> {
     /// `slot` is the slot PostgreSQL passed to the current fetch callback; its
     /// descriptor is the scanned relation's, as `table_slot_create` makes it.
     /// The safety contract of [`SlotDatumWriter::new`] applies for `'s`.
-    pub(super) unsafe fn slot_writer<'s>(
+    unsafe fn slot_writer<'s>(
         &self,
         slot: *mut pg_sys::TupleTableSlot,
     ) -> SlotDatumWriter<'s> {

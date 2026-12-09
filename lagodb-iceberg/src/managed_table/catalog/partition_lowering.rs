@@ -18,7 +18,7 @@ use std::ffi::CStr;
 
 use iceberg_lite::Error as IcebergLiteError;
 use iceberg_lite::spec::{PartitionSpec, Schema, Transform, UnboundPartitionSpec};
-use lagodb_core::catalog::get_namespace_oid;
+use lagodb_core::catalog::{get_namespace_oid, get_proc_oid};
 use lagodb_core::datum::PgType;
 use lagodb_core::diag::PgReportError;
 use lagodb_core::expr::pg::{PgConst, PgExprRef, PgFuncExpr, PgVar};
@@ -31,6 +31,7 @@ use pgrx::prelude::*;
 
 use crate::managed_table::constants::ICEBERG_SCHEMA;
 use crate::managed_table::{ManagedResult, ManagedTableError};
+use crate::schema::RelationLayout;
 
 use super::numeric_type::ManagedNumeric;
 
@@ -50,24 +51,7 @@ impl IcebergBucketFunction {
 
     fn oid() -> ManagedResult<pg_sys::Oid> {
         let schema = get_namespace_oid(ICEBERG_SCHEMA, false)?;
-        // SAFETY: buildoidvector copies the live array, and these keys are
-        // PROCNAMEARGSNSP's (proname, proargtypes, pronamespace).
-        unsafe {
-            let arguments = pg_sys::buildoidvector(
-                Self::ARGUMENT_TYPES.as_ptr(),
-                Self::ARGUMENT_TYPES.len() as i32,
-            );
-            let oid = pg_sys::GetSysCacheOid(
-                pg_sys::SysCacheIdentifier::PROCNAMEARGSNSP as i32,
-                pg_sys::Anum_pg_proc_oid as pg_sys::AttrNumber,
-                pg_sys::Datum::from(Self::NAME.as_ptr()),
-                pg_sys::Datum::from(arguments as usize),
-                pg_sys::Datum::from(schema),
-                pg_sys::Datum::from(0),
-            );
-            pg_sys::pfree(arguments.cast());
-            Ok(oid)
-        }
+        Ok(get_proc_oid(Self::NAME, &Self::ARGUMENT_TYPES, schema))
     }
 
     /// The bucket-count and source arguments when `function` is the marker.
@@ -192,6 +176,7 @@ impl LoweredPartitionField {
 
 pub(super) struct PgPartitionSpecAdapter<'borrow, 'relation> {
     relation: &'borrow RelationHandle<'relation>,
+    layout: &'borrow RelationLayout,
     schema: &'borrow Schema,
     key: &'borrow PartitionKey,
 }
@@ -199,11 +184,13 @@ pub(super) struct PgPartitionSpecAdapter<'borrow, 'relation> {
 impl<'borrow, 'relation> PgPartitionSpecAdapter<'borrow, 'relation> {
     pub(super) fn new(
         relation: &'borrow RelationHandle<'relation>,
+        layout: &'borrow RelationLayout,
         schema: &'borrow Schema,
         key: &'borrow PartitionKey,
     ) -> Self {
         Self {
             relation,
+            layout,
             schema,
             key,
         }
@@ -214,11 +201,11 @@ impl<'borrow, 'relation> PgPartitionSpecAdapter<'borrow, 'relation> {
         let mut builder = PartitionSpec::builder(self.schema.clone());
         for field in self.key.fields() {
             let lowered = self.lower_field(field)?;
-            let source_name = Self::source_name(attributes, lowered.source.attno)?;
+            let source_name = self.source_name(attributes, lowered.source.attno)?;
             builder = builder
                 .add_partition_field(
-                    &source_name,
-                    lowered.field_name(&source_name),
+                    source_name,
+                    lowered.field_name(source_name),
                     lowered.transform,
                 )
                 .map_err(Self::invalid_spec)?;
@@ -238,19 +225,17 @@ impl<'borrow, 'relation> PgPartitionSpecAdapter<'borrow, 'relation> {
     /// PostgreSQL rejects generated columns for its own partitioned tables.
     /// Lowering leaves one direct column for both the name and expression forms.
     fn source_name(
+        &self,
         attributes: &[pg_sys::FormData_pg_attribute],
         attno: pg_sys::AttrNumber,
-    ) -> ManagedResult<String> {
+    ) -> ManagedResult<&'borrow str> {
         let attribute = &attributes[(attno - 1) as usize];
         if attribute.attgenerated != 0 {
             return Err(ManagedTableError::invalid_partition(
                 "cannot use generated column in partition key",
             ));
         }
-        // SAFETY: `attname.data` is a NUL-terminated `NameData` array owned by
-        // the descriptor; valid for the borrow of `attributes`.
-        let name = unsafe { CStr::from_ptr(attribute.attname.data.as_ptr()) };
-        Ok(name.to_string_lossy().into_owned())
+        Ok(self.layout.live_column(attno)?.name())
     }
 
     fn lower_field(

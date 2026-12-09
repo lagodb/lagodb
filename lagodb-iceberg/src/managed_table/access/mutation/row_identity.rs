@@ -1,6 +1,7 @@
 //! Synthetic row identities and their transaction-owned relation registries.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use iceberg_lite::expr::Predicate;
@@ -62,7 +63,8 @@ impl<'a> IcebergFileSource<'a> {
 /// registries; file paths and file-ID namespaces never live at query scope.
 #[derive(Debug, Default)]
 pub struct IcebergModifyQueryState {
-    pub(crate) relations: HashMap<pg_sys::Oid, RelationMutationRegistry>,
+    pub(in crate::managed_table::access) relations:
+        HashMap<pg_sys::Oid, RelationMutationRegistry>,
 }
 
 impl IcebergModifyQueryState {
@@ -70,13 +72,14 @@ impl IcebergModifyQueryState {
         &mut self,
         relation_oid: pg_sys::Oid,
     ) -> AmResult<RelationMutationRegistry> {
-        if let Some(registry) = self.relations.get(&relation_oid) {
-            return Ok(registry.clone());
+        match self.relations.entry(relation_oid) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                let registry =
+                    ManagedTransaction::current().mutation_registry(relation_oid)?;
+                Ok(entry.insert(registry).clone())
+            }
         }
-        let registry =
-            ManagedTransaction::current().mutation_registry(relation_oid)?;
-        self.relations.insert(relation_oid, registry.clone());
-        Ok(registry)
     }
 }
 

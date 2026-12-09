@@ -1,7 +1,7 @@
 //! Managed admission and primitive storage mapping over core's PostgreSQL type.
 
 use iceberg_lite::spec::{PrimitiveType, Type};
-use lagodb_core::catalog::get_extension_schema;
+use lagodb_core::catalog::find_extension_type_oid;
 use lagodb_core::datum::PgType;
 use lagodb_core::handles::RelationGuard;
 use pgrx::{PgBuiltInOids, PgOid, pg_sys};
@@ -164,23 +164,6 @@ impl ManagedTypeMapping {
         // Support hstore through its text I/O contract. Resolve the
         // extension's actual type in its installation schema, not search_path.
         // Its other base type, ghstore, is an index key with no value I/O.
-        unsafe {
-            let extension = pg_sys::get_extension_oid(c"hstore".as_ptr(), true);
-            if extension == pg_sys::InvalidOid {
-                return false;
-            }
-            let namespace = get_extension_schema(extension);
-            let hstore = pg_sys::GetSysCacheOid(
-                pg_sys::SysCacheIdentifier::TYPENAMENSP as i32,
-                pg_sys::Anum_pg_type_oid as pg_sys::AttrNumber,
-                pg_sys::Datum::from(c"hstore".as_ptr()),
-                pg_sys::Datum::from(namespace),
-                pg_sys::Datum::from(0),
-                pg_sys::Datum::from(0),
-            );
-            self.0.oid == hstore
-                && pg_sys::getExtensionOfObject(pg_sys::TypeRelationId, hstore)
-                    == extension
-        }
+        find_extension_type_oid(c"hstore", c"hstore") == Some(self.0.oid)
     }
 }

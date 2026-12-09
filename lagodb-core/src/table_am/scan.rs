@@ -242,6 +242,17 @@ pub trait AmScanSession {
         unsupported_callback("scan_analyze_next_block")
     }
 
+    /// Inspect the next candidate tuple in the active ANALYZE block and write
+    /// any visible sample row into `out`.
+    ///
+    /// The framework clears the slot, resets the per-fetch memory context and
+    /// selects it before this call, and has already set every dropped
+    /// attribute in `out` to NULL. Pass-by-reference datums written through
+    /// `out` must be allocated in the current memory context. The framework
+    /// restores the caller's context on return, adds `live_delta` and
+    /// `dead_delta` to PostgreSQL's totals, and switches to
+    /// [`AmScan::analyze_slot_callbacks`] before storing the virtual tuple
+    /// when `outcome.found` is `true`.
     fn scan_analyze_next_tuple(
         &mut self,
         oldest_xmin: pg_sys::TransactionId,

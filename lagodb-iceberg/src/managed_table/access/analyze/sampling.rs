@@ -55,7 +55,7 @@ impl AnalyzeSampler {
     /// observations from that set. Every physical row has the same expected
     /// observation count.
     ///
-    /// [`super::AnalyzePopulation`] already proved that `record_counts` sums
+    /// [`super::population::AnalyzePopulation`] already proved that `record_counts` sums
     /// without overflow.
     pub(super) fn sample_population<R: Rng + ?Sized>(
         record_counts: &[u64],

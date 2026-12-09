@@ -5,10 +5,9 @@ use std::sync::Arc;
 
 use iceberg_lite::spec::{Schema as IcebergSchema, TableMetadata};
 use iceberg_lite::table::Table;
-use lagodb_core::handles::{RelationGuard, SnapshotHandle};
+use lagodb_core::handles::{RelationGuard, RelationHandle, SnapshotHandle};
 use pgrx::pg_sys;
 
-use crate::isolation::PgTransactionIsolation;
 use crate::managed_table::ManagedResult;
 use crate::managed_table::catalog::bridge::IcebergTableId;
 use crate::managed_table::catalog::local_storage::LocalTableRoot;
@@ -30,9 +29,21 @@ pub(crate) struct ManagedTableReadView {
 }
 
 impl ManagedTableReadView {
-    /// Current definition for planner and maintenance callers.
+    /// Current definition for callers that already hold an open relation handle.
+    pub(crate) fn for_relation(relation: &RelationHandle<'_>) -> ManagedResult<Self> {
+        Self::load_for_relation(relation, None)
+    }
+
+    /// Current definition for planner callers that only carry a relation OID.
     pub(crate) fn load(relation_oid: pg_sys::Oid) -> ManagedResult<Self> {
-        Self::load_visible(relation_oid, None)
+        // Every OID caller is inside planning with PostgreSQL's relation lock
+        // already held. Acquire only the relcache reference needed to resolve
+        // the managed relation's storage policy.
+        let relation = RelationGuard::open_table(
+            relation_oid,
+            pg_sys::NoLock as pg_sys::LOCKMODE,
+        )?;
+        Self::for_relation(&relation.as_handle())
     }
 
     /// Bind an executor read to the metadata row visible to its PG snapshot.
@@ -40,11 +51,11 @@ impl ManagedTableReadView {
     /// Start and rescan do not attach later batches. Nested MVCC reads whose
     /// snapshot CID is newer than an active dirty writer on the same table
     /// generation are rejected at binding time.
-    pub(crate) fn for_snapshot(
-        relation_oid: pg_sys::Oid,
+    pub(crate) fn for_relation_snapshot(
+        relation: &RelationHandle<'_>,
         snapshot: &SnapshotHandle<'_>,
     ) -> ManagedResult<Self> {
-        Self::load_visible(relation_oid, Some(snapshot))
+        Self::load_for_relation(relation, Some(snapshot))
     }
 
     /// Bind a read that receives no snapshot to PostgreSQL's active one, or the
@@ -53,33 +64,26 @@ impl ManagedTableReadView {
     /// ANALYZE computes `liverows / visited_blocks * totalblocks` from separate
     /// `relation_size` calls and a scan. Reading all of them here keeps those
     /// inputs on one population while writers commit concurrently.
-    pub(crate) fn for_active_snapshot(
-        relation_oid: pg_sys::Oid,
+    pub(crate) fn for_relation_active_snapshot(
+        relation: &RelationHandle<'_>,
     ) -> ManagedResult<Self> {
         SnapshotHandle::with_active(|snapshot| {
-            Self::load_visible(relation_oid, snapshot)
+            Self::load_for_relation(relation, snapshot)
         })
     }
 
-    fn load_visible(
-        relation_oid: pg_sys::Oid,
+    fn load_for_relation(
+        relation: &RelationHandle<'_>,
         snapshot: Option<&SnapshotHandle<'_>>,
     ) -> ManagedResult<Self> {
-        PgTransactionIsolation::current()?;
-        // Every caller is inside planning or execution with PostgreSQL's
-        // relation lock already held. Acquire only the relcache reference
-        // needed to resolve the managed relation's storage policy.
-        let relation = RelationGuard::open_table(
-            relation_oid,
-            pg_sys::NoLock as pg_sys::LOCKMODE,
-        )?;
-        let context = StorageContext::for_read(&relation.as_handle())?;
+        let relation_oid = relation.oid();
+        let context = StorageContext::for_read(relation)?;
         let tracker = ManagedTransaction::current();
         let read = match snapshot {
             Some(snapshot) => {
                 let local_root = context
                     .local_storage()
-                    .map(|_| LocalTableRoot::for_relation(&relation.as_handle()));
+                    .map(|_| LocalTableRoot::for_relation(relation));
                 tracker.table_metadata_at(
                     relation_oid,
                     context.file_io(),
@@ -114,6 +118,14 @@ impl ManagedTableReadView {
 
     pub(crate) fn storage_bytes(&self) -> ManagedResult<u64> {
         self.read.storage_bytes(self.context.file_io())
+    }
+
+    pub(crate) fn relation_stats(&self) -> ManagedResult<(u64, u64)> {
+        self.read.loaded.relation_stats(self.context.file_io())
+    }
+
+    pub(crate) fn may_have_row_deletes(&self) -> ManagedResult<bool> {
+        self.read.loaded.may_have_row_deletes()
     }
 
     pub(crate) fn pruning_units(&self) -> ManagedResult<f64> {
