@@ -3,34 +3,35 @@
 //! Files are organized by the DDL surface they cover, not by which option
 //! parser they happen to call:
 //!
-//! - `table_ddl` — `CREATE TABLE` lifecycle plus guards against DDL forms we
-//!   do not support yet (`CREATE TABLE AS`, unsupported `ALTER TABLE` forms).
-//! - `enum_ddl` — prevents label renames while managed columns depend on the
-//!   enum's text representation, including through native containers.
-//! - `database_storage_policy` — rejects database-template cloning and
-//!   database-default tablespace moves that would duplicate or strand managed
-//!   Iceberg storage.
+//! - `table_ddl` — `CREATE TABLE` / `ALTER TABLE` / `RENAME COLUMN` / `DROP`
+//!   table lifecycle, column-drop authorization, column-type normalization,
+//!   and partitioned-table inheritance guards.
+//! - `type_ddl` — prevents enum label renames and composite attribute changes
+//!   while managed columns depend on those types.
+//! - `tablespace_policy` — enforces that volume-backed tablespaces contain
+//!   only managed Iceberg tables.
+//! - `database_storage_policy` + `database_storage_inventory` — rejects
+//!   database-template cloning and database-default tablespace moves that
+//!   would duplicate or strand managed Iceberg storage.
+//! - `object_access` — single `RelationRelationId` object-access router that
+//!   dispatches into `type_ddl`, `tablespace_policy`, and `table_ddl::drop`.
 //!
 //! Storage-volume tablespace binding is runtime-owned because it is a
 //! cluster-level facility and must remain available independently of this AM.
-//! - `object_access` — the authoritative placement check for relations in
-//!   volume-backed tablespaces, plus relation teardown and the column-drop
-//!   authorization boundary.
 //!
-//! Reloption schemas and `rd_amcache` layout live in `crate::managed_table::options`; this
-//! module only routes PostgreSQL hook events into those parsers and into the
-//! Iceberg catalog.
+//! Reloption schemas and `rd_amcache` layout live in `crate::managed_table::options`;
+//! DDL execution lives in `crate::managed_table::ddl`.
 
-mod column_drop_guard;
 mod database_storage_inventory;
 mod database_storage_policy;
-mod enum_ddl;
 mod object_access;
 pub(super) mod table_ddl;
+mod tablespace_policy;
+mod type_ddl;
 
 pub(super) fn init_hooks() {
     database_storage_policy::init_hook();
     table_ddl::init_hook();
-    enum_ddl::init_hook();
+    type_ddl::init_hook();
     object_access::init_hook();
 }

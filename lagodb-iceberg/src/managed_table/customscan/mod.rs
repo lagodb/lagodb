@@ -1,6 +1,8 @@
-//! Iceberg CustomScan provider and predicate pushdown implementation.
+//! Iceberg CustomScan provider registration and path/lifecycle dispatch.
 
 mod execution;
+mod filter;
+mod modify;
 mod projection;
 mod scan_state;
 
@@ -9,118 +11,26 @@ mod pg_test;
 
 use core::ffi::CStr;
 
-use lagodb_core::customscan::modify::{
-    LagodbCustomModifyProvider, ModifyBindContext, ModifyCapabilities,
-    PreparedModifyScan, register_provider as register_modify_provider,
-};
+use lagodb_core::customscan::modify::register_provider as register_modify_provider;
 use lagodb_core::customscan::provider::{
     BeginContext, CustomPathBuilder, CustomPathPlan, CustomScanError, EndContext,
-    LagodbCustomScanProvider, NeededColumns, NextSlotContext, NextSlotResult,
-    NoPrivateData, PathContext, PathVariant, ReScanContext, RelationContext,
-    StartContext, TableAmSeqScan, register_provider as register_scan_provider,
+    LagodbCustomScanProvider, NextSlotContext, NextSlotResult, NoPrivateData,
+    PathContext, PathVariant, ReScanContext, RelationContext, StartContext,
+    TableAmSeqScan, register_provider as register_scan_provider,
 };
-use lagodb_core::expr::RuntimeValueBindings;
-use lagodb_core::expr::pushdown::{
-    BoundFilterSet, FilterBindResult, FilterPlan, FilterPlanningContext,
-    FilterPushdown, FilterPushdownPlanner, PredicateFragment,
-};
-use lagodb_core::handles::{RelationHandle, SnapshotHandle};
-use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
 use lagodb_core::runtime_api::TableScanTaskMetrics;
-use lagodb_core::table_am::ModifyScanBinding;
 use pgrx::pg_sys;
 
 use crate::error::IcebergError;
-use crate::managed_table::IcebergTableAm;
-use crate::managed_table::ManagedTableReadView;
-use crate::managed_table::access::mutation::{
-    IcebergModifyQueryState, IcebergModifyScanContext,
-};
-use crate::managed_table::access::scan::{IcebergScan, PreparedModifySeqScan};
+use crate::managed_table::ManagedTableError;
 use crate::managed_table::catalog::IcebergAccessMethod;
 use crate::managed_table::transaction::ManagedTransaction;
-use crate::managed_table::{ManagedResult, ManagedTableError};
-use crate::predicate::{
-    IcebergBoundPredicate, IcebergFilterPlanner, IcebergPlannedPredicate,
-    PredicateStorageContract,
-};
 use crate::scan::{ReaderScanCost, ScanError, ScanVolume};
 
 use scan_state::CustomScanState;
 
 /// Zero-sized marker for the Iceberg [`LagodbCustomScanProvider`].
-pub(crate) struct IcebergCustomScanProvider;
-
-/// Shared Iceberg filter planner bound to a managed table's current read view.
-///
-/// Loading the view can fail with managed catalog errors, which the shared
-/// [`IcebergFilterPlanner`] error type does not carry.
-pub(crate) struct ManagedFilterPlanner(IcebergFilterPlanner);
-
-impl ManagedFilterPlanner {
-    fn load(context: &FilterPlanningContext) -> ManagedResult<Self> {
-        let view = ManagedTableReadView::load(context.relation_oid())?;
-        Ok(Self(IcebergFilterPlanner::new(
-            context,
-            view.schema(),
-            view.metadata(),
-            PredicateStorageContract::Managed {
-                pruning_units: view.pruning_units()?,
-            },
-        )?))
-    }
-}
-
-impl FilterPushdownPlanner for ManagedFilterPlanner {
-    type PlannedPredicate = IcebergPlannedPredicate;
-    type Error = ManagedTableError;
-
-    fn try_plan_filter(
-        &mut self,
-        fragment: &PredicateFragment,
-    ) -> Result<FilterPlan<Self::PlannedPredicate>, Self::Error> {
-        Ok(self.0.try_plan_filter(fragment)?)
-    }
-
-    fn pruning_units(&self) -> Option<f64> {
-        self.0.pruning_units()
-    }
-}
-
-impl FilterPushdown for IcebergCustomScanProvider {
-    type Planner = ManagedFilterPlanner;
-    type PlannedPredicate = IcebergPlannedPredicate;
-    type BoundPredicate = IcebergBoundPredicate;
-    type Error = ManagedTableError;
-
-    fn begin_filter_planning(
-        context: &FilterPlanningContext,
-    ) -> Result<Self::Planner, Self::Error> {
-        ManagedFilterPlanner::load(context)
-    }
-
-    fn encode_planned(
-        predicate: &Self::PlannedPredicate,
-        writer: &mut PlanDataWriter,
-    ) -> Result<(), Self::Error> {
-        predicate.encode(writer);
-        Ok(())
-    }
-
-    fn decode_planned(
-        reader: &mut PlanDataReader<'_>,
-        binding_count: usize,
-    ) -> Result<Self::PlannedPredicate, Self::Error> {
-        Ok(IcebergPlannedPredicate::decode(reader, binding_count)?)
-    }
-
-    fn bind_filter(
-        predicate: &Self::PlannedPredicate,
-        values: RuntimeValueBindings<'_>,
-    ) -> Result<FilterBindResult<Self::BoundPredicate>, Self::Error> {
-        Ok(IcebergBoundPredicate::bind(predicate, values)?)
-    }
-}
+struct IcebergCustomScanProvider;
 
 impl From<IcebergError> for CustomScanError {
     fn from(err: IcebergError) -> Self {
@@ -242,55 +152,6 @@ impl LagodbCustomScanProvider for IcebergCustomScanProvider {
     fn shutdown_parallel(state: &mut Self::State) -> Result<(), CustomScanError> {
         state.shutdown_parallel();
         Ok(())
-    }
-}
-
-impl LagodbCustomModifyProvider for IcebergCustomScanProvider {
-    type AccessMethod = IcebergTableAm;
-    type PreparedSeqScan = PreparedModifySeqScan;
-
-    const MODIFY_NAME: &'static CStr = c"LagoDBModifyTable";
-
-    const MODIFY_CAPABILITIES: ModifyCapabilities = ModifyCapabilities::NONE;
-
-    fn prepare_modify_seq_scan(
-        relation: &RelationHandle<'_>,
-        snapshot: &SnapshotHandle<'_>,
-        filters: BoundFilterSet<'_, IcebergBoundPredicate>,
-        needed_columns: NeededColumns<'_>,
-    ) -> Result<PreparedModifyScan<Self>, CustomScanError> {
-        let scan = PreparedModifySeqScan::prepare(
-            relation,
-            snapshot,
-            filters,
-            needed_columns,
-        )
-        .map_err(CustomScanError::provider)?;
-        let context = scan.context();
-        Ok(PreparedModifyScan { scan, context })
-    }
-
-    fn open_modify_seq_scan(
-        prepared: PreparedModifySeqScan,
-        binding: ModifyScanBinding<IcebergModifyQueryState>,
-    ) -> Result<IcebergScan, CustomScanError> {
-        prepared.open(binding).map_err(Into::into)
-    }
-
-    fn bind_modify(
-        state: Self::State,
-        ctx: ModifyBindContext<'_, Self>,
-    ) -> Result<Self::State, CustomScanError> {
-        state.bind_modify(ctx)
-    }
-
-    fn supports_modify_target(ctx: &RelationContext<'_>) -> bool {
-        ctx.relkind() == pg_sys::RELKIND_RELATION
-            && IcebergAccessMethod::matches_oid(ctx.access_method_oid())
-    }
-
-    fn modify_scan_context(state: &Self::State) -> Option<IcebergModifyScanContext> {
-        state.modify_scan_context()
     }
 }
 

@@ -76,9 +76,9 @@ use state::ManagedTableState;
 ///
 /// The shared action snapshot contains no local catalog state. The AM adapter
 /// adds `FileIO` here before resolving and publishing a metadata location.
-pub(super) struct TableCommitInput {
-    pub(super) actions: Rc<ManagedTableActionLog>,
-    pub(super) file_io: FileIO,
+struct TableCommitInput {
+    actions: Rc<ManagedTableActionLog>,
+    file_io: FileIO,
 }
 
 /// Mutable state hidden inside [`ManagedTransaction`]'s `RefCell`.
@@ -107,7 +107,7 @@ impl ManagedTransactionInner {
 /// handle is reset on commit / top-level abort, so a fresh
 /// `ManagedTransaction` is created for the next transaction.
 #[derive(Debug)]
-pub(super) struct ManagedTransaction {
+pub(in crate::managed_table) struct ManagedTransaction {
     inner: RefCell<ManagedTransactionInner>,
 }
 
@@ -120,7 +120,7 @@ thread_local! {
 impl ManagedTransaction {
     /// Whether this backend has transaction-local actions whose relation view
     /// cannot be reconstructed independently by a PostgreSQL parallel worker.
-    pub(super) fn has_local_actions(relid: pg_sys::Oid) -> bool {
+    pub(in crate::managed_table) fn has_local_actions(relid: pg_sys::Oid) -> bool {
         CURRENT.with(|slot| {
             let slot = slot.borrow();
             slot.as_ref().is_some_and(|tracker| {
@@ -140,7 +140,7 @@ impl ManagedTransaction {
     /// lagodb-core's transaction framework, pinned at top-level
     /// (`nest_level = 1`) so it survives any savepoint abort and can run
     /// `commit_all` in `on_pre_commit`.
-    pub(super) fn current() -> Rc<ManagedTransaction> {
+    pub(in crate::managed_table) fn current() -> Rc<ManagedTransaction> {
         CURRENT.with(|slot| {
             let mut slot = slot.borrow_mut();
             if let Some(existing) = slot.as_ref() {
@@ -168,7 +168,7 @@ impl ManagedTransaction {
     }
 
     /// Publish one fully constructed relation-local staged write atomically.
-    pub(crate) fn stage_write(
+    pub(in crate::managed_table) fn stage_write(
         &self,
         relid: pg_sys::Oid,
         write: StagedWrite,
@@ -191,7 +191,7 @@ impl ManagedTransaction {
 
     /// Statement write/DDL path: record a prepared Iceberg schema update
     /// without generating metadata files immediately.
-    pub(super) fn stage_schema_update(
+    pub(in crate::managed_table) fn stage_schema_update(
         &self,
         relid: pg_sys::Oid,
         update: PreparedSchemaUpdate,
@@ -203,7 +203,7 @@ impl ManagedTransaction {
     }
 
     /// DDL path: stage a fully resolved Iceberg table-property replacement.
-    pub(crate) fn stage_property_update(
+    pub(in crate::managed_table) fn stage_property_update(
         &self,
         relid: pg_sys::Oid,
         update: TablePropertyUpdate,
@@ -216,7 +216,7 @@ impl ManagedTransaction {
 
     /// Stage one aggregate VACUUM action. It is intentionally exclusive with
     /// Data writes, schema evolution, TRUNCATE, and DROP for this relation.
-    pub(crate) fn stage_vacuum(
+    pub(in crate::managed_table) fn stage_vacuum(
         &self,
         relid: pg_sys::Oid,
         vacuum: PreparedVacuum,
@@ -233,7 +233,7 @@ impl ManagedTransaction {
     }
 
     /// Check that no exclusive action conflicts with a local rebuild.
-    pub(crate) fn prepare_local_rebuild(
+    pub(in crate::managed_table) fn prepare_local_rebuild(
         &self,
         relid: pg_sys::Oid,
     ) -> ManagedResult<()> {
@@ -248,7 +248,11 @@ impl ManagedTransaction {
     /// A rebuilt table is already published in the transactional PG catalog.
     /// Discard the retired generation's actions but keep a savepoint restore
     /// point and a lifecycle marker even when the new action log is empty.
-    pub(crate) fn record_local_rebuild(&self, relid: pg_sys::Oid, file_io: &FileIO) {
+    pub(in crate::managed_table) fn record_local_rebuild(
+        &self,
+        relid: pg_sys::Oid,
+        file_io: &FileIO,
+    ) {
         let nest_level = current_nest_level();
         self.inner
             .borrow_mut()
@@ -258,7 +262,7 @@ impl ManagedTransaction {
 
     /// Stage a full-table truncate against the metadata location visible when
     /// PostgreSQL invokes the table AM truncate callback.
-    pub(super) fn stage_truncate(
+    pub(in crate::managed_table) fn stage_truncate(
         &self,
         relid: pg_sys::Oid,
         file_io: &FileIO,
@@ -275,10 +279,12 @@ impl ManagedTransaction {
     /// Mark an Iceberg relation as dropped. DROP always creates tracker state
     /// so PREPARE can reject the non-serializable lifecycle action and
     /// savepoint rollback can restore any earlier actions.
-    pub(super) fn stage_drop(relid: pg_sys::Oid) -> ManagedResult<()> {
-        let tracker = Self::current();
+    pub(in crate::managed_table) fn stage_drop(
+        &self,
+        relid: pg_sys::Oid,
+    ) -> ManagedResult<()> {
         let nest_level = current_nest_level();
-        let mut inner = tracker.inner.borrow_mut();
+        let mut inner = self.inner.borrow_mut();
         inner.table_mut(relid).transaction.stage_drop(nest_level)
     }
 
@@ -304,7 +310,7 @@ impl ManagedTransaction {
     ///
     /// The clone is a single-backend `Rc` handle. Callers retain it across row
     /// callbacks so the hot path does not re-enter the relation HashMap.
-    pub(crate) fn mutation_registry(
+    pub(in crate::managed_table) fn mutation_registry(
         &self,
         relid: pg_sys::Oid,
     ) -> ManagedResult<RelationMutationRegistry> {
@@ -316,7 +322,7 @@ impl ManagedTransaction {
 
     /// Register an active modify or COPY session on the relation's current
     /// storage generation.
-    pub(crate) fn begin_active_write(
+    pub(in crate::managed_table) fn begin_active_write(
         &self,
         relid: pg_sys::Oid,
         command_id: pg_sys::CommandId,
@@ -335,32 +341,6 @@ impl ManagedTransaction {
                     "managed table was not enrolled before starting a modify session",
                 ))?;
         Ok(state.transaction.begin_active_write(command_id, nest_level))
-    }
-
-    /// Detach one table's immutable commit input before any metadata I/O.
-    fn commit_input(
-        &self,
-        relid: pg_sys::Oid,
-    ) -> ManagedResult<Option<TableCommitInput>> {
-        let inner = self.inner.borrow();
-        let Some(state) = inner.tables.get(&relid) else {
-            return Ok(None);
-        };
-        if state.transaction.actions.is_empty() {
-            return Ok(None);
-        }
-        if state.transaction.actions.is_dropped() {
-            return Ok(None);
-        }
-        let file_io = state.file_io.clone().ok_or(
-            IcebergError::InvariantViolated(
-                "managed table has staged Iceberg metadata changes without FileIO",
-            ),
-        )?;
-        Ok(Some(TableCommitInput {
-            actions: Rc::clone(&state.transaction.actions),
-            file_io,
-        }))
     }
 
     // -------------------------------------------------------------------------

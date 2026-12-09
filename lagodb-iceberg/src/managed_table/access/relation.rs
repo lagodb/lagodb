@@ -1,7 +1,7 @@
-use super::analyze::AnalyzeBlockDomain;
-use crate::managed_table::{
-    IcebergTableAm, IcebergTableProvider, ManagedResult, ManagedTableReadView,
-};
+use super::IcebergTableAm;
+use super::block_domain::RelationBlockDomain;
+use crate::managed_table::maintenance::IcebergTableMaintenance;
+use crate::managed_table::{ManagedResult, ManagedTableReadView};
 use lagodb_core::backend::BackendProcess;
 use lagodb_core::diag::PgReportError;
 use lagodb_core::prelude::*;
@@ -9,7 +9,6 @@ use lagodb_core::table_maintenance::{
     TableMaintenanceBudget, TableMaintenanceCommandTime, TableMaintenanceMode,
     TableMaintenanceOptions, TableMaintenanceRequest,
 };
-use lagodb_core::table_provider::LagodbTableProvider;
 use pgrx::pg_sys;
 
 impl AmRelation for IcebergTableAm {
@@ -37,7 +36,7 @@ impl AmRelation for IcebergTableAm {
         }
 
         let view = ManagedTableReadView::for_relation_active_snapshot(rel)?;
-        Ok(AnalyzeBlockDomain::relation_size(view.storage_bytes()?))
+        Ok(RelationBlockDomain::relation_size(view.storage_bytes()?))
     }
 
     fn relation_vacuum(
@@ -52,7 +51,7 @@ impl AmRelation for IcebergTableAm {
             }
             let command_time = TableMaintenanceCommandTime::now()
                 .map_err(PgReportError::from_domain_error)?;
-            IcebergTableProvider::execute_maintenance(TableMaintenanceRequest {
+            IcebergTableMaintenance::execute(TableMaintenanceRequest {
                 relation: rel,
                 mode: TableMaintenanceMode::Routine,
                 options: TableMaintenanceOptions::from_vacuum_params(params),
@@ -90,7 +89,7 @@ impl RelationStats {
     }
 
     fn pages(&self) -> pg_sys::BlockNumber {
-        AnalyzeBlockDomain::pages(self.bytes)
+        RelationBlockDomain::pages(self.bytes)
     }
 
     fn estimated_live_rows(&self, rel: &RelationHandle) -> f64 {

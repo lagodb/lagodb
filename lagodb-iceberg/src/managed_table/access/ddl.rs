@@ -1,5 +1,5 @@
-use crate::managed_table::IcebergTableAm;
-use crate::managed_table::catalog::table_truncate::ManagedTableTruncate;
+use super::IcebergTableAm;
+use crate::managed_table::ddl::truncate::ManagedTableTruncate;
 use lagodb_core::prelude::*;
 use pgrx::{PgSqlErrorCode, pg_sys};
 

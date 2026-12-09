@@ -8,11 +8,12 @@ use crate::managed_table::ManagedResult;
 use crate::managed_table::storage::ManagedFileIoBackend;
 
 use super::error::IcebergVacuumError;
-use super::types::ManagedTableRoot;
+use super::policy::ManagedTableRoot;
 
-/// Java-compatible incremental reachable-file cleanup.
+/// Java-compatible incremental reachability diff and age-gated orphan candidate
+/// discovery. Computes files eligible for deletion without deleting them.
 #[derive(Default)]
-pub(crate) struct IcebergReachabilityPlanner {
+pub(super) struct CleanupCandidatePlanner {
     seeded_manifest_lists: HashSet<String>,
     seeded_manifests: HashSet<String>,
     visited_manifest_lists: HashSet<String>,
@@ -43,24 +44,24 @@ impl CandidateKind {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ReachabilityDeletionCandidates {
-    pub(crate) paths: HashSet<String>,
-    pub(crate) data: u64,
-    pub(crate) delete: u64,
-    pub(crate) manifest: u64,
-    pub(crate) manifest_list: u64,
-    pub(crate) statistics: u64,
-    pub(crate) metadata: u64,
+pub(super) struct CleanupCandidates {
+    pub(super) paths: HashSet<String>,
+    pub(super) data: u64,
+    pub(super) delete: u64,
+    pub(super) manifest: u64,
+    pub(super) manifest_list: u64,
+    pub(super) statistics: u64,
+    pub(super) metadata: u64,
 }
 
-impl IcebergReachabilityPlanner {
-    pub(crate) fn cleanup_candidates(
+impl CleanupCandidatePlanner {
+    pub(super) fn cleanup_candidates(
         &mut self,
         before: &Table,
         after: &Table,
         orphan_older_than_ms: Option<i64>,
         owned_table_root: &ManagedTableRoot,
-    ) -> ManagedResult<(ReachabilityDeletionCandidates, HashSet<String>)> {
+    ) -> ManagedResult<(CleanupCandidates, HashSet<String>)> {
         let retained_ids: HashSet<i64> = after
             .metadata()
             .snapshots()
@@ -179,7 +180,7 @@ impl IcebergReachabilityPlanner {
         }
         Self::validate_owned_candidates(owned_table_root, candidates.keys())?;
         Self::validate_owned_candidates(owned_table_root, orphan_candidates.iter())?;
-        let mut result = ReachabilityDeletionCandidates::default();
+        let mut result = CleanupCandidates::default();
         for kind in candidates.values() {
             let counter = match kind {
                 CandidateKind::Data => &mut result.data,

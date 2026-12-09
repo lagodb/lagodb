@@ -6,7 +6,7 @@ use pgrx::prelude::TimestampWithTimeZone;
 use pgrx::{FromDatum, IntoDatum, pg_sys};
 
 use super::IcebergMetadata;
-use crate::managed_table::catalog::error::MetadataCatalogError;
+use super::error::MetadataCatalogError;
 use crate::managed_table::{ManagedResult, ManagedTableError};
 
 pub(super) const COLUMN_COUNT: usize = 5;

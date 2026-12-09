@@ -11,7 +11,7 @@ use crate::scan::batch::{
 
 /// Planned `(file_index, position)` key identifying a physical Iceberg row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct RowIdentity {
+pub(super) struct SampleRowPosition {
     pub(super) file_index: usize,
     pub(super) position: u64,
 }
@@ -164,8 +164,8 @@ impl ReturnedRows {
 
 impl ReturnedRow<'_> {
     #[inline]
-    pub(super) fn identity(&self) -> RowIdentity {
-        RowIdentity {
+    pub(super) fn identity(&self) -> SampleRowPosition {
+        SampleRowPosition {
             file_index: self.file_index,
             // SAFETY: `row` is within the batch, and Iceberg's row-number
             // producer supplies non-null, non-negative positions before

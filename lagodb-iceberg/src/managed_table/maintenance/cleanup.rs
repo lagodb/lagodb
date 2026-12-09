@@ -1,7 +1,7 @@
 //! Register deletion of files selected by Iceberg maintenance.
 //!
 //! Snapshot expiration follows Iceberg's table and branch/tag retention
-//! policies. The reachability planner excludes files still referenced by
+//! policies. The cleanup candidate planner excludes files still referenced by
 //! retained snapshots; metadata-log retention and age-gated orphan cleanup
 //! have their own candidate rules.
 //! See <https://iceberg.apache.org/spec/#snapshot-retention-policy>.
@@ -32,11 +32,11 @@ use crate::managed_table::ManagedResult;
 use crate::managed_table::storage::ManagedFileIoBackend;
 use crate::storage::PostCommitFileDeleteBatch;
 
+use super::IcebergMaintenanceReportExt;
 use super::error::IcebergVacuumError;
-use super::record_metric;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VacuumCleanupRegistration {
+pub(super) struct VacuumCleanupRegistration {
     objects: u64,
     local_pending_paths: u64,
     local_wal_batches: u64,
@@ -44,13 +44,13 @@ pub(crate) struct VacuumCleanupRegistration {
 }
 
 impl VacuumCleanupRegistration {
-    pub(crate) fn record(
+    pub(super) fn record(
         self,
         report: &mut TableMaintenanceReport,
     ) -> ManagedResult<()> {
-        record_metric(report, c"local_pending_paths", self.local_pending_paths)?;
-        record_metric(report, c"local_wal_batches", self.local_wal_batches)?;
-        record_metric(report, c"remote_queue_rows", self.remote_queue_rows)?;
+        report.record_metric(c"local_pending_paths", self.local_pending_paths)?;
+        report.record_metric(c"local_wal_batches", self.local_wal_batches)?;
+        report.record_metric(c"remote_queue_rows", self.remote_queue_rows)?;
         debug_assert_eq!(
             self.objects,
             self.local_pending_paths + self.remote_queue_rows
@@ -59,10 +59,10 @@ impl VacuumCleanupRegistration {
     }
 }
 
-pub(crate) struct VacuumCleanup;
+pub(super) struct VacuumCleanup;
 
 impl VacuumCleanup {
-    pub(crate) fn register(
+    pub(super) fn register(
         relid: pg_sys::Oid,
         file_io: &FileIO,
         candidates: HashSet<String>,

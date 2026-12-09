@@ -347,7 +347,7 @@ EXECUTE FUNCTION partitioned_ddl.inherit_new_table();
 CREATE TABLE partitioned_ddl.inherit_trigger_t (id integer, region text)
 PARTITION BY LIST (region) USING iceberg;
 ERROR:  cannot inherit from partitioned table "inherit_trigger_t"
-DETAIL:  while running utility hook 'iceberg table options' in post-success phase for T_CreateStmt
+DETAIL:  while running utility hook 'managed Iceberg CREATE TABLE' in post-success phase for T_CreateStmt
 -- An unpartitioned table can gain a child before it has metadata.
 CREATE TABLE partitioned_ddl.inherit_trigger_t (id integer, region text)
 USING iceberg;

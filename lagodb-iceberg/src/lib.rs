@@ -14,7 +14,7 @@ pub(crate) mod schema;
 mod storage;
 pub(crate) mod write;
 
-pub use managed_table::{IcebergTableAm, get_iceberg_am_routine_ptr};
+pub use managed_table::IcebergTableAm;
 
 pg_module_magic!();
 

@@ -1,11 +1,11 @@
 //! Database-command policy for managed Iceberg storage ownership.
 //!
 //! PostgreSQL database cloning copies catalog rows without transferring the
-//! Iceberg storage identity. Inventory uses local Iceberg directories, native
-//! files in object-backed tablespaces, and storage-less relations' shared
-//! dependencies. Database relocation ignores extension-owned
-//! subdirectories before recursively deleting the old default database
-//! directory. These two commands therefore require provider-level guards.
+//! Iceberg storage identity. Inventory inspects local Iceberg directories and
+//! native files in object-backed tablespaces. Database relocation ignores
+//! extension-owned subdirectories before recursively deleting the old default
+//! database directory. These two commands therefore require provider-level
+//! guards.
 //!
 //! CREATE DATABASE validation remains entirely PostgreSQL-owned. The utility
 //! hook only retains the live statement until PostgreSQL's database

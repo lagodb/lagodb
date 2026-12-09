@@ -9,7 +9,7 @@ use lagodb_arrow::ArrowColumnDecoder;
 use lagodb_core::prelude::*;
 
 use super::population::{AnalyzePlannedSample, AnalyzeReadPlan, ExpectedPositions};
-use super::returned::{ReturnedRows, RowIdentity};
+use super::returned::{ReturnedRows, SampleRowPosition};
 use crate::error::{IcebergError, IcebergResult};
 use crate::scan::batch::InterruptibleArrowBatches;
 
@@ -143,7 +143,7 @@ struct ExpectedCursor {
     files: Enumerate<vec::IntoIter<ExpectedPositions>>,
     file_index: usize,
     positions: ExpectedPositions,
-    head: Option<RowIdentity>,
+    head: Option<SampleRowPosition>,
     /// Observations of `head` not yet consumed.
     remaining: u64,
     ordinal: u32,
@@ -164,7 +164,7 @@ impl ExpectedCursor {
     }
 
     /// The next observation, unless the ticket ending at `ticket_end` is full.
-    fn peek_before(&self, ticket_end: u32) -> Option<RowIdentity> {
+    fn peek_before(&self, ticket_end: u32) -> Option<SampleRowPosition> {
         if self.ordinal < ticket_end {
             self.head
         } else {
@@ -191,7 +191,7 @@ impl ExpectedCursor {
     fn load_head(&mut self) {
         loop {
             if let Some(sampled) = self.positions.next() {
-                self.head = Some(RowIdentity {
+                self.head = Some(SampleRowPosition {
                     file_index: self.file_index,
                     position: sampled.position,
                 });
@@ -255,5 +255,15 @@ mod tests {
                 offset: 1,
             }
         );
+    }
+
+    #[test]
+    fn ticket_boundaries_partition_every_candidate_once() {
+        let boundaries = (1_u128..=7)
+            .map(|ticket| u64::try_from(ticket * 23 / 7).unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(boundaries.last(), Some(&23));
+        assert!(boundaries.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 }

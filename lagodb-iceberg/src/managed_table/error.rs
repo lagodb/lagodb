@@ -18,7 +18,7 @@ use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 use thiserror::Error;
 
-use super::catalog::error::MetadataCatalogError;
+use super::catalog::metadata_table::error::MetadataCatalogError;
 use super::maintenance::error::IcebergVacuumError;
 use crate::error::IcebergError;
 use crate::predicate::IcebergFilterError;

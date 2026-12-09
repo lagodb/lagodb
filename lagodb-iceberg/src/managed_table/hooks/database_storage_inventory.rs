@@ -9,7 +9,7 @@ use lagodb_core::wal::Checkpoint;
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
-use crate::managed_table::catalog::local_storage::LOCAL_TABLE_SUFFIX;
+use crate::managed_table::storage::LOCAL_TABLE_SUFFIX;
 
 /// Storage owned by managed tables in one PostgreSQL database.
 ///

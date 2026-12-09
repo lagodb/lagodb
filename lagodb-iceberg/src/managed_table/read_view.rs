@@ -9,9 +9,8 @@ use lagodb_core::handles::{RelationGuard, RelationHandle, SnapshotHandle};
 use pgrx::pg_sys;
 
 use crate::managed_table::ManagedResult;
-use crate::managed_table::catalog::bridge::IcebergTableId;
-use crate::managed_table::catalog::local_storage::LocalTableRoot;
-use crate::managed_table::storage::StorageContext;
+use crate::managed_table::catalog::identity::IcebergTableId;
+use crate::managed_table::storage::{LocalTableRoot, StorageContext};
 use crate::managed_table::transaction::{
     LoadedTableMetadata, LoadedTableRead, ManagedTransaction,
 };

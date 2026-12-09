@@ -371,10 +371,10 @@ FROM (
 
 ALTER TABLE iceberg_split_opts_test SET ("read.split.target-size" = 0);
 ERROR:  invalid table option: read.split.target-size must be greater than zero
-DETAIL:  while running utility hook 'iceberg alter table DDL guard' in pre phase for T_AlterTableStmt
+DETAIL:  while running utility hook 'managed Iceberg ALTER TABLE' in pre phase for T_AlterTableStmt
 ALTER TABLE iceberg_split_opts_test SET ("read.split.target-size");
 ERROR:  invalid table option
-DETAIL:  while running utility hook 'iceberg alter table DDL guard' in pre phase for T_AlterTableStmt
+DETAIL:  while running utility hook 'managed Iceberg ALTER TABLE' in pre phase for T_AlterTableStmt
 option 'read.split.target-size' requires a value
 ALTER TABLE iceberg_split_opts_test SET (other."read.split.target-size" = 1024);
 ERROR:  unrecognized parameter namespace "other"
@@ -501,7 +501,7 @@ NOTICE:  relation "ddl_copied" already exists, skipping
 -- A missing source keeps PostgreSQL's own message and SQLSTATE.
 CREATE TABLE ddl_missing_like (LIKE missing_like_source) USING iceberg;
 ERROR:  relation "missing_like_source" does not exist
-DETAIL:  while running utility hook 'iceberg table options' in pre phase for T_CreateStmt
+DETAIL:  while running utility hook 'managed Iceberg CREATE TABLE' in pre phase for T_CreateStmt
 \echo :LAST_ERROR_SQLSTATE
 42P01
 -- A skipped non-Iceberg CREATE has no newly-created OID or relation lock for
@@ -523,12 +523,12 @@ SELECT * FROM ONLY ddl_child_ok;
 -- Vector types expose element metadata but are not ordinary array codecs.
 CREATE TABLE ddl_int2vector (value int2vector) USING iceberg;
 ERROR:  column 'int2vector' data type is not supported
-DETAIL:  while running utility hook 'iceberg table options' in post-success phase for T_CreateStmt
+DETAIL:  while running utility hook 'managed Iceberg CREATE TABLE' in post-success phase for T_CreateStmt
 CREATE DOMAIN ddl_vector_domain AS oidvector;
 CREATE TYPE ddl_vector_record AS (entries ddl_vector_domain[]);
 ALTER TABLE ddl_copied ADD COLUMN vector ddl_vector_record;
 ERROR:  column 'oidvector' data type is not supported
-DETAIL:  while running utility hook 'iceberg alter table DDL guard' in post-success phase for T_AlterTableStmt
+DETAIL:  while running utility hook 'managed Iceberg ALTER TABLE' in post-success phase for T_AlterTableStmt
 DROP TYPE ddl_vector_record;
 DROP DOMAIN ddl_vector_domain;
 -- Reject a violated copied CHECK and unsupported DDL/type combinations.

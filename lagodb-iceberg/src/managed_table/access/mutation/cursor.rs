@@ -19,17 +19,17 @@ struct MutationBoundBatch {
 }
 
 /// Row-location-bearing cursor for a managed-table modification scan.
-pub(crate) struct ManagedMutationCursor {
+pub(super) struct ManagedMutationCursor {
     source: ArrowBatches,
     decoder: ArrowColumnDecoder,
     current: Option<MutationBoundBatch>,
     row_location_layout: Option<RowLocationLayout>,
     row_index: usize,
-    context: ModifyCursorContext,
+    context: MutationCursorContext,
 }
 
 impl ManagedMutationCursor {
-    pub(crate) fn new(
+    pub(super) fn new(
         batches: PositionedBatches,
         binding: ModifyScanBinding<IcebergModifyQueryState>,
         table_oid: pg_sys::Oid,
@@ -40,7 +40,7 @@ impl ManagedMutationCursor {
             current: None,
             row_location_layout: None,
             row_index: 0,
-            context: ModifyCursorContext {
+            context: MutationCursorContext {
                 binding,
                 table_oid,
                 last_file: None,
@@ -81,7 +81,7 @@ impl ManagedMutationCursor {
     /// Emit one modification row and encode its synthetic TID into the
     /// PostgreSQL `ctid` carried by the plan.
     #[inline]
-    pub(crate) fn next_into_slot(
+    pub(super) fn next_into_slot(
         &mut self,
         out: &mut SlotDatumWriter<'_>,
     ) -> AmResult<bool> {
@@ -123,7 +123,7 @@ impl ManagedMutationCursor {
     }
 }
 
-struct ModifyCursorContext {
+struct MutationCursorContext {
     binding: ModifyScanBinding<IcebergModifyQueryState>,
     table_oid: pg_sys::Oid,
     /// Adjacent batches from one `FileReadRequest` reuse the registry result
@@ -131,7 +131,7 @@ struct ModifyCursorContext {
     last_file: Option<(Box<str>, DataFileId)>,
 }
 
-impl ModifyCursorContext {
+impl MutationCursorContext {
     fn register_file(&mut self, path: &str) -> AmResult<DataFileId> {
         if let Some((cached_path, file_id)) = self.last_file.as_ref()
             && cached_path.as_ref() == path

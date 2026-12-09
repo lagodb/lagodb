@@ -9,7 +9,6 @@
 
 #[cfg(any(feature = "pg15", feature = "pg16"))]
 mod block_callback;
-mod block_domain;
 mod cursor;
 mod population;
 #[cfg(any(feature = "pg17", feature = "pg18"))]
@@ -19,7 +18,6 @@ mod sampling;
 
 #[cfg(any(feature = "pg15", feature = "pg16"))]
 pub(super) use block_callback::AnalyzeScanState;
-pub(super) use block_domain::AnalyzeBlockDomain;
 #[cfg(any(feature = "pg17", feature = "pg18"))]
 pub(super) use read_stream::AnalyzeScanState;
 
@@ -28,6 +26,7 @@ use lagodb_arrow::ArrowColumnDecoder;
 
 use self::cursor::AnalyzeBatchCursor;
 use self::population::AnalyzePopulation;
+use super::block_domain::RelationBlockDomain;
 use crate::error::{IcebergError, IcebergResult};
 use crate::managed_table::gucs::analyze_max_data_files;
 use crate::scan::AnalyzeScanInput;
@@ -52,7 +51,7 @@ impl AnalyzePreparation {
             decoder,
         } = input;
         let population = AnalyzePopulation::try_new(tasks)?;
-        let virtual_blocks = AnalyzeBlockDomain::blocks(storage_bytes);
+        let virtual_blocks = RelationBlockDomain::blocks(storage_bytes);
         // With zero blocks PostgreSQL samples nothing and records the
         // relation as empty, so a non-empty population must not proceed.
         if population.physical_rows != 0 && virtual_blocks == 0 {

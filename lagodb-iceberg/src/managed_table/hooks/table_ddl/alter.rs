@@ -13,18 +13,18 @@ use lagodb_core::options::{TableOptionAlterations, TableOptions};
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
+use super::alter_analysis::AlterTableIcebergOperations;
+use super::column_drop_guard::ControlledColumnDrops;
 use super::column_types::ManagedColumnTypes;
-use super::planning::{AlterTableIcebergOperations, parse_tree_column_name};
 use crate::managed_table::catalog::IcebergRelationExt;
-use crate::managed_table::catalog::schema_evolution::{
+use crate::managed_table::ddl::properties::ManagedTablePropertyUpdate;
+use crate::managed_table::ddl::schema_evolution::{
     ManagedSchemaEvolution, SchemaEvolutionUpdate,
 };
-use crate::managed_table::catalog::table_properties::ManagedTablePropertyUpdate;
-use crate::managed_table::hooks::column_drop_guard::ControlledColumnDrops;
 use crate::managed_table::options::{ICEBERG_TABLE_OPTIONS, ResolvedIcebergOptions};
 
-pub(super) struct IcebergAlterTableGuard;
-pub(super) struct IcebergRenameColumnHook;
+pub(super) struct AlterTableHook;
+pub(super) struct RenameColumnHook;
 
 /// Physical Iceberg relation bound directly to an already-open [`RelationHandle`].
 struct SchemaEvolutionHook<'borrow, 'relation>(&'borrow RelationHandle<'relation>);
@@ -97,9 +97,9 @@ impl<'borrow, 'relation> SchemaEvolutionHook<'borrow, 'relation> {
     }
 }
 
-impl UtilityHook for IcebergAlterTableGuard {
+impl UtilityHook for AlterTableHook {
     fn name(&self) -> &'static str {
-        "iceberg alter table DDL guard"
+        "managed Iceberg ALTER TABLE"
     }
 
     fn on_pre(&self, context: &mut UtilityNode) -> Result<(), UtilityHookError> {
@@ -214,14 +214,18 @@ impl UtilityHook for IcebergAlterTableGuard {
     }
 }
 
-impl IcebergRenameColumnHook {
+impl RenameColumnHook {
     fn update_from_stmt(
         stmt: &pg_sys::RenameStmt,
     ) -> Result<SchemaEvolutionUpdate, UtilityHookError> {
         // SAFETY: PostgreSQL's grammar guarantees non-null `subname` and
         // `newname` pointers whenever `renameType == OBJECT_COLUMN`.
-        let old_name = unsafe { parse_tree_column_name(stmt.subname) }?;
-        let new_name = unsafe { parse_tree_column_name(stmt.newname) }?;
+        let old_name = unsafe {
+            AlterTableIcebergOperations::parse_tree_column_name(stmt.subname)
+        }?;
+        let new_name = unsafe {
+            AlterTableIcebergOperations::parse_tree_column_name(stmt.newname)
+        }?;
 
         let mut update = SchemaEvolutionUpdate::new();
         update.rename_column(old_name, new_name);
@@ -239,7 +243,7 @@ impl IcebergRenameColumnHook {
     }
 }
 
-impl UtilityHook for IcebergRenameColumnHook {
+impl UtilityHook for RenameColumnHook {
     fn name(&self) -> &'static str {
         "iceberg rename column schema evolution"
     }

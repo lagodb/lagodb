@@ -14,8 +14,8 @@ use super::{
 };
 use crate::isolation::PgTransactionIsolation;
 use crate::managed_table::ManagedResult;
-use crate::managed_table::catalog::local_storage::LocalTableRoot;
 use crate::managed_table::catalog::metadata_table::IcebergMetadata;
+use crate::managed_table::storage::LocalTableRoot;
 
 impl ManagedTransaction {
     /// Current-definition entry point for planning and maintenance.
@@ -35,7 +35,7 @@ impl ManagedTransaction {
     /// Data visibility follows the executor snapshot within the current local
     /// storage generation. The read schema follows the current PG definition;
     /// neither definitions nor local TRUNCATE are frozen by the data snapshot.
-    pub(crate) fn table_metadata_at(
+    pub(in crate::managed_table) fn table_metadata_at(
         &self,
         relid: pg_sys::Oid,
         file_io: &FileIO,
@@ -149,7 +149,7 @@ impl ManagedTransaction {
     /// Registers the relation and replays staged schema/property updates onto
     /// the latest catalog metadata, without constructing a file delta that
     /// the replacement generation will discard.
-    pub(crate) fn begin_table_definition_change(
+    pub(in crate::managed_table) fn begin_table_definition_change(
         &self,
         relid: pg_sys::Oid,
         file_io: &FileIO,

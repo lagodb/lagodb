@@ -4,6 +4,7 @@
 //! iteration rebuilds its base table and all metadata/manifest state, so no
 //! attempt-scoped cache can survive a failed catalog CAS.
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use iceberg_lite::io::FileIO;
@@ -13,8 +14,9 @@ use lagodb_core::diag;
 use pgrx::pg_sys;
 
 use crate::error::IcebergError;
-use crate::managed_table::catalog::bridge::{IcebergTableId, StagedCatalog};
-use crate::managed_table::catalog::error::MetadataCatalogError;
+use crate::managed_table::catalog::adapter::StagedCatalog;
+use crate::managed_table::catalog::identity::IcebergTableId;
+use crate::managed_table::catalog::metadata_table::error::MetadataCatalogError;
 use crate::managed_table::catalog::metadata_table::{
     CasUpdate, IcebergMetadata, MaintenanceScheduleUpdate,
 };
@@ -247,6 +249,32 @@ impl<'a> TableCommitCoordinator<'a> {
 }
 
 impl ManagedTransaction {
+    /// Detach one table's immutable commit input before any metadata I/O.
+    fn commit_input(
+        &self,
+        relid: pg_sys::Oid,
+    ) -> ManagedResult<Option<TableCommitInput>> {
+        let inner = self.inner.borrow();
+        let Some(state) = inner.tables.get(&relid) else {
+            return Ok(None);
+        };
+        if state.transaction.actions.is_empty() {
+            return Ok(None);
+        }
+        if state.transaction.actions.is_dropped() {
+            return Ok(None);
+        }
+        let file_io = state.file_io.clone().ok_or(
+            IcebergError::InvariantViolated(
+                "managed table has staged Iceberg metadata changes without FileIO",
+            ),
+        )?;
+        Ok(Some(TableCommitInput {
+            actions: Rc::clone(&state.transaction.actions),
+            file_io,
+        }))
+    }
+
     /// Detach one immutable action snapshot at a time, then hand all I/O,
     /// optimistic retry, artifact and cleanup work to the table coordinator.
     pub(super) fn commit_all(&self) -> ManagedResult<bool> {

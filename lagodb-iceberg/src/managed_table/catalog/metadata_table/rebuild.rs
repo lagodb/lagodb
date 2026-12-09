@@ -4,10 +4,10 @@ use iceberg_lite::table::Table;
 use lagodb_core::catalog::{CatalogRelation, CatalogSnapshot, CatalogUpdateResult};
 use pgrx::pg_sys;
 
+use super::error::MetadataCatalogError;
 use super::row::{MetadataTupleUpdate, column};
 use super::{CatalogOp, CatalogResultExt, IcebergMetadata};
 use crate::error::IcebergError;
-use crate::managed_table::catalog::error::MetadataCatalogError;
 use crate::managed_table::gucs;
 use crate::managed_table::{ManagedResult, ManagedTableError};
 

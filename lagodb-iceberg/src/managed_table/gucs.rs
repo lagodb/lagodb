@@ -1,3 +1,5 @@
+//! Managed Iceberg access-method PostgreSQL GUC parameters.
+
 use std::time::Duration;
 
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
@@ -5,10 +7,19 @@ use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 /// Maximum number of retries for optimistic concurrency control (CAS) loops.
 static MAX_COMMIT_RETRIES: GucSetting<i32> = GucSetting::<i32>::new(100);
 
+/// Whether ordinary `VACUUM` compacts eligible data files.
 static VACUUM_COMPACT_DATA_FILES: GucSetting<bool> = GucSetting::<bool>::new(true);
+
+/// Minimum age in seconds before `VACUUM FULL` deletes orphan files.
 static VACUUM_ORPHAN_RETENTION_S: GucSetting<i32> = GucSetting::<i32>::new(259_200);
+
+/// Enable automatic background maintenance of managed Iceberg tables.
 static AUTO_MAINTENANCE_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+/// Delay in seconds before changed tables become eligible for automatic maintenance.
 static AUTO_MAINTENANCE_NAPTIME_S: GucSetting<i32> = GucSetting::<i32>::new(300);
+
+/// Maximum number of tables processed per automatic maintenance worker cycle.
 static AUTO_MAINTENANCE_MAX_TABLES: GucSetting<i32> = GucSetting::<i32>::new(32);
 
 /// Maximum number of Iceberg data files opened by one bounded ANALYZE sample.

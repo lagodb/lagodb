@@ -25,7 +25,7 @@ use crate::error::IcebergError;
 use crate::managed_table::ManagedResult;
 
 use super::error::IcebergVacuumError;
-use super::types::RewriteGroup;
+use super::rewrite_planner::RewriteGroup;
 
 type VacuumDataWriter = DataFileWriter<
     ParquetWriterBuilder,
@@ -33,10 +33,10 @@ type VacuumDataWriter = DataFileWriter<
     DefaultFileNameGenerator,
 >;
 
-pub(crate) struct RewriteGroupWriter;
+pub(super) struct RewriteGroupWriter;
 
 impl RewriteGroupWriter {
-    pub(crate) fn rewrite(
+    pub(super) fn rewrite(
         table: &Table,
         group: &RewriteGroup,
         writer_properties: &WriterProperties,

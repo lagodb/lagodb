@@ -1,5 +1,6 @@
 //! CREATE TABLE and CREATE TABLE AS / CREATE MATERIALIZED VIEW DDL hooks.
 
+use std::ffi::{CStr, c_char};
 use std::ptr;
 
 use lagodb_core::catalog::{CatalogSnapshot, RelationCatalogEntry};
@@ -15,18 +16,78 @@ use pgrx::prelude::PgSqlErrorCode;
 
 use super::PartitionedInheritance;
 use super::column_types::ManagedColumnTypes;
-use super::planning::IcebergStmtProbe;
 use crate::create_command::CreateCommandStack;
 use crate::managed_table::catalog::IcebergAccessMethod;
-use crate::managed_table::catalog::table_creation::ManagedTableCreation;
+use crate::managed_table::ddl::create::ManagedTableCreation;
 use crate::managed_table::options::ICEBERG_TABLE_OPTIONS;
 
-pub(super) struct IcebergTableHook;
-pub(super) struct IcebergCreateTableAsGuard;
+pub(super) struct CreateTableHook;
+pub(super) struct CreateTableAsGuard;
 
-impl UtilityHook for IcebergTableHook {
+/// Parse-tree probes that decide whether a `CREATE` statement targets the
+/// Iceberg AM. These live in the hook layer because they depend on PostgreSQL
+/// parse-tree types; the catalog layer only owns the AM identity itself.
+struct IcebergStmtProbe;
+
+impl IcebergStmtProbe {
+    /// True iff the cluster-default `default_table_access_method` is Iceberg.
+    fn default_is_iceberg() -> bool {
+        // SAFETY: PostgreSQL's boot value keeps `default_table_access_method`
+        // set to a valid NUL-terminated C string for the backend's lifetime.
+        IcebergAccessMethod::matches_name(unsafe {
+            CStr::from_ptr(pg_sys::default_table_access_method)
+        })
+    }
+
+    /// True iff the user-supplied AM pointer (or the cluster default, if the
+    /// pointer is null) names the Iceberg AM and that AM is installed. Without
+    /// it, PostgreSQL reports the missing access method itself.
+    ///
+    /// # Safety
+    ///
+    /// If `am` is non-null it must point to a NUL-terminated C string owned by
+    /// the current parse-tree context.
+    unsafe fn explicit_or_default_is_iceberg(am: *const c_char) -> bool {
+        let names_iceberg = if am.is_null() {
+            Self::default_is_iceberg()
+        } else {
+            IcebergAccessMethod::matches_name(unsafe { CStr::from_ptr(am) })
+        };
+        names_iceberg && IcebergAccessMethod::oid().is_some()
+    }
+
+    fn create_stmt_may_use_iceberg(stmt: &pg_sys::CreateStmt) -> bool {
+        // A declarative partition is never managed: core's provider hierarchy
+        // guard rejects an Iceberg child from pg_inherits. PG17 lets a child
+        // inherit its parent's AM, so neither the statement nor the default
+        // identifies it.
+        if !stmt.partbound.is_null() {
+            return false;
+        }
+
+        // PostgreSQL applies the default AM only to relations with storage, so
+        // a root without USING stays native. pg_restore relies on this: it
+        // leaves the previous table's default in place for a partitioned root.
+        if !stmt.partspec.is_null() && stmt.accessMethod.is_null() {
+            return false;
+        }
+
+        // SAFETY: `stmt.accessMethod` is owned by the same parse-tree node we
+        // were handed by the utility hook.
+        unsafe { Self::explicit_or_default_is_iceberg(stmt.accessMethod) }
+    }
+
+    fn create_table_as_stmt_uses_iceberg(stmt: &pg_sys::CreateTableAsStmt) -> bool {
+        // SAFETY: PostgreSQL's grammar always populates `CreateTableAsStmt.into`,
+        // and `into.accessMethod` is owned by the same parse-tree node.
+        let into = unsafe { &*stmt.into };
+        unsafe { Self::explicit_or_default_is_iceberg(into.accessMethod) }
+    }
+}
+
+impl UtilityHook for CreateTableHook {
     fn name(&self) -> &'static str {
-        "iceberg table options"
+        "managed Iceberg CREATE TABLE"
     }
 
     fn on_pre(&self, context: &mut UtilityNode) -> Result<(), UtilityHookError> {
@@ -92,7 +153,7 @@ impl UtilityHook for IcebergTableHook {
     }
 }
 
-impl ObjectAccessHook for IcebergTableHook {
+impl ObjectAccessHook for CreateTableHook {
     fn filter(&self) -> ObjectAccessFilter {
         ObjectAccessFilter::new(OBJECT_ACCESS_POST_CREATE)
             .for_class(pg_sys::RelationRelationId)
@@ -131,7 +192,7 @@ impl ObjectAccessHook for IcebergTableHook {
     }
 }
 
-impl UtilityHook for IcebergCreateTableAsGuard {
+impl UtilityHook for CreateTableAsGuard {
     fn name(&self) -> &'static str {
         "iceberg create table as guard"
     }

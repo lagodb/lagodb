@@ -14,25 +14,31 @@
 //! ANALYZE has its own state after the shared statement metadata and decoder
 //! have been captured. Managed mutation cursors and task ownership live in the
 //! sibling `mutation` module and are shared with the CustomScan adapter; the
-//! native SeqScan mutation target is constructed by [`PreparedModifySeqScan`].
-
-mod mutation;
+//! native SeqScan mutation target lives in `customscan::modify` and constructs
+//! this session through [`IcebergScan::for_mutation`].
 
 use lagodb_core::prelude::*;
 use pgrx::{PgSqlErrorCode, pg_sys};
 
+use super::IcebergTableAm;
 use super::analyze::{AnalyzePreparation, AnalyzeScanState};
-use crate::managed_table::{IcebergTableAm, ManagedTableReadView};
+use super::mutation::ManagedMutationScan;
+use crate::managed_table::ManagedTableReadView;
 use crate::scan::{PreparedScan, ScanPredicates, SlotCursor};
 use crate::schema::{IcebergTableKind, RelationLayout};
-
-use super::mutation::ManagedMutationScan;
-
-pub(crate) use mutation::PreparedModifySeqScan;
 
 /// PostgreSQL-facing scan session for the Iceberg table AM.
 pub struct IcebergScan {
     state: TableAmScanState,
+}
+
+impl IcebergScan {
+    /// Wrap a bound managed mutation traversal as a PostgreSQL TableAM scan session.
+    pub(in crate::managed_table) fn for_mutation(scan: ManagedMutationScan) -> Self {
+        Self {
+            state: TableAmScanState::Mutation(scan),
+        }
+    }
 }
 
 struct RegularScanState {

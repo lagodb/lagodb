@@ -5,11 +5,11 @@ use lagodb_core::catalog::{
 };
 use pgrx::pg_sys;
 
+use super::error::MetadataCatalogError;
 use super::row::{MetadataTupleReader, MetadataTupleUpdate, column};
 use super::{CatalogOp, CatalogResultExt, IcebergMetadata};
 use crate::error::IcebergError;
 use crate::managed_table::ManagedResult;
-use crate::managed_table::catalog::error::MetadataCatalogError;
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub(in crate::managed_table) enum MaintenanceScheduleUpdate {

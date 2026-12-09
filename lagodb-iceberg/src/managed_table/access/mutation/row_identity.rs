@@ -63,8 +63,7 @@ impl<'a> IcebergFileSource<'a> {
 /// registries; file paths and file-ID namespaces never live at query scope.
 #[derive(Debug, Default)]
 pub struct IcebergModifyQueryState {
-    pub(in crate::managed_table::access) relations:
-        HashMap<pg_sys::Oid, RelationMutationRegistry>,
+    relations: HashMap<pg_sys::Oid, RelationMutationRegistry>,
 }
 
 impl IcebergModifyQueryState {
@@ -108,5 +107,56 @@ impl AmModifyQueryState for IcebergModifyQueryState {
         position: &Self::ScanIdentity<'_>,
     ) -> AmResult<ItemPointer> {
         Ok(ItemPointer::from(SyntheticTid::encode(source, *position)?))
+    }
+}
+
+#[cfg(feature = "pg_test")]
+mod pg_test {
+    #[pgrx::pg_schema]
+    mod tests {
+        use lagodb_core::prelude::*;
+        use pgrx::pg_sys;
+
+        use super::super::{IcebergFileSource, IcebergModifyQueryState};
+        use crate::write::RelationMutationRegistry;
+
+        #[pgrx::pg_test(schema = "tests")]
+        fn independent_query_states_share_transaction_file_ids_despite_scan_order() {
+            let registry = RelationMutationRegistry::default();
+            let mut first_query = IcebergModifyQueryState::default();
+            let mut second_query = IcebergModifyQueryState::default();
+            let relation_oid: pg_sys::Oid = 41.into();
+            first_query.relations.insert(relation_oid, registry.clone());
+            second_query.relations.insert(relation_oid, registry);
+
+            let first_a = first_query
+                .register_scan_identity_source(
+                    relation_oid,
+                    &IcebergFileSource::new("data/a.parquet"),
+                )
+                .unwrap();
+            let first_b = first_query
+                .register_scan_identity_source(
+                    relation_oid,
+                    &IcebergFileSource::new("data/b.parquet"),
+                )
+                .unwrap();
+            let second_b = second_query
+                .register_scan_identity_source(
+                    relation_oid,
+                    &IcebergFileSource::new("data/b.parquet"),
+                )
+                .unwrap();
+            let second_a = second_query
+                .register_scan_identity_source(
+                    relation_oid,
+                    &IcebergFileSource::new("data/a.parquet"),
+                )
+                .unwrap();
+
+            assert_eq!(first_a, second_a);
+            assert_eq!(first_b, second_b);
+            assert_ne!(first_a, first_b);
+        }
     }
 }

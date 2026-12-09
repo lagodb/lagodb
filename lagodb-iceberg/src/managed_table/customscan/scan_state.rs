@@ -28,7 +28,7 @@ use super::execution::{PostgresParallelScan, SerialScan};
 use super::projection::ProjectionResolver;
 
 /// Per-scan runtime state inside the framework wrapper.
-pub(crate) struct CustomScanState {
+pub(super) struct CustomScanState {
     execution: ScanExecutionState,
 }
 

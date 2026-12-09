@@ -12,7 +12,7 @@ use lagodb_core::handles::RelationGuard;
 use lagodb_core::hooks::{HookError, UtilityHookError};
 use pgrx::{PgSqlErrorCode, pg_sys};
 
-use super::column_types::ManagedColumnTypes;
+use crate::managed_table::ddl::definition::type_mapping::ManagedTypeMapping;
 
 pub(super) struct ManagedColumnSources;
 
@@ -89,7 +89,7 @@ impl ColumnSource {
             .iter()
             .filter(|attr| !attr.attisdropped)
             .any(|attr| {
-                ManagedColumnTypes::needs_rewrite(PgType::new(
+                ManagedTypeMapping::needs_double_rewrite(PgType::new(
                     attr.atttypid,
                     attr.atttypmod,
                 ))
@@ -157,7 +157,7 @@ impl ColumnSource {
             }
         }
         for attr in self.attributes().iter().filter(|attr| !attr.attisdropped) {
-            if ManagedColumnTypes::needs_rewrite(PgType::new(
+            if ManagedTypeMapping::needs_double_rewrite(PgType::new(
                 attr.atttypid,
                 attr.atttypmod,
             )) {

@@ -1,4 +1,4 @@
-use crate::managed_table::IcebergTableAm;
+use super::IcebergTableAm;
 use lagodb_core::prelude::*;
 
 pub struct IcebergIndexFetch;

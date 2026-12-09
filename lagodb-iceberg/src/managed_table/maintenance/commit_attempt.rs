@@ -16,14 +16,14 @@ use pgrx::pg_sys;
 use crate::error::IcebergError;
 use crate::managed_table::ManagedResult;
 
+use super::IcebergMaintenanceReportExt;
+use super::cleanup::VacuumCleanup;
 use super::error::IcebergVacuumError;
-use super::{
-    IcebergReachabilityPlanner, PreparedVacuum, ReachabilityDeletionCandidates,
-    VacuumCleanup, record_metric,
-};
+use super::reachability::{CleanupCandidatePlanner, CleanupCandidates};
+use super::staged::PreparedVacuum;
 
 /// Assessment of one VACUUM attempt, completed once the catalog accepts it.
-pub(crate) struct VacuumAttemptResult<'v> {
+pub(in crate::managed_table) struct VacuumAttemptResult<'v> {
     vacuum: &'v PreparedVacuum,
     report: TableMaintenanceReport,
     cleanup_candidates: HashSet<String>,
@@ -31,7 +31,7 @@ pub(crate) struct VacuumAttemptResult<'v> {
 
 impl VacuumAttemptResult<'_> {
     /// Register the attempt's cleanup candidates and report its success.
-    pub(crate) fn complete(
+    pub(in crate::managed_table) fn complete(
         self,
         relid: pg_sys::Oid,
         file_io: &FileIO,
@@ -50,8 +50,7 @@ impl VacuumAttemptResult<'_> {
             })?;
         VacuumCleanup::register(relid, file_io, cleanup_candidates)?
             .record(&mut report)?;
-        record_metric(
-            &mut report,
+        report.record_metric(
             c"commit_ms",
             u64::try_from(commit_started.elapsed().as_millis()).map_err(|_| {
                 IcebergVacuumError::resource_limit(
@@ -66,7 +65,7 @@ impl VacuumAttemptResult<'_> {
 
 /// `'v` borrows the prepared VACUUM, which outlives every attempt; `'a`
 /// borrows attempt-local catalog state.
-pub(crate) struct VacuumCommitAttempt<'v, 'a> {
+pub(in crate::managed_table) struct VacuumCommitAttempt<'v, 'a> {
     vacuum: &'v PreparedVacuum,
     base_table: &'a Table,
     latest_metadata_location: &'a str,
@@ -74,7 +73,7 @@ pub(crate) struct VacuumCommitAttempt<'v, 'a> {
 }
 
 impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
-    pub(crate) fn new(
+    pub(in crate::managed_table) fn new(
         vacuum: &'v PreparedVacuum,
         base_table: &'a Table,
         latest_metadata_location: &'a str,
@@ -88,7 +87,7 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
         }
     }
 
-    pub(crate) fn apply_actions(
+    pub(in crate::managed_table) fn apply_actions(
         &self,
         mut transaction: Transaction,
     ) -> ManagedResult<Transaction> {
@@ -129,7 +128,7 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
         Ok(transaction)
     }
 
-    pub(crate) fn finish(
+    pub(in crate::managed_table) fn finish(
         &self,
         updated_table: &Table,
     ) -> ManagedResult<VacuumAttemptResult<'v>> {
@@ -149,7 +148,7 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
         self.record_snapshot_report(updated_table, &mut report)?;
         report.cas_retries = u64::from(self.retry_count);
         let validation_conflicts = report.cas_retries;
-        record_metric(&mut report, c"validation_conflicts", validation_conflicts)?;
+        report.record_metric(c"validation_conflicts", validation_conflicts)?;
 
         let cleanup_started = Instant::now();
         let orphan_cutoff = self
@@ -160,14 +159,14 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
             != self.latest_metadata_location
             || orphan_cutoff.is_some()
         {
-            IcebergReachabilityPlanner::default().cleanup_candidates(
+            CleanupCandidatePlanner::default().cleanup_candidates(
                 self.base_table,
                 updated_table,
                 orphan_cutoff,
                 &self.vacuum.owned_table_root,
             )?
         } else {
-            (ReachabilityDeletionCandidates::default(), HashSet::new())
+            (CleanupCandidates::default(), HashSet::new())
         };
         self.record_cleanup_report(
             &mut report,
@@ -221,8 +220,7 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
                 updated_table.metadata().snapshot_reference(name).is_none()
             })
             .count();
-        record_metric(
-            report,
+        report.record_metric(
             c"expired_refs",
             u64::try_from(expired_refs).map_err(|_| {
                 IcebergVacuumError::resource_limit(
@@ -268,12 +266,11 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
     fn record_cleanup_report(
         &self,
         report: &mut TableMaintenanceReport,
-        expiration: &ReachabilityDeletionCandidates,
+        expiration: &CleanupCandidates,
         orphan_count: Option<usize>,
         started: Instant,
     ) -> ManagedResult<()> {
-        record_metric(
-            report,
+        report.record_metric(
             c"expiration_unreachable_objects",
             u64::try_from(expiration.paths.len()).map_err(|_| {
                 IcebergVacuumError::resource_limit(
@@ -289,11 +286,10 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
             (c"unreachable_statistics", expiration.statistics),
             (c"unreachable_metadata_files", expiration.metadata),
         ] {
-            record_metric(report, name, value)?;
+            report.record_metric(name, value)?;
         }
         if let Some(orphan_count) = orphan_count {
-            record_metric(
-                report,
+            report.record_metric(
                 c"orphan_candidates",
                 u64::try_from(orphan_count).map_err(|_| {
                     IcebergVacuumError::resource_limit(
@@ -302,9 +298,8 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
                 })?,
             )?;
         }
-        record_metric(
-            report,
-            c"cleanup_planning_ms",
+        report.record_metric(
+            c"cleanup_candidate_planning_ms",
             u64::try_from(started.elapsed().as_millis()).map_err(|_| {
                 IcebergVacuumError::resource_limit(
                     "cleanup planning duration does not fit u64 milliseconds",

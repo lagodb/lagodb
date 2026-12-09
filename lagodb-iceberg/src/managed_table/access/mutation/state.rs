@@ -7,8 +7,8 @@ use lagodb_core::prelude::*;
 use lagodb_core::transaction::current_nest_level;
 use pgrx::pg_sys;
 
-use super::plan::{ModifyCommand, ValidationPlan};
 use super::row_identity::{IcebergModifyQueryState, IcebergModifyScanContext};
+use super::validation::{ModifyCommand, PreparedMutationValidation};
 use crate::config::mutation_buffer_flush_bytes;
 use crate::error::IcebergError;
 use crate::isolation::PgTransactionIsolation;
@@ -27,13 +27,13 @@ use crate::write::{
 /// Constructed eagerly: storage context, schemas, and writer are all wired up
 /// by the time this struct exists. `MutationSession` owns the active sinks and
 /// unpublished-write guard directly without per-row `Option` checks and
-/// finalizes them once, while `ValidationPlan` retains the command/dependency
-/// decisions needed after writers finish.
+/// finalizes them once, while `PreparedMutationValidation` retains the
+/// command/dependency decisions needed after writers finish.
 pub struct IcebergModifyState {
     rel_oid: pg_sys::Oid,
     command_id: pg_sys::CommandId,
     file_io: FileIO,
-    validation: ValidationPlan,
+    validation: PreparedMutationValidation,
     session: MutationSession,
 }
 
@@ -203,7 +203,7 @@ impl IcebergModifyState {
             )
             .into());
         }
-        let validation = ValidationPlan::new(
+        let validation = PreparedMutationValidation::new(
             command,
             loaded.metadata.table_properties(),
             transaction_isolation,

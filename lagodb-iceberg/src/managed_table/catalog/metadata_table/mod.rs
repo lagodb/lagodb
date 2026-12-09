@@ -16,6 +16,7 @@
 //! that sets the spec writes the projection, and metadata-pointer CAS updates
 //! preserve it.
 
+pub(in crate::managed_table) mod error;
 mod maintenance;
 mod rebuild;
 mod row;
@@ -35,10 +36,10 @@ use crate::error::IcebergError;
 use crate::managed_table::constants::ICEBERG_SCHEMA;
 use crate::managed_table::{ManagedResult, ManagedTableError};
 
+use self::error::{MetadataCatalogError, MetadataCatalogOperation as CatalogOp};
 use self::row::{
     MetadataTupleBuilder, MetadataTupleReader, MetadataTupleUpdate, column,
 };
-use super::error::{MetadataCatalogError, MetadataCatalogOperation as CatalogOp};
 
 pub(in crate::managed_table) use self::maintenance::{
     MaintenanceCandidate, MaintenanceCompletionToken, MaintenanceScheduleUpdate,
@@ -50,7 +51,7 @@ const ICEBERG_METADATA_MAINTENANCE_DUE_IDX: &CStr =
     c"iceberg_metadata_maintenance_due_idx";
 
 /// Single adaptation seam from `PgError` to [`MetadataCatalogError::Operation`].
-pub(super) trait CatalogResultExt<T> {
+trait CatalogResultExt<T> {
     fn map_catalog_err(self, op: CatalogOp) -> ManagedResult<T>;
 }
 
@@ -117,20 +118,20 @@ impl IcebergMetadata {
         })
     }
 
-    pub(super) fn table_oid() -> ManagedResult<pg_sys::Oid> {
+    fn table_oid() -> ManagedResult<pg_sys::Oid> {
         iceberg_relation_oid(ICEBERG_METADATA_TABLE)
     }
 
-    pub(super) fn pkey_oid() -> ManagedResult<pg_sys::Oid> {
+    fn pkey_oid() -> ManagedResult<pg_sys::Oid> {
         iceberg_relation_oid(ICEBERG_METADATA_PKEY)
     }
 
-    pub(super) fn maintenance_due_index_oid() -> ManagedResult<pg_sys::Oid> {
+    fn maintenance_due_index_oid() -> ManagedResult<pg_sys::Oid> {
         iceberg_relation_oid(ICEBERG_METADATA_MAINTENANCE_DUE_IDX)
     }
 
     /// Execute `f` while holding a primary-key scan over `relid` open.
-    pub(super) fn with_relid_tuple<'s, T>(
+    fn with_relid_tuple<'s, T>(
         catalog: &'s CatalogRelation,
         relid: pg_sys::Oid,
         snapshot: CatalogSnapshot<'s>,

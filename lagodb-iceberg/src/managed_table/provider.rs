@@ -1,53 +1,25 @@
-//! PostgreSQL TableAM registration and Iceberg table-provider assembly.
+//! Top-level Iceberg table-provider descriptor assembly.
 
 use std::ffi::CStr;
 
+use lagodb_core::handles::RelationHandle;
 use lagodb_core::hooks::HookError;
-use lagodb_core::prelude::*;
 use lagodb_core::runtime_api::TableCopyCallbacks;
 use lagodb_core::table_maintenance::{
     TableMaintenanceError, TableMaintenanceReport, TableMaintenanceRequest,
     TableMaintenanceStats,
 };
 use lagodb_core::table_provider::LagodbTableProvider;
-use pgrx::prelude::*;
+use pgrx::pg_sys;
 
-use super::access::index::IcebergIndexFetch;
-use super::access::mutation::{IcebergModifyQueryState, IcebergModifyState};
-use super::access::scan::IcebergScan;
+use super::access::IcebergTableAm;
 use super::catalog::IcebergAccessMethod;
 use super::constants::ICEBERG_AM_NAME;
 use super::hooks::table_ddl::PartitionedInheritance;
 use super::maintenance::IcebergTableMaintenance;
 
-/// Get the cached Iceberg `TableAmRoutine` pointer.
-#[inline]
-pub fn get_iceberg_am_routine_ptr() -> *const pg_sys::TableAmRoutine {
-    let routine = IcebergTableAm::cached_am_routine();
-    &*routine as *const pg_sys::TableAmRoutine
-}
-
-#[pg_table_am(
-    version = "0.1.0",
-    author = "robertmu",
-    website = "https://github.com/lagodb/lagodb"
-)]
-pub struct IcebergTableAm;
-
 /// Runtime descriptor owner for all Iceberg table-provider facets.
 pub(crate) struct IcebergTableProvider;
-
-impl TableAccessMethod for IcebergTableAm {
-    type ScanSession = IcebergScan;
-    type IndexFetchSession = IcebergIndexFetch;
-    type ModifyQueryState = IcebergModifyQueryState;
-    type ModifyState = IcebergModifyState;
-    type CopySession = IcebergModifyState;
-
-    fn access_method_oid() -> Option<pg_sys::Oid> {
-        IcebergAccessMethod::oid()
-    }
-}
 
 impl LagodbTableProvider for IcebergTableProvider {
     fn copy_callbacks() -> Option<&'static TableCopyCallbacks> {
@@ -56,7 +28,7 @@ impl LagodbTableProvider for IcebergTableProvider {
         Some(&CALLBACKS)
     }
 
-    const NAME: &'static CStr = c"iceberg";
+    const NAME: &'static CStr = ICEBERG_AM_NAME;
     const EXTENSION_NAME: &'static CStr = c"lagodb_iceberg";
     const LIBRARY_NAME: &'static CStr = c"lagodb_iceberg";
     const ACCESS_METHOD_NAME: &'static CStr = ICEBERG_AM_NAME;

@@ -348,14 +348,4 @@ mod tests {
                     .all(|position| position.multiplicity == 1)
         }));
     }
-
-    #[test]
-    fn ticket_boundaries_partition_every_candidate_once() {
-        let boundaries = (1_u128..=7)
-            .map(|ticket| u64::try_from(ticket * 23 / 7).unwrap())
-            .collect::<Vec<_>>();
-
-        assert_eq!(boundaries.last(), Some(&23));
-        assert!(boundaries.windows(2).all(|pair| pair[0] <= pair[1]));
-    }
 }

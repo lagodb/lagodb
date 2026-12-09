@@ -8,7 +8,8 @@ use lagodb_core::hooks::{HookError, UtilityHookError};
 use pgrx::{PgSqlErrorCode, PgTryBuilder, notice, pg_sys};
 
 use super::column_sources::ManagedColumnSources;
-use crate::managed_table::catalog::numeric_type::ManagedNumeric;
+use crate::managed_table::ddl::definition::numeric_type::ManagedNumeric;
+use crate::managed_table::ddl::definition::type_mapping::ManagedTypeMapping;
 
 pub(super) struct ManagedColumnTypes;
 
@@ -166,7 +167,7 @@ impl ManagedColumnTypes {
         // the column. Reject such rewrites even for constraint-free domains:
         // copying constraints cannot preserve identity or ALTER DOMAIN behavior.
         if ty.oid != base.oid {
-            if Self::needs_rewrite(base) {
+            if ManagedTypeMapping::needs_double_rewrite(base) {
                 return Err(HookError::with_code(
                     PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
                     "domain contains numeric outside Iceberg decimal capacity; explicitly declare a domain with compatible numeric typmods or double precision members, or use a non-domain column type",
@@ -189,31 +190,12 @@ impl ManagedColumnTypes {
                 })
             });
         }
-        if base.is_composite() && Self::needs_rewrite(base) {
+        if base.is_composite() && ManagedTypeMapping::needs_double_rewrite(base) {
             return Err(HookError::with_code(
                 PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
                 "composite contains numeric outside Iceberg decimal capacity; explicitly create a composite type with compatible numeric typmods or double precision members",
             ));
         }
         Ok(None)
-    }
-
-    /// Whether any numeric leaf needs a different SQL representation. Used for
-    /// composite admission and before copying or inheriting a declaration.
-    pub(super) fn needs_rewrite(ty: PgType) -> bool {
-        let base = ty.base();
-        if base.oid == pg_sys::NUMERICOID {
-            return ManagedNumeric::new(base.typmod).uses_double();
-        }
-        if let Some(element) = base.element() {
-            return Self::needs_rewrite(element);
-        }
-        if base.is_composite() {
-            return base
-                .composite_fields()
-                .iter()
-                .any(|field| Self::needs_rewrite(field.pg_type));
-        }
-        false
     }
 }
