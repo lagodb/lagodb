@@ -4,17 +4,17 @@ use pgrx::prelude::*;
 mod config;
 mod create_command;
 pub mod error;
-pub mod foreign_table;
+pub mod foreign;
 pub(crate) mod isolation;
-mod managed_table;
+mod managed;
+mod offload;
 pub(crate) mod predicate;
-mod query_offload;
 pub(crate) mod scan;
 pub(crate) mod schema;
 mod storage;
 pub(crate) mod write;
 
-pub use managed_table::IcebergTableAm;
+pub use managed::IcebergTableAm;
 
 pg_module_magic!();
 
@@ -26,19 +26,19 @@ extern "C-unwind" fn _PG_init() {
     // Preserve the established initialization order: the REST TLS provider is
     // ready before any extension hooks, AM configuration/hooks precede the FDW
     // utility hook, and executor/table-provider facets are registered last.
-    foreign_table::initialize_crypto_provider();
+    foreign::initialize_crypto_provider();
     config::init();
     // Iceberg foreign-table writes request the original COPY CID. Register
     // their command lifecycle before hooks are published; AM drivers own
     // their sessions and pass the executor CID explicitly.
     fdw::register_copy_command_lifecycle();
-    managed_table::initialize_configuration_and_hooks();
-    foreign_table::register();
+    managed::initialize_configuration_and_hooks();
+    foreign::register();
     // Stage both PostgreSQL scan adapters and the shared query-offload facet
     // before table-provider registration atomically publishes this provider DSO.
-    managed_table::register_scan_provider();
-    query_offload::register();
-    managed_table::register_table_provider();
+    managed::register_scan_provider();
+    offload::register();
+    managed::register_table_provider();
 }
 
 #[cfg(test)]

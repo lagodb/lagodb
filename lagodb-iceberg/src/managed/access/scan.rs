@@ -1,0 +1,278 @@
+//! PostgreSQL TableAM scan lifecycle for Iceberg tables.
+//!
+//! Regular scans keep two lifecycle layers:
+//!
+//! - [`PreparedScan`] owns the statement snapshot, projection, predicates,
+//!   decoder, and scan task cache. `scan_begin` captures metadata while the
+//!   PG snapshot is borrowed and opens the first cursor. The prepared read is
+//!   preserved across `scan_rescan`, so the visible snapshot is frozen for the
+//!   scan's duration. This matches the Read Committed contract: every
+//!   `scan_rescan` comes from the same statement that issued `scan_begin`.
+//! - [`SlotCursor`] owns one traversal over the planned tasks;
+//!   `scan_rescan` rebuilds only this traversal from the prepared read.
+//!
+//! ANALYZE has its own state after the shared statement metadata and decoder
+//! have been captured. Managed mutation cursors and task ownership live in the
+//! sibling `mutation` module and are shared with the CustomScan adapter; the
+//! native SeqScan mutation target lives in `customscan::modify` and constructs
+//! this session through [`IcebergScan::for_mutation`].
+
+use lagodb_core::prelude::*;
+use pgrx::{PgSqlErrorCode, pg_sys};
+
+use super::IcebergTableAm;
+use super::analyze::{AnalyzePreparation, AnalyzeScanState};
+use super::mutation::ManagedMutationScan;
+use crate::managed::ManagedTableReadView;
+use crate::scan::{PreparedScan, ScanPredicates, SlotCursor};
+use crate::schema::{IcebergTableKind, RelationLayout};
+
+/// PostgreSQL-facing scan session for the Iceberg table AM.
+pub struct IcebergScan {
+    state: TableAmScanState,
+}
+
+impl IcebergScan {
+    /// Wrap a bound managed mutation traversal as a PostgreSQL TableAM scan session.
+    pub(in crate::managed) fn for_mutation(scan: ManagedMutationScan) -> Self {
+        Self {
+            state: TableAmScanState::Mutation(scan),
+        }
+    }
+}
+
+struct RegularScanState {
+    prepared: PreparedScan,
+    cursor: SlotCursor,
+}
+
+impl RegularScanState {
+    fn begin(
+        relation: &RelationHandle,
+        layout: &RelationLayout,
+        snapshot: &SnapshotHandle,
+        _keys: &OwnedScanKeys,
+    ) -> AmResult<Self> {
+        // Bind while the callback borrows PG's registered snapshot. Retain
+        // only owned Iceberg state; no SnapshotHandle escapes this callback.
+        let snapshot =
+            ManagedTableReadView::for_relation_snapshot(relation, snapshot)?
+                .into_read_snapshot()?;
+        let mut prepared = PreparedScan::full(
+            IcebergTableKind::Managed,
+            snapshot,
+            ScanPredicates::unfiltered(),
+            layout,
+        )?;
+        let cursor = prepared.open_cursor()?;
+        Ok(Self { prepared, cursor })
+    }
+
+    fn rescan(&mut self, _keys: &OwnedScanKeys) -> AmResult<()> {
+        // Iceberg advertises no scan-key path. PostgreSQL remains responsible
+        // for SeqScan qualification, so rescan only reopens the traversal over
+        // the unchanged prepared read.
+        self.cursor = self.prepared.open_cursor()?;
+        Ok(())
+    }
+
+    fn next_into_slot(
+        &mut self,
+        direction: ScanDirection,
+        out: &mut SlotDatumWriter<'_>,
+    ) -> AmResult<bool> {
+        // ExecSupportsBackwardScan treats every SeqScan as backward-capable,
+        // so PostgreSQL adds no Material node for a SCROLL cursor over this
+        // scan. A Sort above the scan fetches backward itself and reads this
+        // scan forward.
+        if direction == ScanDirection::Backward {
+            return Err(PgReportError::from_parts(
+                PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+                "Iceberg table scans do not support backward fetches",
+                None,
+                Some(
+                    "Add ORDER BY to the cursor query so PostgreSQL sorts the \
+                     rows before fetching them backward."
+                        .to_owned(),
+                ),
+            ));
+        }
+        // SAFETY: PostgreSQL passes a slot created from this relation's
+        // descriptor, and `begin` bound the decoder to that relation's full
+        // layout. The scan trampoline selected its reset per-fetch context.
+        Ok(unsafe { self.cursor.next_into_slot(out) }?)
+    }
+}
+
+// Row-producing cursors stay inline. ManagedMutationScan keeps only its cold
+// rescan resources indirect, so scan_getnextslot adds no pointer traversal.
+enum TableAmScanState {
+    Regular(RegularScanState),
+    Mutation(ManagedMutationScan),
+    Analyze(Box<AnalyzeScanState>),
+}
+
+impl TableAmScanState {
+    #[cfg(any(feature = "pg17", feature = "pg18"))]
+    fn analyze(rel: &RelationHandle, layout: &RelationLayout) -> AmResult<Self> {
+        Ok(Self::Analyze(Box::new(AnalyzeScanState::pending(
+            Self::prepare_analyze(rel, layout)?,
+        ))))
+    }
+
+    /// PostgreSQL 15 and 16 never pass the invocation's selected columns, `targrows`,
+    /// or inherited `childtargrows` to the callbacks, so this captures the
+    /// relation-local approximation while the relation is still borrowed. It
+    /// covers built-in non-inherited scans, but can overproduce for a column
+    /// list or underfill a child allocation made from its parent's targets.
+    /// Every admitted column type uses a built-in analyzer unless a superuser
+    /// replaces it with `ALTER TYPE ... SET (ANALYZE = ...)`.
+    #[cfg(any(feature = "pg15", feature = "pg16"))]
+    fn analyze(rel: &RelationHandle, layout: &RelationLayout) -> AmResult<Self> {
+        let sample_budget = rel.analyze_sample_budget()?;
+        Ok(Self::Analyze(Box::new(AnalyzeScanState::pending(
+            Self::prepare_analyze(rel, layout)?,
+            sample_budget,
+        ))))
+    }
+
+    fn prepare_analyze(
+        rel: &RelationHandle,
+        layout: &RelationLayout,
+    ) -> AmResult<AnalyzePreparation> {
+        let view = ManagedTableReadView::for_relation_active_snapshot(rel)?;
+        let storage_bytes = view.storage_bytes()?;
+        let snapshot = view.into_read_snapshot()?;
+        let prepared = PreparedScan::full(
+            IcebergTableKind::Managed,
+            snapshot,
+            ScanPredicates::unfiltered(),
+            layout,
+        )?;
+        Ok(AnalyzePreparation::try_new(
+            prepared.into_analyze_input()?,
+            storage_bytes,
+        )?)
+    }
+}
+
+impl AmScan for IcebergTableAm {
+    fn analyze_slot_callbacks() -> *const pg_sys::TupleTableSlotOps {
+        virtual_slot_callbacks_with_tid()
+    }
+}
+
+impl AmScanSession for IcebergScan {
+    fn scan_begin(
+        rel: &RelationHandle,
+        snapshot: Option<&SnapshotHandle>,
+        _pscan: Option<&ParallelTableScanDescHandle>,
+        flags: ScanFlags,
+        keys: &OwnedScanKeys,
+    ) -> AmResult<Self> {
+        let layout = RelationLayout::from_relation(rel)?;
+        let state = if flags.is_analyze() {
+            TableAmScanState::analyze(rel, &layout)?
+        } else {
+            let snapshot = snapshot.expect("regular AM scans have a PG snapshot");
+            TableAmScanState::Regular(RegularScanState::begin(
+                rel, &layout, snapshot, keys,
+            )?)
+        };
+        Ok(Self { state })
+    }
+
+    /// One mode dispatch per row.
+    #[inline]
+    fn scan_getnextslot(
+        &mut self,
+        direction: ScanDirection,
+        out: &mut SlotDatumWriter<'_>,
+    ) -> AmResult<bool> {
+        match &mut self.state {
+            TableAmScanState::Regular(state) => state.next_into_slot(direction, out),
+            TableAmScanState::Mutation(state) => {
+                // ModifyTable target scans run forward. RETURNING cursor
+                // movement reads the portal's tuplestore instead.
+                state.next_into_slot(out)
+            }
+            // ANALYZE samples through its own callbacks, never scan_getnextslot.
+            TableAmScanState::Analyze(_) => {
+                unreachable!("PostgreSQL ANALYZE never calls scan_getnextslot")
+            }
+        }
+    }
+
+    /// Restart the scan, re-translating the current effective scan keys.
+    ///
+    /// The dispatcher has already applied the "non-null replaces, null keeps"
+    /// rule, so `keys` is the effective set. `set_params` and the `allow_*`
+    /// flags only affect heap-AM strategy choices and are ignored. Metadata is
+    /// not re-read: a single statement drives every `scan_rescan` and must see
+    /// a consistent snapshot.
+    fn scan_rescan(
+        &mut self,
+        keys: &OwnedScanKeys,
+        _set_params: bool,
+        _allow_strat: bool,
+        _allow_sync: bool,
+        _allow_pagemode: bool,
+    ) -> AmResult<()> {
+        match &mut self.state {
+            TableAmScanState::Regular(state) => state.rescan(keys),
+            TableAmScanState::Mutation(state) => {
+                state.rescan(None)?;
+                Ok(())
+            }
+            TableAmScanState::Analyze(_) => {
+                unreachable!("PostgreSQL never rescans an ANALYZE scan")
+            }
+        }
+    }
+
+    /// The scan descriptor drops this session right after `scan_end`, through
+    /// the same lifecycle-context callback that releases it when ERROR skips
+    /// `table_endscan`.
+    fn scan_end(&mut self) -> AmResult<()> {
+        Ok(())
+    }
+
+    #[cfg(any(feature = "pg15", feature = "pg16"))]
+    fn scan_analyze_next_block(
+        &mut self,
+        block: pg_sys::BlockNumber,
+    ) -> AmResult<bool> {
+        match &mut self.state {
+            TableAmScanState::Analyze(state) => state.next_block(block),
+            TableAmScanState::Regular(_) | TableAmScanState::Mutation(_) => {
+                unreachable!("PostgreSQL samples blocks only from an ANALYZE scan")
+            }
+        }
+    }
+
+    #[cfg(any(feature = "pg17", feature = "pg18"))]
+    fn scan_analyze_next_block(
+        &mut self,
+        stream: &AnalyzeReadStreamHandle,
+    ) -> AmResult<bool> {
+        match &mut self.state {
+            TableAmScanState::Analyze(state) => state.next_block(stream),
+            TableAmScanState::Regular(_) | TableAmScanState::Mutation(_) => {
+                unreachable!("PostgreSQL samples blocks only from an ANALYZE scan")
+            }
+        }
+    }
+
+    fn scan_analyze_next_tuple(
+        &mut self,
+        _oldest_xmin: pg_sys::TransactionId,
+        out: &mut SlotDatumWriter<'_>,
+    ) -> AmResult<AnalyzeTupleOutcome> {
+        match &mut self.state {
+            TableAmScanState::Analyze(state) => state.next_tuple(out),
+            TableAmScanState::Regular(_) | TableAmScanState::Mutation(_) => {
+                unreachable!("PostgreSQL samples tuples only from an ANALYZE scan")
+            }
+        }
+    }
+}

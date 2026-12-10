@@ -1,0 +1,114 @@
+use super::IcebergTableAm;
+use super::block_domain::RelationBlockDomain;
+use crate::managed::maintenance::IcebergTableMaintenance;
+use crate::managed::{ManagedResult, ManagedTableReadView};
+use lagodb_core::backend::BackendProcess;
+use lagodb_core::diag::PgReportError;
+use lagodb_core::prelude::*;
+use lagodb_core::table_maintenance::{
+    TableMaintenanceBudget, TableMaintenanceCommandTime, TableMaintenanceMode,
+    TableMaintenanceOptions, TableMaintenanceRequest,
+};
+use pgrx::pg_sys;
+
+impl AmRelation for IcebergTableAm {
+    fn relation_needs_toast_table(_rel: &RelationHandle) -> AmResult<bool> {
+        // Iceberg values live in managed data files; PostgreSQL must not attach
+        // a heap TOAST relation to the table-AM relation.
+        Ok(false)
+    }
+
+    fn relation_estimate_size(
+        rel: &RelationHandle,
+        _attr_widths: Option<&mut AttrWidthsHandle>,
+    ) -> AmResult<(pg_sys::BlockNumber, f64, f64)> {
+        let stats = RelationStats::load(rel)?;
+
+        Ok((stats.pages(), stats.estimated_live_rows(rel), 0.0))
+    }
+
+    fn relation_size(
+        rel: &RelationHandle,
+        fork_number: pg_sys::ForkNumber::Type,
+    ) -> AmResult<u64> {
+        if fork_number != pg_sys::ForkNumber::MAIN_FORKNUM {
+            return Ok(0);
+        }
+
+        let view = ManagedTableReadView::for_relation_active_snapshot(rel)?;
+        Ok(RelationBlockDomain::relation_size(view.storage_bytes()?))
+    }
+
+    fn relation_vacuum(
+        rel: &RelationHandle,
+        params: &VacuumParamsHandle,
+        _bstrategy: &BufferAccessStrategyHandle,
+    ) -> AmResult<()> {
+        rel.with_vacuum_report(|| {
+            // The maintenance worker owns unattended Iceberg maintenance.
+            if BackendProcess::is_autovacuum_worker() {
+                return Ok(());
+            }
+            let command_time = TableMaintenanceCommandTime::now()
+                .map_err(PgReportError::from_domain_error)?;
+            IcebergTableMaintenance::execute(TableMaintenanceRequest {
+                relation: rel,
+                mode: TableMaintenanceMode::Routine,
+                options: TableMaintenanceOptions::from_vacuum_params(params),
+                budget: TableMaintenanceBudget::configured(),
+                command_time,
+            })
+            .map_err(PgReportError::from_domain_error)?;
+            Ok(())
+        })
+    }
+}
+
+struct RelationStats {
+    rows: u64,
+    bytes: u64,
+    may_have_row_deletes: bool,
+}
+
+impl RelationStats {
+    /// Load Iceberg snapshot statistics for the planner.
+    ///
+    /// Like heap's `table_block_relation_estimate_size()`, whose
+    /// `RelationGetNumberOfBlocks()` raises storage errors, size estimation
+    /// reports metadata failures instead of planning with defaults.
+    fn load(rel: &RelationHandle) -> ManagedResult<Self> {
+        let view = ManagedTableReadView::for_relation(rel)?;
+        let (rows, bytes) = view.relation_stats()?;
+        let may_have_row_deletes = view.may_have_row_deletes()?;
+
+        Ok(Self {
+            rows,
+            bytes,
+            may_have_row_deletes,
+        })
+    }
+
+    fn pages(&self) -> pg_sys::BlockNumber {
+        RelationBlockDomain::pages(self.bytes)
+    }
+
+    fn estimated_live_rows(&self, rel: &RelationHandle) -> f64 {
+        if !self.may_have_row_deletes {
+            return self.rows as f64;
+        }
+
+        let analyzed_rows = f64::from(rel.reltuples());
+        if analyzed_rows >= 0.0 {
+            // Do not apply PostgreSQL's heap-style page scaling here. Iceberg
+            // relation bytes include delete files: adding a delete file grows
+            // the byte/page count while reducing, rather than increasing, the
+            // live population. The last ANALYZE estimate remains the best
+            // available visibility-aware value until ANALYZE runs again.
+            return analyzed_rows;
+        }
+
+        // Before the first ANALYZE, manifest records are a safe upper bound:
+        // delete files can only reduce the logical live population.
+        self.rows as f64
+    }
+}

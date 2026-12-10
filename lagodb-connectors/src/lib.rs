@@ -1,6 +1,6 @@
 //! LagoDB connector extension entry point.
 //!
-//! [`copy`] and [`fdw`] adapt PostgreSQL execution, [`query_offload`] serves
+//! [`copy`] and [`fdw`] adapt PostgreSQL execution, [`offload`] serves
 //! Parquet foreign tables to the query engine, [`access`] resolves catalog
 //! bindings and privileges, [`format`] owns schemas and shared file codecs,
 //! and [`storage`] owns file discovery, I/O, and publication.
@@ -12,7 +12,7 @@ mod error;
 mod fdw;
 mod format;
 mod gucs;
-mod query_offload;
+mod offload;
 mod storage;
 
 use std::ffi::CStr;
@@ -32,7 +32,7 @@ extern "C-unwind" fn _PG_init() {
     gucs::init();
     copy::register();
     fdw::register_ddl_hooks();
-    query_offload::register();
+    offload::register();
     let identity = ProviderIdentity::foreign_data_wrapper(
         c"lagodb",
         c"lagodb_connectors",

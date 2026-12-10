@@ -1,0 +1,222 @@
+//! Planner-owned, `copyObject`-safe Iceberg table scan descriptors.
+
+use std::sync::Arc;
+
+use lagodb_core::handles::{ExecutorHandle, RelationGuard};
+use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
+use pgrx::pg_sys;
+
+use crate::foreign::{
+    ForeignSchemaBinding, ForeignTableIdentity, PlanSourceIdentity,
+    ResolvedForeignTableBinding,
+};
+use crate::managed::ManagedTableReadView;
+use crate::scan::parallel::TaskGroupingConfig;
+use crate::schema::RelationLayout;
+
+use super::error::{Error, PlanError};
+use super::projection::PlanProjection;
+use super::scan::ColumnarScan;
+use super::worker::WorkerReopenSpec;
+
+const PLAN_MANAGED: i32 = 1;
+const PLAN_FOREIGN: i32 = 2;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ManagedScanPlan {
+    relation_oid: pg_sys::Oid,
+    projection: PlanProjection,
+}
+
+impl ManagedScanPlan {
+    fn bind(&self, executor: &ExecutorHandle<'_>) -> Result<BoundScan, Error> {
+        let relation_guard = RelationGuard::open_table(
+            self.relation_oid,
+            pg_sys::NoLock as pg_sys::LOCKMODE,
+        )?;
+        let relation = relation_guard.as_handle();
+        let view = ManagedTableReadView::for_relation_snapshot(
+            &relation,
+            &executor.snapshot(),
+        )?;
+        let task_grouping = TaskGroupingConfig::from_properties(view.properties());
+        let snapshot = view.into_read_snapshot()?;
+        let projection = match &self.projection {
+            PlanProjection::CountRows => {
+                PlanProjection::count_projection(Arc::clone(snapshot.schema()))
+            }
+            PlanProjection::Columns(attnos) => {
+                let layout = RelationLayout::from_relation(&relation)?;
+                PlanProjection::column_projection(
+                    attnos,
+                    Arc::clone(snapshot.schema()),
+                    &layout,
+                )?
+            }
+        };
+        Ok(BoundScan {
+            scan: ColumnarScan::bind(snapshot, projection, task_grouping)?,
+            worker: Some(WorkerReopenSpec::Managed {
+                relation_oid: self.relation_oid,
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ForeignScanPlan {
+    relation_oid: pg_sys::Oid,
+    check_as_user_id: pg_sys::Oid,
+    identity: ForeignTableIdentity,
+    source: Option<PlanSourceIdentity>,
+    projection: PlanProjection,
+}
+
+impl ForeignScanPlan {
+    fn effective_user_oid(&self) -> pg_sys::Oid {
+        if self.check_as_user_id == pg_sys::InvalidOid {
+            // SAFETY: scan binding runs in a PostgreSQL backend with an
+            // established effective user.
+            unsafe { pg_sys::GetUserId() }
+        } else {
+            self.check_as_user_id
+        }
+    }
+
+    fn bind(&self, executor: &ExecutorHandle<'_>) -> Result<BoundScan, Error> {
+        let effective_user_oid = self.effective_user_oid();
+        let resolved = ResolvedForeignTableBinding::resolve_for_execution(
+            self.relation_oid,
+            effective_user_oid,
+            executor,
+        )?;
+        resolved.ensure_planned_identity(&self.identity)?;
+        let read = resolved.into_execution_read(
+            executor.snapshot().command_id(),
+            self.source.as_ref(),
+        )?;
+        let task_grouping =
+            TaskGroupingConfig::from_properties(read.metadata().properties());
+        let relation = RelationGuard::open_table(
+            self.relation_oid,
+            pg_sys::NoLock as pg_sys::LOCKMODE,
+        )?;
+        let binding = ForeignSchemaBinding::new(&relation.as_handle())?;
+        let columns = match &self.projection {
+            PlanProjection::CountRows => &[][..],
+            PlanProjection::Columns(attnos) => attnos.as_ref(),
+        };
+        binding.validate_read(
+            read.metadata(),
+            &self.identity,
+            columns.iter().copied(),
+        )?;
+        let layout = binding.into_relation_layout();
+        let worker_reconstructible = read.worker_reconstructible();
+        let (snapshot, generation) = read.into_parts();
+        let projection = self
+            .projection
+            .projection_with_layout(Arc::clone(snapshot.schema()), &layout)?;
+        Ok(BoundScan {
+            scan: ColumnarScan::bind(snapshot, projection, task_grouping)?,
+            worker: worker_reconstructible.then(|| WorkerReopenSpec::Foreign {
+                relation_oid: self.relation_oid,
+                effective_user_oid,
+                identity: self.identity.clone(),
+                generation,
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum ScanPlan {
+    Managed(ManagedScanPlan),
+    Foreign(ForeignScanPlan),
+}
+
+impl ScanPlan {
+    pub(super) fn managed(
+        relation_oid: pg_sys::Oid,
+        projection: PlanProjection,
+    ) -> Self {
+        Self::Managed(ManagedScanPlan {
+            relation_oid,
+            projection,
+        })
+    }
+
+    pub(super) fn foreign(
+        relation_oid: pg_sys::Oid,
+        check_as_user_id: pg_sys::Oid,
+        identity: ForeignTableIdentity,
+        source: Option<PlanSourceIdentity>,
+        projection: PlanProjection,
+    ) -> Self {
+        Self::Foreign(ForeignScanPlan {
+            relation_oid,
+            check_as_user_id,
+            identity,
+            source,
+            projection,
+        })
+    }
+
+    pub(super) fn encode(&self, writer: &mut PlanDataWriter) {
+        match self {
+            Self::Managed(plan) => {
+                writer
+                    .append_i32(PLAN_MANAGED)
+                    .append_oid(plan.relation_oid);
+                plan.projection.encode(writer);
+            }
+            Self::Foreign(plan) => {
+                writer
+                    .append_i32(PLAN_FOREIGN)
+                    .append_oid(plan.relation_oid)
+                    .append_oid(plan.check_as_user_id);
+                plan.identity.encode(writer);
+                writer.append_bool(plan.source.is_some());
+                if let Some(source) = &plan.source {
+                    source.encode(writer);
+                }
+                plan.projection.encode(writer);
+            }
+        }
+    }
+
+    pub(super) fn decode(reader: &mut PlanDataReader<'_>) -> Result<Self, Error> {
+        match reader.read_i32()? {
+            PLAN_MANAGED => Ok(Self::managed(
+                reader.read_oid()?,
+                PlanProjection::decode(reader)?,
+            )),
+            PLAN_FOREIGN => Ok(Self::foreign(
+                reader.read_oid()?,
+                reader.read_oid()?,
+                ForeignTableIdentity::decode(reader)?,
+                reader
+                    .read_bool()?
+                    .then(|| PlanSourceIdentity::decode(reader))
+                    .transpose()?,
+                PlanProjection::decode(reader)?,
+            )),
+            found => Err(PlanError::UnknownPlan { found }.into()),
+        }
+    }
+
+    pub(super) fn bind(
+        &self,
+        executor: &ExecutorHandle<'_>,
+    ) -> Result<BoundScan, Error> {
+        match self {
+            Self::Managed(plan) => plan.bind(executor),
+            Self::Foreign(plan) => plan.bind(executor),
+        }
+    }
+}
+
+pub(super) struct BoundScan {
+    pub(super) scan: ColumnarScan,
+    pub(super) worker: Option<WorkerReopenSpec>,
+}
