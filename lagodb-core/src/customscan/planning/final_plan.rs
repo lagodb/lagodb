@@ -1,6 +1,6 @@
 //! Final `PlanCustomPath` negotiation and `CustomScan` node construction.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
@@ -163,7 +163,6 @@ unsafe fn plan_custom_path<P: LagodbCustomScanProvider>(
         (*cscan).custom_exprs = custom_exprs;
         (*cscan).custom_private = custom_private;
         (*cscan).custom_scan_tlist = scan_tuple.custom_scan_tlist;
-        (*cscan).custom_relids = pg_sys::bms_make_singleton((*rel).relid as c_int);
         (*cscan).methods = method_tables_for::<P>().scan();
     }
 

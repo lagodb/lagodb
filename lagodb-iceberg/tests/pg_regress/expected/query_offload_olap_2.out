@@ -1,0 +1,3327 @@
+-- query_offload_olap.sql
+-- Query offload of the analytic query shapes of a decision-support workload.
+-- PostgreSQL 18 prints named WindowAgg clauses (`Window: w1 AS (...)` and
+-- `rank() OVER w1`); _1.out is PG 17 (`rank() OVER (?)`), _2.out is PG 16
+-- (also `InitPlan N (returns $M)`), and _3.out is PG 15 (no zero-cost
+-- trivial SubqueryScan, so forced DerivedRelationCandidate absorbs outer Sort/Limit).
+DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
+CREATE EXTENSION IF NOT EXISTS lagodb_iceberg;
+CREATE TABLE olap_item (
+    item_id integer,
+    price numeric(7, 2)
+) USING iceberg;
+CREATE TABLE olap_inventory (
+    item_id integer,
+    warehouse text COLLATE "C",
+    stock_date date,
+    quantity integer
+) USING iceberg;
+CREATE TABLE olap_customer (
+    customer_id integer NOT NULL,
+    region text COLLATE "C" NOT NULL
+) USING iceberg;
+CREATE TABLE olap_sale (
+    customer_id integer NOT NULL,
+    channel text COLLATE "C",
+    amount numeric(7, 2)
+) USING iceberg;
+INSERT INTO olap_item VALUES
+    (1, 10.00),
+    (2, 20.00),
+    (3, 30.00),
+    (4, 40.00);
+INSERT INTO olap_inventory VALUES
+    (1, 'east', DATE '2000-02-15', 10),
+    (1, 'east', DATE '2000-03-20', 20),
+    (2, 'east', DATE '2000-02-15', 10),
+    (2, 'east', DATE '2000-03-20', 12),
+    (1, 'west', DATE '2000-02-20', 8),
+    (1, 'west', DATE '2000-03-15', 8),
+    (2, 'west', DATE '2000-03-01', 0),
+    (2, 'west', DATE '2000-03-25', 5),
+    (3, 'east', DATE '2000-02-11', NULL);
+INSERT INTO olap_customer VALUES
+    (1, 'north'),
+    (2, 'south'),
+    (3, 'east'),
+    (4, 'north'),
+    (5, 'east');
+INSERT INTO olap_sale VALUES
+    (1, 'web', 10.00),
+    (1, 'store', 5.00),
+    (2, 'store', 20.00),
+    (3, 'catalog', 30.00),
+    (5, 'web', NULL);
+-- ============================================================================
+-- A query reading one grouped subquery: PostgreSQL pushes the outer WHERE
+-- into the subquery's HAVING, and nothing joins or groups above it.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT warehouse, item_id,
+           sum(CASE WHEN stock_date < DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS before_qty,
+           sum(CASE WHEN stock_date >= DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS after_qty
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS x
+WHERE CASE WHEN before_qty > 0 THEN (after_qty * 1.000) / before_qty
+           ELSE NULL END BETWEEN 2.000 / 3.000 AND 3.000 / 2.000
+ORDER BY warehouse, item_id
+LIMIT 100;
+                                                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                                                           
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: olap_inventory.warehouse COLLATE "C", olap_inventory.item_id
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               PostgreSQL Expression Fallbacks: 1
+               ->  Filter
+                     Filter: (PostgreSQL expression AND (CASE WHEN (SUM(CASE WHEN (stock_date < runtime value) THEN quantity ELSE runtime value END) > runtime value) THEN (((SUM(CASE WHEN (stock_date >= runtime value) THEN quantity ELSE runtime value END))::decimal(19, 0) * runtime value::decimal(4, 3)) / (SUM(CASE WHEN (stock_date < runtime value) THEN quantity ELSE runtime value END))::decimal(19, 0)) ELSE runtime value::decimal(1, 0) END <= runtime value::decimal(28, 7)))
+                     ->  Aggregate
+                           Group Key: warehouse, item_id
+                           Aggregates: SUM(CASE WHEN (stock_date < runtime value) THEN quantity ELSE runtime value END), SUM(CASE WHEN (stock_date >= runtime value) THEN quantity ELSE runtime value END)
+                           ->  Table Scan on olap_inventory
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT *
+FROM (
+    SELECT warehouse, item_id,
+           sum(CASE WHEN stock_date < DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS before_qty,
+           sum(CASE WHEN stock_date >= DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS after_qty
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS x
+WHERE CASE WHEN before_qty > 0 THEN (after_qty * 1.000) / before_qty
+           ELSE NULL END BETWEEN 2.000 / 3.000 AND 3.000 / 2.000
+ORDER BY warehouse, item_id
+LIMIT 100;
+ warehouse | item_id | before_qty | after_qty 
+-----------+---------+------------+-----------
+ east      |       2 |         10 |        12
+ west      |       1 |          8 |         8
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT *
+FROM (
+    SELECT warehouse, item_id,
+           sum(CASE WHEN stock_date < DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS before_qty,
+           sum(CASE WHEN stock_date >= DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS after_qty
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS x
+WHERE CASE WHEN before_qty > 0 THEN (after_qty * 1.000) / before_qty
+           ELSE NULL END BETWEEN 2.000 / 3.000 AND 3.000 / 2.000
+ORDER BY warehouse, item_id
+LIMIT 100;
+ warehouse | item_id | before_qty | after_qty 
+-----------+---------+------------+-----------
+ east      |       2 |         10 |        12
+ west      |       1 |          8 |         8
+(2 rows)
+
+-- ============================================================================
+-- A grouped subquery's computed column is evaluated at the subquery's exit,
+-- below the outer join: item 4 has no inventory and reads NULL, not the 0
+-- that COALESCE gives item 3, whose quantities are all NULL.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT i.item_id, s.top
+FROM olap_item AS i
+LEFT JOIN (
+    SELECT item_id, coalesce(max(quantity), 0) AS top
+    FROM olap_inventory
+    GROUP BY item_id
+) AS s ON s.item_id = i.item_id
+ORDER BY i.item_id;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: i.item_id ASC NULLS LAST
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Left
+                     Hash Cond: i.item_id = olap_inventory.item_id
+                     ->  Table Scan on olap_item i
+                           Access Method: iceberg
+                     ->  Projection
+                           ->  Aggregate
+                                 Group Key: olap_inventory.item_id
+                                 Aggregates: MAX(olap_inventory.quantity)
+                                 ->  Table Scan on olap_inventory
+                                       Access Method: iceberg
+(16 rows)
+
+SELECT i.item_id, s.top
+FROM olap_item AS i
+LEFT JOIN (
+    SELECT item_id, coalesce(max(quantity), 0) AS top
+    FROM olap_inventory
+    GROUP BY item_id
+) AS s ON s.item_id = i.item_id
+ORDER BY i.item_id;
+ item_id | top 
+---------+-----
+       1 |  20
+       2 |  12
+       3 |   0
+       4 |    
+(4 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT i.item_id, s.top
+FROM olap_item AS i
+LEFT JOIN (
+    SELECT item_id, coalesce(max(quantity), 0) AS top
+    FROM olap_inventory
+    GROUP BY item_id
+) AS s ON s.item_id = i.item_id
+ORDER BY i.item_id;
+ item_id | top 
+---------+-----
+       1 |  20
+       2 |  12
+       3 |   0
+       4 |    
+(4 rows)
+
+-- ============================================================================
+-- Keyless joins, NUMERIC rounding and casts, and text functions: the cross
+-- join keeps every pair, round and the numeric typmod cast round half away
+-- from zero, upper/lower map ASCII letters under a C collation, and
+-- substring counts characters from 1.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT i.item_id, v.warehouse,
+       round(i.price * 1.15, 1) AS rounded,
+       (i.price / 3)::numeric(9, 3) AS typed,
+       abs(i.price - 25.00) AS distance,
+       round(i.price)::integer AS whole,
+       concat(upper(v.warehouse), '/', lower(upper(v.warehouse))) AS label,
+       substring(v.warehouse, 1, 2) AS prefix
+FROM olap_item AS i
+CROSS JOIN olap_inventory AS v
+WHERE v.stock_date = DATE '2000-02-15' AND v.item_id = 1
+ORDER BY i.item_id, v.warehouse;
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: i.item_id, v.warehouse COLLATE "C"
+   ->  Result
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Nested Loop
+                           Join Type: Inner
+                           ->  Table Scan on olap_item i
+                                 Access Method: iceberg
+                           ->  Table Scan on olap_inventory v
+                                 Access Method: iceberg
+                                 Filter: (stock_date = '02-15-2000'::date) AND (item_id = 1)
+                                 Pushed Filter: ((stock_date = '02-15-2000'::date) AND (item_id = 1))
+(14 rows)
+
+SELECT i.item_id, v.warehouse,
+       round(i.price * 1.15, 1) AS rounded,
+       (i.price / 3)::numeric(9, 3) AS typed,
+       abs(i.price - 25.00) AS distance,
+       round(i.price)::integer AS whole,
+       concat(upper(v.warehouse), '/', lower(upper(v.warehouse))) AS label,
+       substring(v.warehouse, 1, 2) AS prefix
+FROM olap_item AS i
+CROSS JOIN olap_inventory AS v
+WHERE v.stock_date = DATE '2000-02-15' AND v.item_id = 1
+ORDER BY i.item_id, v.warehouse;
+ item_id | warehouse | rounded | typed  | distance | whole |   label   | prefix 
+---------+-----------+---------+--------+----------+-------+-----------+--------
+       1 | east      |    11.5 |  3.333 |    15.00 |    10 | EAST/east | ea
+       2 | east      |    23.0 |  6.667 |     5.00 |    20 | EAST/east | ea
+       3 | east      |    34.5 | 10.000 |     5.00 |    30 | EAST/east | ea
+       4 | east      |    46.0 | 13.333 |    15.00 |    40 | EAST/east | ea
+(4 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT i.item_id, v.warehouse,
+       round(i.price * 1.15, 1) AS rounded,
+       (i.price / 3)::numeric(9, 3) AS typed,
+       abs(i.price - 25.00) AS distance,
+       round(i.price)::integer AS whole,
+       concat(upper(v.warehouse), '/', lower(upper(v.warehouse))) AS label,
+       substring(v.warehouse, 1, 2) AS prefix
+FROM olap_item AS i
+CROSS JOIN olap_inventory AS v
+WHERE v.stock_date = DATE '2000-02-15' AND v.item_id = 1
+ORDER BY i.item_id, v.warehouse;
+ item_id | warehouse | rounded | typed  | distance | whole |   label   | prefix 
+---------+-----------+---------+--------+----------+-------+-----------+--------
+       1 | east      |    11.5 |  3.333 |    15.00 |    10 | EAST/east | ea
+       2 | east      |    23.0 |  6.667 |     5.00 |    20 | EAST/east | ea
+       3 | east      |    34.5 | 10.000 |     5.00 |    30 | EAST/east | ea
+       4 | east      |    46.0 | 13.333 |    15.00 |    40 | EAST/east | ea
+(4 rows)
+
+-- ============================================================================
+-- A join filter comparing one relation's date with another's date plus a
+-- number of days: only the first east stock of items 1 and 2 has a west
+-- stock more than 20 days later.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT e.item_id, e.stock_date AS east_date, w.stock_date AS west_date
+FROM olap_inventory AS e
+JOIN olap_inventory AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+  AND w.stock_date > e.stock_date + 20
+ORDER BY 1, 2, 3;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Sort
+   Sort Key: e.item_id, e.stock_date, w.stock_date
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: e.item_id = w.item_id
+                     Join Filter: (w.stock_date > (e.stock_date + runtime value))
+                     ->  Table Scan on olap_inventory e
+                           Access Method: iceberg
+                           Filter: (warehouse = 'east'::text)
+                           Pushed Filter: (warehouse = 'east'::text)
+                     ->  Table Scan on olap_inventory w
+                           Access Method: iceberg
+                           Filter: (warehouse = 'west'::text)
+                           Pushed Filter: (warehouse = 'west'::text)
+(17 rows)
+
+SELECT e.item_id, e.stock_date AS east_date, w.stock_date AS west_date
+FROM olap_inventory AS e
+JOIN olap_inventory AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+  AND w.stock_date > e.stock_date + 20
+ORDER BY 1, 2, 3;
+ item_id | east_date  | west_date  
+---------+------------+------------
+       1 | 02-15-2000 | 03-15-2000
+       2 | 02-15-2000 | 03-25-2000
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT e.item_id, e.stock_date AS east_date, w.stock_date AS west_date
+FROM olap_inventory AS e
+JOIN olap_inventory AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+  AND w.stock_date > e.stock_date + 20
+ORDER BY 1, 2, 3;
+ item_id | east_date  | west_date  
+---------+------------+------------
+       1 | 02-15-2000 | 03-15-2000
+       2 | 02-15-2000 | 03-25-2000
+(2 rows)
+
+-- ============================================================================
+-- A UNION ALL in FROM flattened into an appendrel of single-table leaves:
+-- each leaf scans with its own filter and computes its columns, a constant
+-- among them, and the outer query groups the combined rows.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT channel, item_id, sum(quantity) AS quantity, count(*) AS n
+FROM (
+    SELECT 'stock'::text COLLATE "C" AS channel, item_id, quantity
+    FROM olap_inventory
+    WHERE warehouse = 'east'
+    UNION ALL
+    SELECT 'catalog'::text COLLATE "C", item_id, item_id * 2
+    FROM olap_item
+    WHERE price > 15
+) AS s
+GROUP BY channel, item_id
+ORDER BY channel, item_id;
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: runtime value ASC NULLS LAST, olap_inventory.item_id ASC NULLS LAST
+         ->  Aggregate
+               Group Key: runtime value, olap_inventory.item_id
+               Aggregates: SUM(olap_inventory.quantity), COUNT(*)
+               ->  UNION ALL
+                     ->  Projection
+                           ->  Table Scan on olap_inventory
+                                 Access Method: iceberg
+                                 Filter: (warehouse = 'east'::text)
+                                 Pushed Filter: (warehouse = 'east'::text)
+                     ->  Projection
+                           ->  Table Scan on olap_item
+                                 Access Method: iceberg
+                                 Filter: (price > '15'::numeric)
+                                 Pushed Filter: (price > '15'::numeric)
+(18 rows)
+
+SELECT channel, item_id, sum(quantity) AS quantity, count(*) AS n
+FROM (
+    SELECT 'stock'::text COLLATE "C" AS channel, item_id, quantity
+    FROM olap_inventory
+    WHERE warehouse = 'east'
+    UNION ALL
+    SELECT 'catalog'::text COLLATE "C", item_id, item_id * 2
+    FROM olap_item
+    WHERE price > 15
+) AS s
+GROUP BY channel, item_id
+ORDER BY channel, item_id;
+ channel | item_id | quantity | n 
+---------+---------+----------+---
+ catalog |       2 |        4 | 1
+ catalog |       3 |        6 | 1
+ catalog |       4 |        8 | 1
+ stock   |       1 |       30 | 2
+ stock   |       2 |       22 | 2
+ stock   |       3 |          | 1
+(6 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT channel, item_id, sum(quantity) AS quantity, count(*) AS n
+FROM (
+    SELECT 'stock'::text COLLATE "C" AS channel, item_id, quantity
+    FROM olap_inventory
+    WHERE warehouse = 'east'
+    UNION ALL
+    SELECT 'catalog'::text COLLATE "C", item_id, item_id * 2
+    FROM olap_item
+    WHERE price > 15
+) AS s
+GROUP BY channel, item_id
+ORDER BY channel, item_id;
+ channel | item_id | quantity | n 
+---------+---------+----------+---
+ catalog |       2 |        4 | 1
+ catalog |       3 |        6 | 1
+ catalog |       4 |        8 | 1
+ stock   |       1 |       30 | 2
+ stock   |       2 |       22 | 2
+ stock   |       3 |          | 1
+(6 rows)
+
+-- ============================================================================
+-- A UNION ALL member that joins stays a subquery planned on its own; the
+-- combined rows join an outer relation.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT s.item_id, s.amount, i.price
+FROM (
+    SELECT v.item_id, v.quantity * it.price AS amount
+    FROM olap_inventory AS v
+    JOIN olap_item AS it ON it.item_id = v.item_id
+    WHERE v.warehouse = 'west'
+    UNION ALL
+    SELECT item_id, item_id * price
+    FROM olap_item
+) AS s
+JOIN olap_item AS i ON i.item_id = s.item_id
+ORDER BY s.item_id, s.amount;
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Sort
+   Sort Key: s.item_id, s.amount
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: v.item_id = i.item_id
+                     ->  UNION ALL
+                           ->  Projection
+                                 ->  Hash Join
+                                       Join Type: Inner
+                                       Hash Cond: v.item_id = it.item_id
+                                       ->  Table Scan on olap_inventory v
+                                             Access Method: iceberg
+                                             Filter: (warehouse = 'west'::text)
+                                             Pushed Filter: (warehouse = 'west'::text)
+                                       ->  Table Scan on olap_item it
+                                             Access Method: iceberg
+                           ->  Projection
+                                 ->  Table Scan on olap_item
+                                       Access Method: iceberg
+                     ->  Table Scan on olap_item i
+                           Access Method: iceberg
+(24 rows)
+
+SELECT s.item_id, s.amount, i.price
+FROM (
+    SELECT v.item_id, v.quantity * it.price AS amount
+    FROM olap_inventory AS v
+    JOIN olap_item AS it ON it.item_id = v.item_id
+    WHERE v.warehouse = 'west'
+    UNION ALL
+    SELECT item_id, item_id * price
+    FROM olap_item
+) AS s
+JOIN olap_item AS i ON i.item_id = s.item_id
+ORDER BY s.item_id, s.amount;
+ item_id | amount | price 
+---------+--------+-------
+       1 |  10.00 | 10.00
+       1 |  80.00 | 10.00
+       1 |  80.00 | 10.00
+       2 |   0.00 | 20.00
+       2 |  40.00 | 20.00
+       2 | 100.00 | 20.00
+       3 |  90.00 | 30.00
+       4 | 160.00 | 40.00
+(8 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT s.item_id, s.amount, i.price
+FROM (
+    SELECT v.item_id, v.quantity * it.price AS amount
+    FROM olap_inventory AS v
+    JOIN olap_item AS it ON it.item_id = v.item_id
+    WHERE v.warehouse = 'west'
+    UNION ALL
+    SELECT item_id, item_id * price
+    FROM olap_item
+) AS s
+JOIN olap_item AS i ON i.item_id = s.item_id
+ORDER BY s.item_id, s.amount;
+ item_id | amount | price 
+---------+--------+-------
+       1 |  10.00 | 10.00
+       1 |  80.00 | 10.00
+       1 |  80.00 | 10.00
+       2 |   0.00 | 20.00
+       2 |  40.00 | 20.00
+       2 | 100.00 | 20.00
+       3 |  90.00 | 30.00
+       4 | 160.00 | 40.00
+(8 rows)
+
+-- ============================================================================
+-- A distinct UNION in FROM joined to an outer relation.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT i.item_id, i.price
+FROM olap_item AS i
+JOIN (
+    SELECT item_id FROM olap_inventory WHERE warehouse = 'east'
+    UNION
+    SELECT item_id FROM olap_item WHERE price > 35
+) AS u ON u.item_id = i.item_id
+ORDER BY i.item_id;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: i.item_id ASC NULLS LAST
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: i.item_id = olap_inventory.item_id
+                     ->  Table Scan on olap_item i
+                           Access Method: iceberg
+                     ->  UNION
+                           ->  Projection
+                                 ->  Table Scan on olap_inventory
+                                       Access Method: iceberg
+                                       Filter: (warehouse = 'east'::text)
+                                       Pushed Filter: (warehouse = 'east'::text)
+                           ->  Projection
+                                 ->  Table Scan on olap_item
+                                       Access Method: iceberg
+                                       Filter: (price > '35'::numeric)
+                                       Pushed Filter: (price > '35'::numeric)
+(21 rows)
+
+SELECT i.item_id, i.price
+FROM olap_item AS i
+JOIN (
+    SELECT item_id FROM olap_inventory WHERE warehouse = 'east'
+    UNION
+    SELECT item_id FROM olap_item WHERE price > 35
+) AS u ON u.item_id = i.item_id
+ORDER BY i.item_id;
+ item_id | price 
+---------+-------
+       1 | 10.00
+       2 | 20.00
+       3 | 30.00
+       4 | 40.00
+(4 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT i.item_id, i.price
+FROM olap_item AS i
+JOIN (
+    SELECT item_id FROM olap_inventory WHERE warehouse = 'east'
+    UNION
+    SELECT item_id FROM olap_item WHERE price > 35
+) AS u ON u.item_id = i.item_id
+ORDER BY i.item_id;
+ item_id | price 
+---------+-------
+       1 | 10.00
+       2 | 20.00
+       3 | 30.00
+       4 | 40.00
+(4 rows)
+
+-- ============================================================================
+-- INTERSECT and EXCEPT of DISTINCT leaves, counted above. EXCEPT compares
+-- NULLs as equal: the NULL quantity of item 3 is removed.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT count(*)
+FROM (
+    SELECT DISTINCT item_id, warehouse
+    FROM olap_inventory
+    WHERE stock_date < DATE '2000-03-01'
+    INTERSECT
+    SELECT DISTINCT item_id, warehouse
+    FROM olap_inventory
+    WHERE stock_date >= DATE '2000-03-01'
+) AS both_periods;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(*)
+         ->  INTERSECT
+               ->  Aggregate
+                     Group Key: olap_inventory.item_id, olap_inventory.warehouse
+                     ->  Table Scan on olap_inventory
+                           Access Method: iceberg
+                           Filter: (stock_date < '03-01-2000'::date)
+                           Pushed Filter: (stock_date < '03-01-2000'::date)
+               ->  Aggregate
+                     Group Key: olap_inventory.item_id, olap_inventory.warehouse
+                     ->  Table Scan on olap_inventory
+                           Access Method: iceberg
+                           Filter: (stock_date >= '03-01-2000'::date)
+                           Pushed Filter: (stock_date >= '03-01-2000'::date)
+(17 rows)
+
+SELECT count(*)
+FROM (
+    SELECT DISTINCT item_id, warehouse
+    FROM olap_inventory
+    WHERE stock_date < DATE '2000-03-01'
+    INTERSECT
+    SELECT DISTINCT item_id, warehouse
+    FROM olap_inventory
+    WHERE stock_date >= DATE '2000-03-01'
+) AS both_periods;
+ count 
+-------
+     3
+(1 row)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT count(*)
+FROM (
+    SELECT DISTINCT item_id, warehouse
+    FROM olap_inventory
+    WHERE stock_date < DATE '2000-03-01'
+    INTERSECT
+    SELECT DISTINCT item_id, warehouse
+    FROM olap_inventory
+    WHERE stock_date >= DATE '2000-03-01'
+) AS both_periods;
+ count 
+-------
+     3
+(1 row)
+
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT warehouse, quantity
+FROM (
+    SELECT warehouse, quantity FROM olap_inventory
+    EXCEPT
+    SELECT warehouse, quantity FROM olap_inventory WHERE item_id = 3
+) AS rest
+ORDER BY warehouse, quantity;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: olap_inventory.warehouse ASC NULLS LAST, olap_inventory.quantity ASC NULLS LAST
+         ->  EXCEPT
+               ->  Projection
+                     ->  Table Scan on olap_inventory
+                           Access Method: iceberg
+               ->  Projection
+                     ->  Table Scan on olap_inventory
+                           Access Method: iceberg
+                           Filter: (item_id = 3)
+                           Pushed Filter: (item_id = 3)
+(13 rows)
+
+SELECT warehouse, quantity
+FROM (
+    SELECT warehouse, quantity FROM olap_inventory
+    EXCEPT
+    SELECT warehouse, quantity FROM olap_inventory WHERE item_id = 3
+) AS rest
+ORDER BY warehouse, quantity;
+ warehouse | quantity 
+-----------+----------
+ east      |       10
+ east      |       12
+ east      |       20
+ west      |        0
+ west      |        5
+ west      |        8
+(6 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT warehouse, quantity
+FROM (
+    SELECT warehouse, quantity FROM olap_inventory
+    EXCEPT
+    SELECT warehouse, quantity FROM olap_inventory WHERE item_id = 3
+) AS rest
+ORDER BY warehouse, quantity;
+ warehouse | quantity 
+-----------+----------
+ east      |       10
+ east      |       12
+ east      |       20
+ west      |        0
+ west      |        5
+ west      |        8
+(6 rows)
+
+-- ============================================================================
+-- ROLLUP with GROUPING: each grouping set's rows, the keys outside the set
+-- NULL, and GROUPING's bit set for each argument the set lacks.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level,
+       GROUPING(item_id) AS item_level
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level, warehouse, item_id;
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: GROUPING(warehouse, item_id) ASC NULLS LAST, warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Aggregate
+               Grouping Sets: (), (warehouse), (warehouse, item_id)
+               Aggregates: SUM(quantity)
+               ->  Table Scan on olap_inventory
+                     Access Method: iceberg
+(9 rows)
+
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level,
+       GROUPING(item_id) AS item_level
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level, warehouse, item_id;
+ warehouse | item_id | quantity | level | item_level 
+-----------+---------+----------+-------+------------
+ east      |       1 |       30 |     0 |          0
+ east      |       2 |       22 |     0 |          0
+ east      |       3 |          |     0 |          0
+ west      |       1 |       16 |     0 |          0
+ west      |       2 |        5 |     0 |          0
+ east      |         |       52 |     1 |          1
+ west      |         |       21 |     1 |          1
+           |         |       73 |     3 |          1
+(8 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level,
+       GROUPING(item_id) AS item_level
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level, warehouse, item_id;
+ warehouse | item_id | quantity | level | item_level 
+-----------+---------+----------+-------+------------
+ east      |       1 |       30 |     0 |          0
+ east      |       2 |       22 |     0 |          0
+ east      |       3 |          |     0 |          0
+ west      |       1 |       16 |     0 |          0
+ west      |       2 |        5 |     0 |          0
+ east      |         |       52 |     1 |          1
+ west      |         |       21 |     1 |          1
+           |         |       73 |     3 |          1
+(8 rows)
+
+-- ============================================================================
+-- A ROLLUP in a subquery in FROM, read with a value computed over GROUPING.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT CASE WHEN GROUPING(warehouse) = 0 THEN warehouse END AS place,
+           count(*) AS n,
+           max(quantity) AS top
+    FROM olap_inventory
+    GROUP BY ROLLUP (warehouse)
+) AS r
+ORDER BY place;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: r.place COLLATE "C"
+   ->  Subquery Scan on r
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Aggregate
+                           Grouping Sets: (), (warehouse)
+                           Aggregates: COUNT(*), MAX(quantity)
+                           ->  Table Scan on olap_inventory
+                                 Access Method: iceberg
+(11 rows)
+
+SELECT *
+FROM (
+    SELECT CASE WHEN GROUPING(warehouse) = 0 THEN warehouse END AS place,
+           count(*) AS n,
+           max(quantity) AS top
+    FROM olap_inventory
+    GROUP BY ROLLUP (warehouse)
+) AS r
+ORDER BY place;
+ place | n | top 
+-------+---+-----
+ east  | 5 |  20
+ west  | 4 |   8
+       | 9 |  20
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT *
+FROM (
+    SELECT CASE WHEN GROUPING(warehouse) = 0 THEN warehouse END AS place,
+           count(*) AS n,
+           max(quantity) AS top
+    FROM olap_inventory
+    GROUP BY ROLLUP (warehouse)
+) AS r
+ORDER BY place;
+ place | n | top 
+-------+---+-----
+ east  | 5 |  20
+ west  | 4 |   8
+       | 9 |  20
+(3 rows)
+
+-- ============================================================================
+-- A ranked grouped subquery filtered by its rank: PostgreSQL turns the outer
+-- qual into the window's run condition and removes it above the subquery.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk <= 1
+ORDER BY warehouse, item_id;
+                                                      QUERY PLAN                                                       
+-----------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: olap_inventory.warehouse COLLATE "C", olap_inventory.item_id
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Filter
+               Filter: (rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST) <= runtime value)
+               ->  WindowAgg
+                     Window: rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST)
+                     ->  Aggregate
+                           Group Key: warehouse, item_id
+                           Aggregates: SUM(quantity)
+                           ->  Table Scan on olap_inventory
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT *
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk <= 1
+ORDER BY warehouse, item_id;
+ warehouse | item_id | total | rk 
+-----------+---------+-------+----
+ east      |       3 |       |  1
+ west      |       1 |    16 |  1
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT *
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk <= 1
+ORDER BY warehouse, item_id;
+ warehouse | item_id | total | rk 
+-----------+---------+-------+----
+ east      |       3 |       |  1
+ west      |       1 |    16 |  1
+(2 rows)
+
+-- An equality on the rank stays above the subquery as well as becoming its
+-- run condition, and reads the rank the outer query does not select.
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk = 1
+ORDER BY warehouse, item_id;
+                                                         QUERY PLAN                                                          
+-----------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Filter
+               Filter: (rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST) = runtime value)
+               ->  Filter
+                     Filter: (rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST) <= runtime value)
+                     ->  WindowAgg
+                           Window: rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST)
+                           ->  Aggregate
+                                 Group Key: warehouse, item_id
+                                 Aggregates: SUM(quantity)
+                                 ->  Table Scan on olap_inventory
+                                       Access Method: iceberg
+(15 rows)
+
+SELECT warehouse, item_id
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk = 1
+ORDER BY warehouse, item_id;
+ warehouse | item_id 
+-----------+---------
+ east      |       3
+ west      |       1
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT warehouse, item_id
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk = 1
+ORDER BY warehouse, item_id;
+ warehouse | item_id 
+-----------+---------
+ east      |       3
+ west      |       1
+(2 rows)
+
+-- ============================================================================
+-- Window aggregates over grouped rows at the top level: a partition total
+-- of each group's sum and a row number over all groups.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS total,
+       sum(sum(quantity)) OVER (PARTITION BY warehouse) AS warehouse_total,
+       row_number() OVER (ORDER BY warehouse, item_id) AS position
+FROM olap_inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, item_id;
+                                                                      QUERY PLAN                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  WindowAgg
+               Window: SUM(SUM(quantity)) OVER (PARTITION BY warehouse), row_number() OVER (ORDER BY warehouse ASC NULLS LAST, item_id ASC NULLS LAST)
+               ->  Aggregate
+                     Group Key: warehouse, item_id
+                     Aggregates: SUM(quantity)
+                     ->  Table Scan on olap_inventory
+                           Access Method: iceberg
+(11 rows)
+
+SELECT warehouse, item_id, sum(quantity) AS total,
+       sum(sum(quantity)) OVER (PARTITION BY warehouse) AS warehouse_total,
+       row_number() OVER (ORDER BY warehouse, item_id) AS position
+FROM olap_inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, item_id;
+ warehouse | item_id | total | warehouse_total | position 
+-----------+---------+-------+-----------------+----------
+ east      |       1 |    30 |              52 |        1
+ east      |       2 |    22 |              52 |        2
+ east      |       3 |       |              52 |        3
+ west      |       1 |    16 |              21 |        4
+ west      |       2 |     5 |              21 |        5
+(5 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT warehouse, item_id, sum(quantity) AS total,
+       sum(sum(quantity)) OVER (PARTITION BY warehouse) AS warehouse_total,
+       row_number() OVER (ORDER BY warehouse, item_id) AS position
+FROM olap_inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, item_id;
+ warehouse | item_id | total | warehouse_total | position 
+-----------+---------+-------+-----------------+----------
+ east      |       1 |    30 |              52 |        1
+ east      |       2 |    22 |              52 |        2
+ east      |       3 |       |              52 |        3
+ west      |       1 |    16 |              21 |        4
+ west      |       2 |     5 |              21 |        5
+(5 rows)
+
+-- ============================================================================
+-- Windows over the rows of an ungrouped subquery: a running sum, a
+-- partition count and maximum, and a dense rank without partitions.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT item_id, stock_date, quantity,
+           sum(quantity) OVER (PARTITION BY item_id ORDER BY stock_date
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+               AS running,
+           count(*) OVER (PARTITION BY item_id) AS n,
+           max(quantity) OVER (PARTITION BY item_id) AS top,
+           dense_rank() OVER (ORDER BY item_id) AS item_rank
+    FROM olap_inventory
+    WHERE warehouse = 'east'
+) AS w
+ORDER BY item_id, stock_date;
+                                                                                                                               QUERY PLAN                                                                                                                                
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: olap_inventory.item_id, olap_inventory.stock_date
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Projection
+               ->  WindowAgg
+                     Window: SUM(quantity) OVER (PARTITION BY item_id ORDER BY stock_date ASC NULLS LAST ROWS UNBOUNDED PRECEDING), COUNT(*) OVER (PARTITION BY item_id), MAX(quantity) OVER (PARTITION BY item_id), dense_rank() OVER (ORDER BY item_id ASC NULLS LAST)
+                     ->  Table Scan on olap_inventory
+                           Access Method: iceberg
+                           Filter: (warehouse = 'east'::text)
+                           Pushed Filter: (warehouse = 'east'::text)
+(11 rows)
+
+SELECT *
+FROM (
+    SELECT item_id, stock_date, quantity,
+           sum(quantity) OVER (PARTITION BY item_id ORDER BY stock_date
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+               AS running,
+           count(*) OVER (PARTITION BY item_id) AS n,
+           max(quantity) OVER (PARTITION BY item_id) AS top,
+           dense_rank() OVER (ORDER BY item_id) AS item_rank
+    FROM olap_inventory
+    WHERE warehouse = 'east'
+) AS w
+ORDER BY item_id, stock_date;
+ item_id | stock_date | quantity | running | n | top | item_rank 
+---------+------------+----------+---------+---+-----+-----------
+       1 | 02-15-2000 |       10 |      10 | 2 |  20 |         1
+       1 | 03-20-2000 |       20 |      30 | 2 |  20 |         1
+       2 | 02-15-2000 |       10 |      10 | 2 |  12 |         2
+       2 | 03-20-2000 |       12 |      22 | 2 |  12 |         2
+       3 | 02-11-2000 |          |         | 1 |     |         3
+(5 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT *
+FROM (
+    SELECT item_id, stock_date, quantity,
+           sum(quantity) OVER (PARTITION BY item_id ORDER BY stock_date
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+               AS running,
+           count(*) OVER (PARTITION BY item_id) AS n,
+           max(quantity) OVER (PARTITION BY item_id) AS top,
+           dense_rank() OVER (ORDER BY item_id) AS item_rank
+    FROM olap_inventory
+    WHERE warehouse = 'east'
+) AS w
+ORDER BY item_id, stock_date;
+ item_id | stock_date | quantity | running | n | top | item_rank 
+---------+------------+----------+---------+---+-----+-----------
+       1 | 02-15-2000 |       10 |      10 | 2 |  20 |         1
+       1 | 03-20-2000 |       20 |      30 | 2 |  20 |         1
+       2 | 02-15-2000 |       10 |      10 | 2 |  12 |         2
+       2 | 03-20-2000 |       12 |      22 | 2 |  12 |         2
+       3 | 02-11-2000 |          |         | 1 |     |         3
+(5 rows)
+
+-- ============================================================================
+-- A window over a subquery read with a qual on a window output that is no
+-- run condition: it stays on the subquery relation.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, share
+FROM (
+    SELECT warehouse, item_id,
+           sum(quantity) AS total,
+           sum(sum(quantity)) OVER (PARTITION BY warehouse) AS share
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS s
+WHERE total * 2 > share
+ORDER BY warehouse, item_id;
+                                                             QUERY PLAN                                                             
+------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Projection
+               ->  Filter
+                     Filter: (((SUM(quantity) * runtime value))::decimal(19, 0) > SUM(SUM(quantity)) OVER (PARTITION BY warehouse))
+                     ->  WindowAgg
+                           Window: SUM(SUM(quantity)) OVER (PARTITION BY warehouse)
+                           ->  Aggregate
+                                 Group Key: warehouse, item_id
+                                 Aggregates: SUM(quantity)
+                                 ->  Table Scan on olap_inventory
+                                       Access Method: iceberg
+(14 rows)
+
+SELECT warehouse, item_id, share
+FROM (
+    SELECT warehouse, item_id,
+           sum(quantity) AS total,
+           sum(sum(quantity)) OVER (PARTITION BY warehouse) AS share
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS s
+WHERE total * 2 > share
+ORDER BY warehouse, item_id;
+ warehouse | item_id | share 
+-----------+---------+-------
+ east      |       1 |    52
+ west      |       1 |    21
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT warehouse, item_id, share
+FROM (
+    SELECT warehouse, item_id,
+           sum(quantity) AS total,
+           sum(sum(quantity)) OVER (PARTITION BY warehouse) AS share
+    FROM olap_inventory
+    GROUP BY warehouse, item_id
+) AS s
+WHERE total * 2 > share
+ORDER BY warehouse, item_id;
+ warehouse | item_id | share 
+-----------+---------+-------
+ east      |       1 |    52
+ west      |       1 |    21
+(2 rows)
+
+-- ============================================================================
+-- A window over ROLLUP partitioned by the grouping level and by a key each
+-- grouping set nulls: each level ranks its own rows, the NULL sum of item 3
+-- first.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse) + GROUPING(item_id) AS level,
+       rank() OVER (PARTITION BY GROUPING(warehouse) + GROUPING(item_id),
+                    CASE WHEN GROUPING(item_id) = 0 THEN warehouse END
+                    ORDER BY sum(quantity) DESC) AS rk
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level DESC, warehouse, rk, item_id;
+                                                                                     QUERY PLAN                                                                                      
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: (((GROUPING(warehouse)) + (GROUPING(item_id)))) DESC, warehouse COLLATE "C", (rank() OVER (?)), item_id
+   ->  WindowAgg
+         ->  Sort
+               Sort Key: (((GROUPING(warehouse)) + (GROUPING(item_id)))), (CASE WHEN ((GROUPING(item_id)) = 0) THEN warehouse ELSE NULL::text END) COLLATE "C", (sum(quantity)) DESC
+               ->  Custom Scan (LagoDB Query Offload)
+                     Engine: DataFusion
+                     ->  Aggregate
+                           Grouping Sets: (), (warehouse), (warehouse, item_id)
+                           Aggregates: SUM(quantity)
+                           ->  Table Scan on olap_inventory
+                                 Access Method: iceberg
+(12 rows)
+
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse) + GROUPING(item_id) AS level,
+       rank() OVER (PARTITION BY GROUPING(warehouse) + GROUPING(item_id),
+                    CASE WHEN GROUPING(item_id) = 0 THEN warehouse END
+                    ORDER BY sum(quantity) DESC) AS rk
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level DESC, warehouse, rk, item_id;
+ warehouse | item_id | quantity | level | rk 
+-----------+---------+----------+-------+----
+           |         |       73 |     2 |  1
+ east      |         |       52 |     1 |  1
+ west      |         |       21 |     1 |  2
+ east      |       3 |          |     0 |  1
+ east      |       1 |       30 |     0 |  2
+ east      |       2 |       22 |     0 |  3
+ west      |       1 |       16 |     0 |  1
+ west      |       2 |        5 |     0 |  2
+(8 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse) + GROUPING(item_id) AS level,
+       rank() OVER (PARTITION BY GROUPING(warehouse) + GROUPING(item_id),
+                    CASE WHEN GROUPING(item_id) = 0 THEN warehouse END
+                    ORDER BY sum(quantity) DESC) AS rk
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level DESC, warehouse, rk, item_id;
+ warehouse | item_id | quantity | level | rk 
+-----------+---------+----------+-------+----
+           |         |       73 |     2 |  1
+ east      |         |       52 |     1 |  1
+ west      |         |       21 |     1 |  2
+ east      |       3 |          |     0 |  1
+ east      |       1 |       30 |     0 |  2
+ east      |       2 |       22 |     0 |  3
+ west      |       1 |       16 |     0 |  1
+ west      |       2 |        5 |     0 |  2
+(8 rows)
+
+-- ============================================================================
+-- A grouped CTE read twice, each reference with its own restriction: the
+-- engine computes it once, and PostgreSQL's plan of it is dropped.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH monthly AS (
+    SELECT warehouse, item_id,
+           CASE WHEN stock_date < DATE '2000-03-01' THEN 2 ELSE 3 END AS month,
+           sum(quantity) AS total
+    FROM olap_inventory
+    GROUP BY 1, 2, 3
+)
+SELECT feb.warehouse, feb.item_id, feb.total AS feb_total,
+       mar.total AS mar_total
+FROM monthly AS feb
+JOIN monthly AS mar
+  ON mar.warehouse = feb.warehouse AND mar.item_id = feb.item_id
+WHERE feb.month = 2 AND mar.month = 3
+ORDER BY 1, 2;
+                                                           QUERY PLAN                                                            
+---------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: feb.warehouse COLLATE "C", feb.item_id
+   CTE monthly
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Group Key: warehouse, item_id, CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END
+                 Aggregates: SUM(quantity)
+                 ->  Table Scan on olap_inventory
+                       Access Method: iceberg
+   ->  Nested Loop
+         Join Filter: ((feb.warehouse = mar.warehouse) AND (feb.item_id = mar.item_id))
+         ->  CTE Scan on monthly feb
+               Filter: (month = 2)
+         ->  CTE Scan on monthly mar
+               Filter: (month = 3)
+(16 rows)
+
+WITH monthly AS (
+    SELECT warehouse, item_id,
+           CASE WHEN stock_date < DATE '2000-03-01' THEN 2 ELSE 3 END AS month,
+           sum(quantity) AS total
+    FROM olap_inventory
+    GROUP BY 1, 2, 3
+)
+SELECT feb.warehouse, feb.item_id, feb.total AS feb_total,
+       mar.total AS mar_total
+FROM monthly AS feb
+JOIN monthly AS mar
+  ON mar.warehouse = feb.warehouse AND mar.item_id = feb.item_id
+WHERE feb.month = 2 AND mar.month = 3
+ORDER BY 1, 2;
+ warehouse | item_id | feb_total | mar_total 
+-----------+---------+-----------+-----------
+ east      |       1 |        10 |        20
+ east      |       2 |        10 |        12
+ west      |       1 |         8 |         8
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH monthly AS (
+    SELECT warehouse, item_id,
+           CASE WHEN stock_date < DATE '2000-03-01' THEN 2 ELSE 3 END AS month,
+           sum(quantity) AS total
+    FROM olap_inventory
+    GROUP BY 1, 2, 3
+)
+SELECT feb.warehouse, feb.item_id, feb.total AS feb_total,
+       mar.total AS mar_total
+FROM monthly AS feb
+JOIN monthly AS mar
+  ON mar.warehouse = feb.warehouse AND mar.item_id = feb.item_id
+WHERE feb.month = 2 AND mar.month = 3
+ORDER BY 1, 2;
+ warehouse | item_id | feb_total | mar_total 
+-----------+---------+-----------+-----------
+ east      |       1 |        10 |        20
+ east      |       2 |        10 |        12
+ west      |       1 |         8 |         8
+(3 rows)
+
+-- ============================================================================
+-- A materialized CTE read by the query and by an inlined CTE joined to it.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+), priced AS (
+    SELECT s.item_id, s.quantity * i.price AS stock_value
+    FROM stocked AS s
+    JOIN olap_item AS i ON i.item_id = s.item_id
+)
+SELECT p.item_id, p.stock_value, s.quantity
+FROM priced AS p
+JOIN stocked AS s ON s.item_id = p.item_id
+ORDER BY 1;
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Sort
+   Sort Key: s_1.item_id
+   ->  Result
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Materialize CTEs
+                           ->  CTE
+                                 CTE Name: cte1
+                                 ->  Aggregate
+                                       Group Key: olap_inventory.item_id
+                                       Aggregates: SUM(olap_inventory.quantity)
+                                       ->  Table Scan on olap_inventory
+                                             Access Method: iceberg
+                           ->  Hash Join
+                                 Join Type: Inner
+                                 Hash Cond: i.item_id = olap_inventory.item_id
+                                 ->  Hash Join
+                                       Join Type: Inner
+                                       Hash Cond: olap_inventory.item_id = i.item_id
+                                       ->  CTE Scan
+                                             CTE Name: cte1
+                                       ->  Table Scan on olap_item i
+                                             Access Method: iceberg
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(26 rows)
+
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+), priced AS (
+    SELECT s.item_id, s.quantity * i.price AS stock_value
+    FROM stocked AS s
+    JOIN olap_item AS i ON i.item_id = s.item_id
+)
+SELECT p.item_id, p.stock_value, s.quantity
+FROM priced AS p
+JOIN stocked AS s ON s.item_id = p.item_id
+ORDER BY 1;
+ item_id | stock_value | quantity 
+---------+-------------+----------
+       1 |      460.00 |       46
+       2 |      540.00 |       27
+       3 |             |         
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+), priced AS (
+    SELECT s.item_id, s.quantity * i.price AS stock_value
+    FROM stocked AS s
+    JOIN olap_item AS i ON i.item_id = s.item_id
+)
+SELECT p.item_id, p.stock_value, s.quantity
+FROM priced AS p
+JOIN stocked AS s ON s.item_id = p.item_id
+ORDER BY 1;
+ item_id | stock_value | quantity 
+---------+-------------+----------
+       1 |      460.00 |       46
+       2 |      540.00 |       27
+       3 |             |         
+(3 rows)
+
+-- ============================================================================
+-- A NOT MATERIALIZED CTE inlined at two references, each copy reading a
+-- materialized CTE its text reads once: PostgreSQL's reference count no
+-- longer covers the copies, so PostgreSQL's plan of the materialized CTE
+-- stays.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+), doubled AS NOT MATERIALIZED (
+    SELECT item_id, quantity * 2 AS twice
+    FROM stocked
+)
+SELECT a.item_id, a.twice, b.twice AS next_twice
+FROM doubled AS a
+JOIN doubled AS b ON b.item_id = a.item_id + 1
+ORDER BY 1;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Sort
+   Sort Key: stocked.item_id
+   CTE stocked
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Group Key: item_id
+                 Aggregates: SUM(quantity)
+                 ->  Table Scan on olap_inventory
+                       Access Method: iceberg
+   ->  Hash Join
+         Hash Cond: ((stocked.item_id + 1) = stocked_1.item_id)
+         ->  CTE Scan on stocked
+         ->  Hash
+               ->  CTE Scan on stocked stocked_1
+(15 rows)
+
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+), doubled AS NOT MATERIALIZED (
+    SELECT item_id, quantity * 2 AS twice
+    FROM stocked
+)
+SELECT a.item_id, a.twice, b.twice AS next_twice
+FROM doubled AS a
+JOIN doubled AS b ON b.item_id = a.item_id + 1
+ORDER BY 1;
+ item_id | twice | next_twice 
+---------+-------+------------
+       1 |    92 |         54
+       2 |    54 |           
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+), doubled AS NOT MATERIALIZED (
+    SELECT item_id, quantity * 2 AS twice
+    FROM stocked
+)
+SELECT a.item_id, a.twice, b.twice AS next_twice
+FROM doubled AS a
+JOIN doubled AS b ON b.item_id = a.item_id + 1
+ORDER BY 1;
+ item_id | twice | next_twice 
+---------+-------+------------
+       1 |    92 |         54
+       2 |    54 |           
+(2 rows)
+
+-- ============================================================================
+-- A CTE whose query is a UNION ALL of grouped leaves, read twice: only
+-- customer 1 has both a store and a web total.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH channel_total AS (
+    SELECT customer_id, 'store' AS kind, sum(amount) AS total
+    FROM olap_sale
+    WHERE channel = 'store'
+    GROUP BY customer_id
+    UNION ALL
+    SELECT customer_id, 'web', sum(amount)
+    FROM olap_sale
+    WHERE channel = 'web'
+    GROUP BY customer_id
+)
+SELECT s.customer_id, s.total AS store_total, w.total AS web_total
+FROM channel_total AS s
+JOIN channel_total AS w ON w.customer_id = s.customer_id
+WHERE s.kind = 'store' AND w.kind = 'web'
+ORDER BY 1;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Sort
+   Sort Key: s.customer_id
+   CTE channel_total
+     ->  Append
+           ->  Custom Scan (LagoDB Query Offload)
+                 Engine: DataFusion
+                 ->  Aggregate
+                       Group Key: customer_id
+                       Aggregates: SUM(amount)
+                       ->  Table Scan on olap_sale
+                             Access Method: iceberg
+                             Filter: (channel = 'store'::text)
+                             Pushed Filter: (channel = 'store'::text)
+           ->  Custom Scan (LagoDB Query Offload)
+                 Engine: DataFusion
+                 ->  Aggregate
+                       Group Key: customer_id
+                       Aggregates: SUM(amount)
+                       ->  Table Scan on olap_sale
+                             Access Method: iceberg
+                             Filter: (channel = 'web'::text)
+                             Pushed Filter: (channel = 'web'::text)
+   ->  Nested Loop
+         Join Filter: (s.customer_id = w.customer_id)
+         ->  CTE Scan on channel_total s
+               Filter: (kind = 'store'::text)
+         ->  CTE Scan on channel_total w
+               Filter: (kind = 'web'::text)
+(28 rows)
+
+WITH channel_total AS (
+    SELECT customer_id, 'store' AS kind, sum(amount) AS total
+    FROM olap_sale
+    WHERE channel = 'store'
+    GROUP BY customer_id
+    UNION ALL
+    SELECT customer_id, 'web', sum(amount)
+    FROM olap_sale
+    WHERE channel = 'web'
+    GROUP BY customer_id
+)
+SELECT s.customer_id, s.total AS store_total, w.total AS web_total
+FROM channel_total AS s
+JOIN channel_total AS w ON w.customer_id = s.customer_id
+WHERE s.kind = 'store' AND w.kind = 'web'
+ORDER BY 1;
+ customer_id | store_total | web_total 
+-------------+-------------+-----------
+           1 |        5.00 |     10.00
+(1 row)
+
+SET lagodb.query_offload_mode = 'off';
+WITH channel_total AS (
+    SELECT customer_id, 'store' AS kind, sum(amount) AS total
+    FROM olap_sale
+    WHERE channel = 'store'
+    GROUP BY customer_id
+    UNION ALL
+    SELECT customer_id, 'web', sum(amount)
+    FROM olap_sale
+    WHERE channel = 'web'
+    GROUP BY customer_id
+)
+SELECT s.customer_id, s.total AS store_total, w.total AS web_total
+FROM channel_total AS s
+JOIN channel_total AS w ON w.customer_id = s.customer_id
+WHERE s.kind = 'store' AND w.kind = 'web'
+ORDER BY 1;
+ customer_id | store_total | web_total 
+-------------+-------------+-----------
+           1 |        5.00 |     10.00
+(1 row)
+
+-- ============================================================================
+-- A CTE read by the query and by a correlated scalar subquery the restriction
+-- of a CTE reference compares with: the restriction stays with PostgreSQL, so
+-- PostgreSQL's plan of the CTE stays and only the CTE's body offloads.
+-- Customer 2 alone exceeds 1.2 times its channel's average.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH customer_total AS (
+    SELECT customer_id, channel, sum(amount) AS total
+    FROM olap_sale
+    GROUP BY customer_id, channel
+)
+SELECT t.customer_id, c.region, t.total
+FROM customer_total AS t
+JOIN olap_customer AS c ON c.customer_id = t.customer_id
+WHERE t.total > (SELECT avg(t2.total) * 1.2
+                 FROM customer_total AS t2
+                 WHERE t2.channel = t.channel)
+ORDER BY 1;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Sort Key: t.customer_id
+   CTE customer_total
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Group Key: customer_id, channel
+                 Aggregates: SUM(amount)
+                 ->  Table Scan on olap_sale
+                       Access Method: iceberg
+   ->  Hash Join
+         Hash Cond: (c.customer_id = t.customer_id)
+         ->  Custom Scan (lagodb-iceberg) on olap_customer c
+         ->  Hash
+               ->  CTE Scan on customer_total t
+                     Filter: (total > (SubPlan 2))
+                     SubPlan 2
+                       ->  Aggregate
+                             ->  CTE Scan on customer_total t2
+                                   Filter: (channel = t.channel)
+(20 rows)
+
+WITH customer_total AS (
+    SELECT customer_id, channel, sum(amount) AS total
+    FROM olap_sale
+    GROUP BY customer_id, channel
+)
+SELECT t.customer_id, c.region, t.total
+FROM customer_total AS t
+JOIN olap_customer AS c ON c.customer_id = t.customer_id
+WHERE t.total > (SELECT avg(t2.total) * 1.2
+                 FROM customer_total AS t2
+                 WHERE t2.channel = t.channel)
+ORDER BY 1;
+ customer_id | region | total 
+-------------+--------+-------
+           2 | south  | 20.00
+(1 row)
+
+SET lagodb.query_offload_mode = 'off';
+WITH customer_total AS (
+    SELECT customer_id, channel, sum(amount) AS total
+    FROM olap_sale
+    GROUP BY customer_id, channel
+)
+SELECT t.customer_id, c.region, t.total
+FROM customer_total AS t
+JOIN olap_customer AS c ON c.customer_id = t.customer_id
+WHERE t.total > (SELECT avg(t2.total) * 1.2
+                 FROM customer_total AS t2
+                 WHERE t2.channel = t.channel)
+ORDER BY 1;
+ customer_id | region | total 
+-------------+--------+-------
+           2 | south  | 20.00
+(1 row)
+
+-- ============================================================================
+-- A CTE read by the query and by a correlated scalar subquery on a table:
+-- PostgreSQL may also evaluate the SubPlan the engine joins, so its
+-- reference is not the engine's, and the query does not offload rather than
+-- compute the CTE twice. Customer 1 alone sells over 10 times its id.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH customer_total AS (
+    SELECT customer_id, channel, sum(amount) AS total
+    FROM olap_sale
+    GROUP BY customer_id, channel
+)
+SELECT t.customer_id, c.region, t.total
+FROM customer_total AS t
+JOIN olap_customer AS c ON c.customer_id = t.customer_id
+WHERE c.customer_id < (SELECT sum(t2.total) / 10
+                       FROM customer_total AS t2
+                       WHERE t2.customer_id = c.customer_id)
+ORDER BY 1, 3;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Sort
+   Sort Key: t.customer_id, t.total
+   CTE customer_total
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Group Key: customer_id, channel
+                 Aggregates: SUM(amount)
+                 ->  Table Scan on olap_sale
+                       Access Method: iceberg
+   ->  Hash Join
+         Hash Cond: (t.customer_id = c.customer_id)
+         ->  CTE Scan on customer_total t
+         ->  Hash
+               ->  Custom Scan (lagodb-iceberg) on olap_customer c
+                     Filter: ((customer_id)::numeric < (SubPlan 2))
+                     SubPlan 2
+                       ->  Aggregate
+                             ->  CTE Scan on customer_total t2
+                                   Filter: (customer_id = c.customer_id)
+(20 rows)
+
+WITH customer_total AS (
+    SELECT customer_id, channel, sum(amount) AS total
+    FROM olap_sale
+    GROUP BY customer_id, channel
+)
+SELECT t.customer_id, c.region, t.total
+FROM customer_total AS t
+JOIN olap_customer AS c ON c.customer_id = t.customer_id
+WHERE c.customer_id < (SELECT sum(t2.total) / 10
+                       FROM customer_total AS t2
+                       WHERE t2.customer_id = c.customer_id)
+ORDER BY 1, 3;
+ customer_id | region | total 
+-------------+--------+-------
+           1 | north  |  5.00
+           1 | north  | 10.00
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH customer_total AS (
+    SELECT customer_id, channel, sum(amount) AS total
+    FROM olap_sale
+    GROUP BY customer_id, channel
+)
+SELECT t.customer_id, c.region, t.total
+FROM customer_total AS t
+JOIN olap_customer AS c ON c.customer_id = t.customer_id
+WHERE c.customer_id < (SELECT sum(t2.total) / 10
+                       FROM customer_total AS t2
+                       WHERE t2.customer_id = c.customer_id)
+ORDER BY 1, 3;
+ customer_id | region | total 
+-------------+--------+-------
+           1 | north  |  5.00
+           1 | north  | 10.00
+(2 rows)
+
+-- ============================================================================
+-- A materialized CTE read only by a correlated subquery PostgreSQL runs for
+-- each outer row: its plan stays an InitPlan of the query defining it,
+-- computed once, rather than move into the subquery's CustomScan. Items 1
+-- and 2 each stock over 20.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+)
+SELECT i.item_id, i.price
+FROM olap_item AS i
+WHERE i.item_id > (SELECT count(*)
+                   FROM stocked AS s
+                   WHERE s.item_id = i.item_id AND s.quantity > 20)
+ORDER BY 1;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Sort
+   Sort Key: i.item_id
+   CTE stocked
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Group Key: item_id
+                 Aggregates: SUM(quantity)
+                 ->  Table Scan on olap_inventory
+                       Access Method: iceberg
+   ->  Custom Scan (lagodb-iceberg) on olap_item i
+         Filter: (item_id > (SubPlan 2))
+         SubPlan 2
+           ->  Aggregate
+                 ->  CTE Scan on stocked s
+                       Filter: ((quantity > 20) AND (item_id = i.item_id))
+(16 rows)
+
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+)
+SELECT i.item_id, i.price
+FROM olap_item AS i
+WHERE i.item_id > (SELECT count(*)
+                   FROM stocked AS s
+                   WHERE s.item_id = i.item_id AND s.quantity > 20)
+ORDER BY 1;
+ item_id | price 
+---------+-------
+       2 | 20.00
+       3 | 30.00
+       4 | 40.00
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH stocked AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity
+    FROM olap_inventory
+    GROUP BY item_id
+)
+SELECT i.item_id, i.price
+FROM olap_item AS i
+WHERE i.item_id > (SELECT count(*)
+                   FROM stocked AS s
+                   WHERE s.item_id = i.item_id AND s.quantity > 20)
+ORDER BY 1;
+ item_id | price 
+---------+-------
+       2 | 20.00
+       3 | 30.00
+       4 | 40.00
+(3 rows)
+
+-- ============================================================================
+-- A correlated scalar subquery over a UNION ALL: PostgreSQL pushes the
+-- correlation into each member, whose columns the appendrel does not
+-- emit, so the subquery is not grouped by them and stays PostgreSQL's.
+-- Customers 1 and 2 have web and store sales above 12.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT c.customer_id
+FROM olap_customer AS c
+WHERE (SELECT sum(u.amount)
+       FROM (SELECT customer_id, amount FROM olap_sale WHERE channel = 'web'
+             UNION ALL
+             SELECT customer_id, amount FROM olap_sale WHERE channel = 'store')
+            AS u
+       WHERE u.customer_id = c.customer_id) > 12
+ORDER BY 1;
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: c.customer_id
+   ->  Custom Scan (lagodb-iceberg) on olap_customer c
+         Filter: ((SubPlan 1) > '12'::numeric)
+         SubPlan 1
+           ->  Custom Scan (LagoDB Query Offload)
+                 Engine: DataFusion
+                 ->  Aggregate
+                       Aggregates: SUM(olap_sale.amount)
+                       ->  UNION ALL
+                             ->  Projection
+                                   ->  Table Scan on olap_sale
+                                         Access Method: iceberg
+                                         Filter: (channel = 'web'::text) AND (customer_id = $2)
+                                         Pushed Filter: (channel = 'web'::text)
+                             ->  Projection
+                                   ->  Table Scan on olap_sale
+                                         Access Method: iceberg
+                                         Filter: (channel = 'store'::text) AND (customer_id = $4)
+                                         Pushed Filter: (channel = 'store'::text)
+(20 rows)
+
+SELECT c.customer_id
+FROM olap_customer AS c
+WHERE (SELECT sum(u.amount)
+       FROM (SELECT customer_id, amount FROM olap_sale WHERE channel = 'web'
+             UNION ALL
+             SELECT customer_id, amount FROM olap_sale WHERE channel = 'store')
+            AS u
+       WHERE u.customer_id = c.customer_id) > 12
+ORDER BY 1;
+ customer_id 
+-------------
+           1
+           2
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT c.customer_id
+FROM olap_customer AS c
+WHERE (SELECT sum(u.amount)
+       FROM (SELECT customer_id, amount FROM olap_sale WHERE channel = 'web'
+             UNION ALL
+             SELECT customer_id, amount FROM olap_sale WHERE channel = 'store')
+            AS u
+       WHERE u.customer_id = c.customer_id) > 12
+ORDER BY 1;
+ customer_id 
+-------------
+           1
+           2
+(2 rows)
+
+-- ============================================================================
+-- Correlated EXISTS and NOT EXISTS under OR, each a mark join: customer 4
+-- has no sale, customer 1 a web sale.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+WHERE EXISTS (SELECT 1 FROM olap_sale AS s
+              WHERE s.customer_id = c.customer_id AND s.channel = 'web')
+   OR NOT EXISTS (SELECT 1 FROM olap_sale AS s
+                  WHERE s.customer_id = c.customer_id)
+ORDER BY 1;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: c.customer_id ASC NULLS LAST
+         ->  Projection
+               ->  Filter
+                     Filter: (mark0 OR NOT (mark1))
+                     ->  Hash Join
+                           Join Type: Left Mark
+                           Hash Cond: c.customer_id = s.customer_id
+                           Mark Output: mark1
+                           ->  Hash Join
+                                 Join Type: Left Mark
+                                 Hash Cond: c.customer_id = s.customer_id
+                                 Mark Output: mark0
+                                 ->  Table Scan on olap_customer c
+                                       Access Method: iceberg
+                                 ->  Table Scan on olap_sale s
+                                       Access Method: iceberg
+                                       Filter: (channel = 'web'::text)
+                                       Pushed Filter: (channel = 'web'::text)
+                           ->  Table Scan on olap_sale s
+                                 Access Method: iceberg
+(23 rows)
+
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+WHERE EXISTS (SELECT 1 FROM olap_sale AS s
+              WHERE s.customer_id = c.customer_id AND s.channel = 'web')
+   OR NOT EXISTS (SELECT 1 FROM olap_sale AS s
+                  WHERE s.customer_id = c.customer_id)
+ORDER BY 1;
+ customer_id | region 
+-------------+--------
+           1 | north
+           4 | north
+           5 | east
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+WHERE EXISTS (SELECT 1 FROM olap_sale AS s
+              WHERE s.customer_id = c.customer_id AND s.channel = 'web')
+   OR NOT EXISTS (SELECT 1 FROM olap_sale AS s
+                  WHERE s.customer_id = c.customer_id)
+ORDER BY 1;
+ customer_id | region 
+-------------+--------
+           1 | north
+           4 | north
+           5 | east
+(3 rows)
+
+-- ============================================================================
+-- Correlated EXISTS under OR over a join: each subquery's join keeps its
+-- standard paths for the outer mark joins rather than its own rescanned
+-- offload. Customer 1 has a priced web sale, customer 3 a priced catalog
+-- sale; customer 5's web sale has no amount.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+WHERE EXISTS (SELECT 1 FROM olap_sale AS s
+              JOIN olap_item AS i ON i.price = s.amount
+              WHERE s.customer_id = c.customer_id AND s.channel = 'web')
+   OR EXISTS (SELECT 1 FROM olap_sale AS s
+              JOIN olap_item AS i ON i.price = s.amount
+              WHERE s.customer_id = c.customer_id AND s.channel = 'catalog')
+ORDER BY 1;
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: c.customer_id ASC NULLS LAST
+         ->  Projection
+               ->  Filter
+                     Filter: (mark0 OR mark1)
+                     ->  Hash Join
+                           Join Type: Left Mark
+                           Hash Cond: c.customer_id = s.customer_id
+                           Mark Output: mark1
+                           ->  Hash Join
+                                 Join Type: Left Mark
+                                 Hash Cond: c.customer_id = s.customer_id
+                                 Mark Output: mark0
+                                 ->  Table Scan on olap_customer c
+                                       Access Method: iceberg
+                                 ->  Hash Join
+                                       Join Type: Inner
+                                       Hash Cond: s.amount = i.price
+                                       ->  Table Scan on olap_sale s
+                                             Access Method: iceberg
+                                             Filter: (channel = 'web'::text)
+                                             Pushed Filter: (channel = 'web'::text)
+                                       ->  Table Scan on olap_item i
+                                             Access Method: iceberg
+                           ->  Hash Join
+                                 Join Type: Inner
+                                 Hash Cond: s.amount = i.price
+                                 ->  Table Scan on olap_sale s
+                                       Access Method: iceberg
+                                       Filter: (channel = 'catalog'::text)
+                                       Pushed Filter: (channel = 'catalog'::text)
+                                 ->  Table Scan on olap_item i
+                                       Access Method: iceberg
+(35 rows)
+
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+WHERE EXISTS (SELECT 1 FROM olap_sale AS s
+              JOIN olap_item AS i ON i.price = s.amount
+              WHERE s.customer_id = c.customer_id AND s.channel = 'web')
+   OR EXISTS (SELECT 1 FROM olap_sale AS s
+              JOIN olap_item AS i ON i.price = s.amount
+              WHERE s.customer_id = c.customer_id AND s.channel = 'catalog')
+ORDER BY 1;
+ customer_id | region 
+-------------+--------
+           1 | north
+           3 | east
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+WHERE EXISTS (SELECT 1 FROM olap_sale AS s
+              JOIN olap_item AS i ON i.price = s.amount
+              WHERE s.customer_id = c.customer_id AND s.channel = 'web')
+   OR EXISTS (SELECT 1 FROM olap_sale AS s
+              JOIN olap_item AS i ON i.price = s.amount
+              WHERE s.customer_id = c.customer_id AND s.channel = 'catalog')
+ORDER BY 1;
+ customer_id | region 
+-------------+--------
+           1 | north
+           3 | east
+(2 rows)
+
+-- ============================================================================
+-- IN under OR at a join: both sides are NOT NULL columns, so the mark is
+-- the IN test itself.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT c.region, count(*) AS sales, sum(s.amount) AS amount
+FROM olap_sale AS s
+JOIN olap_customer AS c ON c.customer_id = s.customer_id
+WHERE c.region = 'south'
+   OR s.customer_id IN (SELECT customer_id FROM olap_customer
+                        WHERE region = 'east')
+GROUP BY c.region
+ORDER BY 1;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: c.region ASC NULLS LAST
+         ->  Aggregate
+               Group Key: c.region
+               Aggregates: COUNT(*), SUM(s.amount)
+               ->  Filter
+                     Filter: ((c.region = runtime value) OR mark0)
+                     ->  Hash Join
+                           Join Type: Left Mark
+                           Hash Cond: s.customer_id = olap_customer.customer_id
+                           Mark Output: mark0
+                           ->  Hash Join
+                                 Join Type: Inner
+                                 Hash Cond: s.customer_id = c.customer_id
+                                 ->  Table Scan on olap_sale s
+                                       Access Method: iceberg
+                                 ->  Table Scan on olap_customer c
+                                       Access Method: iceberg
+                           ->  Table Scan on olap_customer
+                                 Access Method: iceberg
+                                 Filter: (region = 'east'::text)
+                                 Pushed Filter: (region = 'east'::text)
+(24 rows)
+
+SELECT c.region, count(*) AS sales, sum(s.amount) AS amount
+FROM olap_sale AS s
+JOIN olap_customer AS c ON c.customer_id = s.customer_id
+WHERE c.region = 'south'
+   OR s.customer_id IN (SELECT customer_id FROM olap_customer
+                        WHERE region = 'east')
+GROUP BY c.region
+ORDER BY 1;
+ region | sales | amount 
+--------+-------+--------
+ east   |     2 |  30.00
+ south  |     1 |  20.00
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT c.region, count(*) AS sales, sum(s.amount) AS amount
+FROM olap_sale AS s
+JOIN olap_customer AS c ON c.customer_id = s.customer_id
+WHERE c.region = 'south'
+   OR s.customer_id IN (SELECT customer_id FROM olap_customer
+                        WHERE region = 'east')
+GROUP BY c.region
+ORDER BY 1;
+ region | sales | amount 
+--------+-------+--------
+ east   |     2 |  30.00
+ south  |     1 |  20.00
+(2 rows)
+
+-- ============================================================================
+-- A positive correlated count under DISTINCT is EXISTS. PostgreSQL takes
+-- the correlation shared by both OR branches out of the OR.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT c.region
+FROM olap_customer AS c
+WHERE c.customer_id < 5
+  AND (SELECT count(*) FROM olap_sale AS s
+       WHERE (s.customer_id = c.customer_id AND s.channel = 'web')
+          OR (s.customer_id = c.customer_id AND s.amount > 15)) > 0
+ORDER BY 1;
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: c.region ASC NULLS LAST
+         ->  Aggregate
+               Group Key: c.region
+               ->  Filter
+                     Filter: mark0
+                     ->  Hash Join
+                           Join Type: Left Mark
+                           Hash Cond: c.customer_id = s.customer_id
+                           Mark Output: mark0
+                           ->  Table Scan on olap_customer c
+                                 Access Method: iceberg
+                                 Filter: (customer_id < 5)
+                                 Pushed Filter: (customer_id < 5)
+                           ->  Table Scan on olap_sale s
+                                 Access Method: iceberg
+                                 Filter: ((channel = 'web'::text) OR (amount > '15'::numeric))
+                                 Pushed Filter: ((channel = 'web'::text) OR (amount > '15'::numeric))
+(20 rows)
+
+SELECT DISTINCT c.region
+FROM olap_customer AS c
+WHERE c.customer_id < 5
+  AND (SELECT count(*) FROM olap_sale AS s
+       WHERE (s.customer_id = c.customer_id AND s.channel = 'web')
+          OR (s.customer_id = c.customer_id AND s.amount > 15)) > 0
+ORDER BY 1;
+ region 
+--------
+ east
+ north
+ south
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT DISTINCT c.region
+FROM olap_customer AS c
+WHERE c.customer_id < 5
+  AND (SELECT count(*) FROM olap_sale AS s
+       WHERE (s.customer_id = c.customer_id AND s.channel = 'web')
+          OR (s.customer_id = c.customer_id AND s.amount > 15)) > 0
+ORDER BY 1;
+ region 
+--------
+ east
+ north
+ south
+(3 rows)
+
+-- ============================================================================
+-- text || text as grouping keys: a NULL operand gives NULL, as the CASE
+-- without ELSE does for the rows of quantity 9 or less.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT i.warehouse || '/' || i.item_id::text AS place,
+       i.warehouse || CASE WHEN i.quantity > 9 THEN ':high' END AS level,
+       count(*) AS n
+FROM olap_inventory AS i
+WHERE i.stock_date < DATE '2000-03-01'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+                                                                                               QUERY PLAN                                                                                               
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   PostgreSQL Expression Fallbacks: 1
+   ->  Sort
+         Sort Key: ((warehouse || runtime value) || PostgreSQL expression) ASC NULLS LAST, (warehouse || CASE WHEN (quantity > runtime value) THEN runtime value ELSE runtime value END) ASC NULLS LAST
+         ->  Aggregate
+               Group Key: ((warehouse || runtime value) || PostgreSQL expression), (warehouse || CASE WHEN (quantity > runtime value) THEN runtime value ELSE runtime value END)
+               Aggregates: COUNT(*)
+               ->  Table Scan on olap_inventory i
+                     Access Method: iceberg
+                     Filter: (stock_date < '03-01-2000'::date)
+                     Pushed Filter: (stock_date < '03-01-2000'::date)
+(12 rows)
+
+SELECT i.warehouse || '/' || i.item_id::text AS place,
+       i.warehouse || CASE WHEN i.quantity > 9 THEN ':high' END AS level,
+       count(*) AS n
+FROM olap_inventory AS i
+WHERE i.stock_date < DATE '2000-03-01'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+ place  |   level   | n 
+--------+-----------+---
+ east/1 | east:high | 1
+ east/2 | east:high | 1
+ east/3 |           | 1
+ west/1 |           | 1
+(4 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT i.warehouse || '/' || i.item_id::text AS place,
+       i.warehouse || CASE WHEN i.quantity > 9 THEN ':high' END AS level,
+       count(*) AS n
+FROM olap_inventory AS i
+WHERE i.stock_date < DATE '2000-03-01'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+ place  |   level   | n 
+--------+-----------+---
+ east/1 | east:high | 1
+ east/2 | east:high | 1
+ east/3 |           | 1
+ west/1 |           | 1
+(4 rows)
+
+-- ============================================================================
+-- A UNION in FROM over columns of different types: each column takes the
+-- common type, integer and bigint as bigint, integer and numeric(7,2) as
+-- numeric, and the leaf of the narrower type converts at its exit.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT u.id, count(*) AS sources, sum(u.measure) AS measure
+FROM (SELECT i.item_id::bigint AS id, i.price AS measure
+      FROM olap_item AS i
+      UNION
+      SELECT v.item_id, v.quantity
+      FROM olap_inventory AS v) AS u
+GROUP BY u.id
+ORDER BY u.id;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: (i.item_id)::bigint ASC NULLS LAST
+         ->  Aggregate
+               Group Key: (i.item_id)::bigint
+               Aggregates: COUNT(*), SUM(((i.price)::numeric(12, 2))::numeric)
+               ->  UNION
+                     ->  Projection
+                           ->  Projection
+                                 ->  Table Scan on olap_item i
+                                       Access Method: iceberg
+                     ->  Projection
+                           ->  Projection
+                                 ->  Table Scan on olap_inventory v
+                                       Access Method: iceberg
+(16 rows)
+
+SELECT u.id, count(*) AS sources, sum(u.measure) AS measure
+FROM (SELECT i.item_id::bigint AS id, i.price AS measure
+      FROM olap_item AS i
+      UNION
+      SELECT v.item_id, v.quantity
+      FROM olap_inventory AS v) AS u
+GROUP BY u.id
+ORDER BY u.id;
+ id | sources | measure 
+----+---------+---------
+  1 |       3 |   38.00
+  2 |       5 |   47.00
+  3 |       2 |   30.00
+  4 |       1 |   40.00
+(4 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT u.id, count(*) AS sources, sum(u.measure) AS measure
+FROM (SELECT i.item_id::bigint AS id, i.price AS measure
+      FROM olap_item AS i
+      UNION
+      SELECT v.item_id, v.quantity
+      FROM olap_inventory AS v) AS u
+GROUP BY u.id
+ORDER BY u.id;
+ id | sources | measure 
+----+---------+---------
+  1 |       3 |   38.00
+  2 |       5 |   47.00
+  3 |       2 |   30.00
+  4 |       1 |   40.00
+(4 rows)
+
+-- ============================================================================
+-- HAVING above ROLLUP reads the keys each grouping set nulls: the grand
+-- total passes by its NULL warehouse, the item groups by their sum.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS quantity
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+HAVING warehouse IS NULL OR sum(quantity) > 15
+ORDER BY warehouse, item_id;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Filter
+               Filter: (((warehouse IS NULL) OR (SUM(quantity) > runtime value)))
+               ->  Aggregate
+                     Grouping Sets: (), (warehouse), (warehouse, item_id)
+                     Aggregates: SUM(quantity)
+                     ->  Table Scan on olap_inventory
+                           Access Method: iceberg
+(11 rows)
+
+SELECT warehouse, item_id, sum(quantity) AS quantity
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+HAVING warehouse IS NULL OR sum(quantity) > 15
+ORDER BY warehouse, item_id;
+ warehouse | item_id | quantity 
+-----------+---------+----------
+ east      |       1 |       30
+ east      |       2 |       22
+ east      |         |       52
+ west      |       1 |       16
+ west      |         |       21
+           |         |       73
+(6 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT warehouse, item_id, sum(quantity) AS quantity
+FROM olap_inventory
+GROUP BY ROLLUP (warehouse, item_id)
+HAVING warehouse IS NULL OR sum(quantity) > 15
+ORDER BY warehouse, item_id;
+ warehouse | item_id | quantity 
+-----------+---------+----------
+ east      |       1 |       30
+ east      |       2 |       22
+ east      |         |       52
+ west      |       1 |       16
+ west      |         |       21
+           |         |       73
+(6 rows)
+
+-- ============================================================================
+-- DISTINCT over grouped rows: the warehouses by their distinct per-item
+-- counts.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT warehouse, count(*) AS stocked
+FROM olap_inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, stocked;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: warehouse COLLATE "C", (count(*))
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Aggregate
+                           Group Key: warehouse, item_id
+                           Aggregates: COUNT(*)
+                           ->  Table Scan on olap_inventory
+                                 Access Method: iceberg
+(11 rows)
+
+SELECT DISTINCT warehouse, count(*) AS stocked
+FROM olap_inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, stocked;
+ warehouse | stocked 
+-----------+---------
+ east      |       1
+ east      |       2
+ west      |       2
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT DISTINCT warehouse, count(*) AS stocked
+FROM olap_inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, stocked;
+ warehouse | stocked 
+-----------+---------
+ east      |       1
+ east      |       2
+ west      |       2
+(3 rows)
+
+-- ============================================================================
+-- DISTINCT over a window: one row per warehouse total.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
+FROM olap_inventory
+ORDER BY warehouse;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST
+         ->  Aggregate
+               Group Key: warehouse, SUM(quantity) OVER (PARTITION BY warehouse)
+               ->  WindowAgg
+                     Window: SUM(quantity) OVER (PARTITION BY warehouse)
+                     ->  Table Scan on olap_inventory
+                           Access Method: iceberg
+(10 rows)
+
+SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
+FROM olap_inventory
+ORDER BY warehouse;
+ warehouse | total 
+-----------+-------
+ east      |    52
+ west      |    21
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
+FROM olap_inventory
+ORDER BY warehouse;
+ warehouse | total 
+-----------+-------
+ east      |    52
+ west      |    21
+(2 rows)
+
+-- ============================================================================
+-- Nested DISTINCT in FROM: the distinct warehouses of the distinct
+-- warehouse-item pairs.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT d.warehouse, count(*) AS pairs
+FROM (SELECT DISTINCT p.warehouse, p.item_id
+      FROM (SELECT DISTINCT warehouse, item_id, stock_date
+            FROM olap_inventory) AS p) AS d
+GROUP BY d.warehouse
+ORDER BY d.warehouse;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST
+         ->  Aggregate
+               Group Key: warehouse
+               Aggregates: COUNT(*)
+               ->  Aggregate
+                     Group Key: warehouse, item_id
+                     ->  Aggregate
+                           Group Key: warehouse, item_id, stock_date
+                           ->  Table Scan on olap_inventory
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT d.warehouse, count(*) AS pairs
+FROM (SELECT DISTINCT p.warehouse, p.item_id
+      FROM (SELECT DISTINCT warehouse, item_id, stock_date
+            FROM olap_inventory) AS p) AS d
+GROUP BY d.warehouse
+ORDER BY d.warehouse;
+ warehouse | pairs 
+-----------+-------
+ east      |     3
+ west      |     2
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT d.warehouse, count(*) AS pairs
+FROM (SELECT DISTINCT p.warehouse, p.item_id
+      FROM (SELECT DISTINCT warehouse, item_id, stock_date
+            FROM olap_inventory) AS p) AS d
+GROUP BY d.warehouse
+ORDER BY d.warehouse;
+ warehouse | pairs 
+-----------+-------
+ east      |     3
+ west      |     2
+(2 rows)
+
+-- ============================================================================
+-- An uncorrelated scalar subquery of the top level read only by HAVING
+-- stays PostgreSQL's InitPlan; the engine reads its value at start.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT channel, sum(amount) AS amount
+FROM olap_sale
+GROUP BY channel
+HAVING sum(amount) > (SELECT avg(amount) FROM olap_sale)
+ORDER BY channel;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: channel ASC NULLS LAST
+         ->  Filter
+               Filter: ((SUM(amount) > runtime value::decimal(27, 2)))
+               ->  Aggregate
+                     Group Key: channel
+                     Aggregates: SUM(amount)
+                     ->  Table Scan on olap_sale
+                           Access Method: iceberg
+   InitPlan 1 (returns $0)
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Aggregates: AVG(amount)
+                 ->  Table Scan on olap_sale
+                       Access Method: iceberg
+(18 rows)
+
+SELECT channel, sum(amount) AS amount
+FROM olap_sale
+GROUP BY channel
+HAVING sum(amount) > (SELECT avg(amount) FROM olap_sale)
+ORDER BY channel;
+ channel | amount 
+---------+--------
+ catalog |  30.00
+ store   |  25.00
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT channel, sum(amount) AS amount
+FROM olap_sale
+GROUP BY channel
+HAVING sum(amount) > (SELECT avg(amount) FROM olap_sale)
+ORDER BY channel;
+ channel | amount 
+---------+--------
+ catalog |  30.00
+ store   |  25.00
+(2 rows)
+
+-- ============================================================================
+-- A materialized CTE of one aggregate row read by the HAVING subqueries of
+-- both leaves of a UNION ALL in FROM: the engine computes the CTE once for
+-- every reader.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH total AS MATERIALIZED (
+    SELECT sum(amount) AS amount FROM olap_sale
+)
+SELECT u.kind, count(*) AS names
+FROM (SELECT 'channel' AS kind, s.channel AS name
+      FROM olap_sale AS s
+      GROUP BY s.channel
+      HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)
+      UNION ALL
+      SELECT 'region', c.region
+      FROM olap_customer AS c
+      JOIN olap_sale AS s ON s.customer_id = c.customer_id
+      GROUP BY c.region
+      HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)) AS u
+GROUP BY u.kind
+ORDER BY u.kind;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ GroupAggregate
+   Group Key: "*SELECT* 1".kind
+   CTE total
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Aggregates: SUM(amount)
+                 ->  Table Scan on olap_sale
+                       Access Method: iceberg
+   ->  Sort
+         Sort Key: "*SELECT* 1".kind
+         ->  Append
+               ->  Subquery Scan on "*SELECT* 1"
+                     ->  HashAggregate
+                           Group Key: s.channel
+                           Filter: (sum(s.amount) > $1)
+                           InitPlan 2 (returns $1)
+                             ->  CTE Scan on total t
+                           ->  Custom Scan (lagodb-iceberg) on olap_sale s
+               ->  Subquery Scan on "*SELECT* 2"
+                     ->  HashAggregate
+                           Group Key: c.region
+                           Filter: (sum(s_1.amount) > $2)
+                           InitPlan 3 (returns $2)
+                             ->  CTE Scan on total t_1
+                           ->  Hash Join
+                                 Hash Cond: (c.customer_id = s_1.customer_id)
+                                 ->  Custom Scan (lagodb-iceberg) on olap_customer c
+                                 ->  Hash
+                                       ->  Custom Scan (lagodb-iceberg) on olap_sale s_1
+(30 rows)
+
+WITH total AS MATERIALIZED (
+    SELECT sum(amount) AS amount FROM olap_sale
+)
+SELECT u.kind, count(*) AS names
+FROM (SELECT 'channel' AS kind, s.channel AS name
+      FROM olap_sale AS s
+      GROUP BY s.channel
+      HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)
+      UNION ALL
+      SELECT 'region', c.region
+      FROM olap_customer AS c
+      JOIN olap_sale AS s ON s.customer_id = c.customer_id
+      GROUP BY c.region
+      HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)) AS u
+GROUP BY u.kind
+ORDER BY u.kind;
+  kind   | names 
+---------+-------
+ channel |     2
+ region  |     3
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH total AS MATERIALIZED (
+    SELECT sum(amount) AS amount FROM olap_sale
+)
+SELECT u.kind, count(*) AS names
+FROM (SELECT 'channel' AS kind, s.channel AS name
+      FROM olap_sale AS s
+      GROUP BY s.channel
+      HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)
+      UNION ALL
+      SELECT 'region', c.region
+      FROM olap_customer AS c
+      JOIN olap_sale AS s ON s.customer_id = c.customer_id
+      GROUP BY c.region
+      HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)) AS u
+GROUP BY u.kind
+ORDER BY u.kind;
+  kind   | names 
+---------+-------
+ channel |     2
+ region  |     3
+(2 rows)
+
+-- ============================================================================
+-- The same CTE read by a top-level HAVING.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH total AS MATERIALIZED (
+    SELECT sum(amount) AS amount FROM olap_sale
+)
+SELECT c.region, sum(s.amount) AS amount
+FROM olap_customer AS c
+JOIN olap_sale AS s ON s.customer_id = c.customer_id
+GROUP BY c.region
+HAVING sum(s.amount) > (SELECT 0.3 * t.amount FROM total AS t)
+ORDER BY c.region;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Sort
+   Sort Key: c.region COLLATE "C"
+   CTE total
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Aggregates: SUM(amount)
+                 ->  Table Scan on olap_sale
+                       Access Method: iceberg
+   InitPlan 2 (returns $1)
+     ->  CTE Scan on total t
+   ->  HashAggregate
+         Group Key: c.region
+         Filter: (sum(s.amount) > $1)
+         ->  Hash Join
+               Hash Cond: (c.customer_id = s.customer_id)
+               ->  Custom Scan (lagodb-iceberg) on olap_customer c
+               ->  Hash
+                     ->  Custom Scan (lagodb-iceberg) on olap_sale s
+(19 rows)
+
+WITH total AS MATERIALIZED (
+    SELECT sum(amount) AS amount FROM olap_sale
+)
+SELECT c.region, sum(s.amount) AS amount
+FROM olap_customer AS c
+JOIN olap_sale AS s ON s.customer_id = c.customer_id
+GROUP BY c.region
+HAVING sum(s.amount) > (SELECT 0.3 * t.amount FROM total AS t)
+ORDER BY c.region;
+ region | amount 
+--------+--------
+ east   |  30.00
+ south  |  20.00
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH total AS MATERIALIZED (
+    SELECT sum(amount) AS amount FROM olap_sale
+)
+SELECT c.region, sum(s.amount) AS amount
+FROM olap_customer AS c
+JOIN olap_sale AS s ON s.customer_id = c.customer_id
+GROUP BY c.region
+HAVING sum(s.amount) > (SELECT 0.3 * t.amount FROM total AS t)
+ORDER BY c.region;
+ region | amount 
+--------+--------
+ east   |  30.00
+ south  |  20.00
+(2 rows)
+
+-- ============================================================================
+-- A scalar subquery in the HAVING of a CTE's query that reads no outer CTE:
+-- the CTE's plan is dropped and the subquery stays PostgreSQL's InitPlan,
+-- moved to the top of the plan for the engine to read. Customers 2 and 3 sold
+-- more than half the largest sale.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH best AS MATERIALIZED (
+    SELECT customer_id
+    FROM olap_sale
+    GROUP BY customer_id
+    HAVING sum(amount) > (SELECT 0.5 * max(amount) FROM olap_sale)
+)
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+JOIN best AS b ON b.customer_id = c.customer_id
+ORDER BY 1;
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: c.customer_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Projection
+                                 ->  Filter
+                                       Filter: ((SUM(olap_sale.amount) > runtime value::decimal(27, 2)))
+                                       ->  Aggregate
+                                             Group Key: olap_sale.customer_id
+                                             Aggregates: SUM(olap_sale.amount)
+                                             ->  Table Scan on olap_sale
+                                                   Access Method: iceberg
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: c.customer_id = olap_sale.customer_id
+                           ->  Table Scan on olap_customer c
+                                 Access Method: iceberg
+                           ->  CTE Scan
+                                 CTE Name: cte1
+   InitPlan 1 (returns $0)
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Aggregates: MAX(amount)
+                 ->  Table Scan on olap_sale
+                       Access Method: iceberg
+(30 rows)
+
+WITH best AS MATERIALIZED (
+    SELECT customer_id
+    FROM olap_sale
+    GROUP BY customer_id
+    HAVING sum(amount) > (SELECT 0.5 * max(amount) FROM olap_sale)
+)
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+JOIN best AS b ON b.customer_id = c.customer_id
+ORDER BY 1;
+ customer_id | region 
+-------------+--------
+           2 | south
+           3 | east
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH best AS MATERIALIZED (
+    SELECT customer_id
+    FROM olap_sale
+    GROUP BY customer_id
+    HAVING sum(amount) > (SELECT 0.5 * max(amount) FROM olap_sale)
+)
+SELECT c.customer_id, c.region
+FROM olap_customer AS c
+JOIN best AS b ON b.customer_id = c.customer_id
+ORDER BY 1;
+ customer_id | region 
+-------------+--------
+           2 | south
+           3 | east
+(2 rows)
+
+-- ============================================================================
+-- Scalar subqueries in the WHERE of a grouped subquery in FROM are
+-- InitPlans of the subquery's level, whose plan the CustomScan omits:
+-- they move to the top of the plan, and the engine reads their values.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT r.customer_id, r.total, c.region
+FROM (SELECT s.customer_id, sum(s.amount) AS total
+      FROM olap_sale AS s
+      WHERE s.customer_id BETWEEN (SELECT min(item_id) FROM olap_item)
+                              AND (SELECT max(item_id) - 1 FROM olap_item)
+      GROUP BY s.customer_id) AS r
+JOIN olap_customer AS c ON c.customer_id = r.customer_id
+ORDER BY r.customer_id;
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: s.customer_id ASC NULLS LAST
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: s.customer_id = c.customer_id
+                     ->  Aggregate
+                           Group Key: s.customer_id
+                           Aggregates: SUM(s.amount)
+                           ->  Table Scan on olap_sale s
+                                 Access Method: iceberg
+                                 Filter: (customer_id >= $1) AND (customer_id <= $2)
+                     ->  Table Scan on olap_customer c
+                           Access Method: iceberg
+   InitPlan 1 (returns $0)
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Aggregates: MIN(item_id)
+                 ->  Table Scan on olap_item
+                       Access Method: iceberg
+   InitPlan 2 (returns $1)
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Aggregates: MAX(item_id)
+                 ->  Table Scan on olap_item
+                       Access Method: iceberg
+(30 rows)
+
+SELECT r.customer_id, r.total, c.region
+FROM (SELECT s.customer_id, sum(s.amount) AS total
+      FROM olap_sale AS s
+      WHERE s.customer_id BETWEEN (SELECT min(item_id) FROM olap_item)
+                              AND (SELECT max(item_id) - 1 FROM olap_item)
+      GROUP BY s.customer_id) AS r
+JOIN olap_customer AS c ON c.customer_id = r.customer_id
+ORDER BY r.customer_id;
+ customer_id | total | region 
+-------------+-------+--------
+           1 | 15.00 | north
+           2 | 20.00 | south
+           3 | 30.00 | east
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT r.customer_id, r.total, c.region
+FROM (SELECT s.customer_id, sum(s.amount) AS total
+      FROM olap_sale AS s
+      WHERE s.customer_id BETWEEN (SELECT min(item_id) FROM olap_item)
+                              AND (SELECT max(item_id) - 1 FROM olap_item)
+      GROUP BY s.customer_id) AS r
+JOIN olap_customer AS c ON c.customer_id = r.customer_id
+ORDER BY r.customer_id;
+ customer_id | total | region 
+-------------+-------+--------
+           1 | 15.00 | north
+           2 | 20.00 | south
+           3 | 30.00 | east
+(3 rows)
+
+-- ============================================================================
+-- A CTE read twice whose IN subquery, pulled up into a semi join, compares
+-- with a scalar subquery: the InitPlan of the CTE's level moves to the top
+-- of the plan with the CTE's plan dropped.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+WITH east_dates AS (
+    SELECT v.item_id, sum(v.quantity) AS total
+    FROM olap_inventory AS v
+    WHERE v.stock_date IN (
+        SELECT w.stock_date
+        FROM olap_inventory AS w
+        WHERE w.warehouse = (SELECT min(warehouse) FROM olap_inventory))
+    GROUP BY v.item_id
+)
+SELECT a.item_id, a.total, b.item_id AS next_item, b.total AS next_total
+FROM east_dates AS a
+JOIN east_dates AS b ON b.item_id = a.item_id + 1
+ORDER BY a.item_id;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Sort
+   Sort Key: a.item_id
+   CTE east_dates
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Aggregate
+                 Group Key: v.item_id
+                 Aggregates: SUM(v.quantity)
+                 ->  Hash Join
+                       Join Type: Left Semi
+                       Hash Cond: v.stock_date = w.stock_date
+                       ->  Table Scan on olap_inventory v
+                             Access Method: iceberg
+                       ->  Table Scan on olap_inventory w
+                             Access Method: iceberg
+                             Filter: (warehouse = $1)
+           InitPlan 1 (returns $0)
+             ->  Aggregate
+                   ->  Custom Scan (lagodb-iceberg) on olap_inventory
+   ->  Nested Loop
+         Join Filter: ((a.item_id + 1) = b.item_id)
+         ->  CTE Scan on east_dates a
+         ->  CTE Scan on east_dates b
+(23 rows)
+
+WITH east_dates AS (
+    SELECT v.item_id, sum(v.quantity) AS total
+    FROM olap_inventory AS v
+    WHERE v.stock_date IN (
+        SELECT w.stock_date
+        FROM olap_inventory AS w
+        WHERE w.warehouse = (SELECT min(warehouse) FROM olap_inventory))
+    GROUP BY v.item_id
+)
+SELECT a.item_id, a.total, b.item_id AS next_item, b.total AS next_total
+FROM east_dates AS a
+JOIN east_dates AS b ON b.item_id = a.item_id + 1
+ORDER BY a.item_id;
+ item_id | total | next_item | next_total 
+---------+-------+-----------+------------
+       1 |    30 |         2 |         22
+       2 |    22 |         3 |           
+(2 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH east_dates AS (
+    SELECT v.item_id, sum(v.quantity) AS total
+    FROM olap_inventory AS v
+    WHERE v.stock_date IN (
+        SELECT w.stock_date
+        FROM olap_inventory AS w
+        WHERE w.warehouse = (SELECT min(warehouse) FROM olap_inventory))
+    GROUP BY v.item_id
+)
+SELECT a.item_id, a.total, b.item_id AS next_item, b.total AS next_total
+FROM east_dates AS a
+JOIN east_dates AS b ON b.item_id = a.item_id + 1
+ORDER BY a.item_id;
+ item_id | total | next_item | next_total 
+---------+-------+-----------+------------
+       1 |    30 |         2 |         22
+       2 |    22 |         3 |           
+(2 rows)
+
+-- ============================================================================
+-- A grouped scalar subquery in the HAVING of a subquery in FROM, which
+-- the engine cannot prove one row: PostgreSQL computes it as an InitPlan
+-- moved to the top of the plan, and the engine reads its value.
+-- ============================================================================
+SET lagodb.query_offload_mode = 'force';
+EXPLAIN (COSTS OFF)
+SELECT g.channel, g.amount
+FROM (SELECT channel, avg(amount) AS amount
+      FROM olap_sale
+      GROUP BY channel
+      HAVING avg(amount) >= (SELECT avg(amount)
+                             FROM olap_sale
+                             WHERE channel = 'store'
+                             GROUP BY channel)) AS g
+JOIN olap_customer AS c ON c.region = 'east'
+ORDER BY g.channel;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: olap_sale.channel ASC NULLS LAST
+         ->  Nested Loop
+               Join Type: Inner
+               ->  Filter
+                     Filter: ((AVG(olap_sale.amount) >= runtime value::decimal(11, 6)))
+                     ->  Aggregate
+                           Group Key: olap_sale.channel
+                           Aggregates: AVG(olap_sale.amount)
+                           ->  Table Scan on olap_sale
+                                 Access Method: iceberg
+               ->  Table Scan on olap_customer c
+                     Access Method: iceberg
+                     Filter: (region = 'east'::text)
+                     Pushed Filter: (region = 'east'::text)
+   InitPlan 1 (returns $0)
+     ->  Custom Scan (LagoDB Query Offload)
+           Engine: DataFusion
+           ->  Projection
+                 ->  Aggregate
+                       Group Key: channel
+                       Aggregates: AVG(amount)
+                       ->  Table Scan on olap_sale
+                             Access Method: iceberg
+                             Filter: (channel = 'store'::text)
+                             Pushed Filter: (channel = 'store'::text)
+(28 rows)
+
+SELECT g.channel, g.amount
+FROM (SELECT channel, avg(amount) AS amount
+      FROM olap_sale
+      GROUP BY channel
+      HAVING avg(amount) >= (SELECT avg(amount)
+                             FROM olap_sale
+                             WHERE channel = 'store'
+                             GROUP BY channel)) AS g
+JOIN olap_customer AS c ON c.region = 'east'
+ORDER BY g.channel;
+ channel |  amount   
+---------+-----------
+ catalog | 30.000000
+ catalog | 30.000000
+ store   | 12.500000
+ store   | 12.500000
+(4 rows)
+
+SET lagodb.query_offload_mode = 'off';
+SELECT g.channel, g.amount
+FROM (SELECT channel, avg(amount) AS amount
+      FROM olap_sale
+      GROUP BY channel
+      HAVING avg(amount) >= (SELECT avg(amount)
+                             FROM olap_sale
+                             WHERE channel = 'store'
+                             GROUP BY channel)) AS g
+JOIN olap_customer AS c ON c.region = 'east'
+ORDER BY g.channel;
+ channel |       amount        
+---------+---------------------
+ catalog | 30.0000000000000000
+ catalog | 30.0000000000000000
+ store   | 12.5000000000000000
+ store   | 12.5000000000000000
+(4 rows)
+
+-- ============================================================================
+-- A CTE read twice in a parallel run: its pre-stage writes each task's rows
+-- to the run's shared files before the main plan's tasks read them. The
+-- thirty-three separately written files form at least two source work
+-- groups, as in query_offload_parallel.sql.
+-- ============================================================================
+CREATE TABLE olap_event (
+    event_id integer,
+    item_id integer,
+    quantity integer
+) USING iceberg;
+\set ECHO none
+\i include/explain_text.sql
+-- Text EXPLAIN helper that preserves plan shape while masking unstable
+-- PostgreSQL and LagoDB metrics across PG15-PG18.
+CREATE FUNCTION pg_temp.explain_text(
+    query text,
+    analyze_plan boolean DEFAULT false,
+    verbose_plan boolean DEFAULT false,
+    costs boolean DEFAULT false,
+    timing boolean DEFAULT false,
+    mask_local_memory boolean DEFAULT false
+) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    ln text;
+BEGIN
+    SET LOCAL jit = off;
+    FOR ln IN
+        EXECUTE format(
+            'EXPLAIN (ANALYZE %s, VERBOSE %s, COSTS %s, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
+            analyze_plan::text, verbose_plan::text, costs::text, timing::text, query)
+    LOOP
+        IF costs THEN
+            ln := regexp_replace(ln, 'cost=\d+\.\d\d\.\.\d+\.\d\d', 'cost=N..N');
+            ln := regexp_replace(ln, 'width=\d+', 'width=N');
+            ln := regexp_replace(ln, '(Estimated Bytes Read): [1-9][0-9]* bytes', '\1: N bytes');
+            ln := regexp_replace(ln, '(Provider Startup Cost): \d+\.\d\d', '\1: N');
+        END IF;
+        IF analyze_plan THEN
+            ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
+                                 'actual rows=N loops=N');
+            ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            IF mask_local_memory THEN
+                ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
+                                     '\1: N');
+            END IF;
+            IF timing THEN
+                ln := regexp_replace(ln, '\d+\.\d+ ms', 'N ms', 'g');
+            END IF;
+        END IF;
+        RETURN NEXT ln;
+    END LOOP;
+END;
+$$;
+SET lagodb.customscan_mode = 'off';
+SET lagodb.query_offload_parallel_min_scan_rows = 0;
+SET max_parallel_workers_per_gather = 2;
+SET lagodb.query_offload_mode = 'force';
+SELECT pg_temp.explain_text($$
+WITH per_item AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity, count(*) AS events
+    FROM olap_event
+    GROUP BY item_id
+)
+SELECT a.item_id, a.quantity, b.events
+FROM per_item AS a
+JOIN per_item AS b ON b.item_id = a.item_id
+WHERE a.quantity > 100
+ORDER BY a.item_id
+$$, analyze_plan => true, mask_local_memory => true);
+                              explain_text                               
+-------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
+   Engine: DataFusion
+   Execution Mode: Parallel
+   Maximum Launched Workers: 2
+   Parallel Runs: 1
+   Maximum Worker Fragment Peak Memory Bytes: N
+   Maximum Worker Participant Peak Memory Bytes: N
+   Local Engine Peak Memory Bytes: N
+   ->  Sort
+         Sort Key: item_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: item_id
+                                 Aggregates: SUM(quantity), COUNT(*)
+                                 ->  Table Scan on olap_event
+                                       Access Method: iceberg
+                                       Actual Input Batches: 33
+                                       Actual Input Rows: 33
+                                       Scan Tasks: 33
+                                       Data Files Selected: 33
+                                       Data Files Pruned: 0
+                                       Selected File Bytes: 43263
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: item_id = item_id
+                           ->  Filter
+                                 Filter: (SUM(quantity) > runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                           ->  CTE Scan
+                                 CTE Name: cte1
+(34 rows)
+
+WITH per_item AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity, count(*) AS events
+    FROM olap_event
+    GROUP BY item_id
+)
+SELECT a.item_id, a.quantity, b.events
+FROM per_item AS a
+JOIN per_item AS b ON b.item_id = a.item_id
+WHERE a.quantity > 100
+ORDER BY a.item_id;
+ item_id | quantity | events 
+---------+----------+--------
+       1 |      432 |      8
+       2 |      459 |      9
+       3 |      384 |      8
+       4 |      408 |      8
+(4 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH per_item AS MATERIALIZED (
+    SELECT item_id, sum(quantity) AS quantity, count(*) AS events
+    FROM olap_event
+    GROUP BY item_id
+)
+SELECT a.item_id, a.quantity, b.events
+FROM per_item AS a
+JOIN per_item AS b ON b.item_id = a.item_id
+WHERE a.quantity > 100
+ORDER BY a.item_id;
+ item_id | quantity | events 
+---------+----------+--------
+       1 |      432 |      8
+       2 |      459 |      9
+       3 |      384 |      8
+       4 |      408 |      8
+(4 rows)
+
+-- A CTE over a one-file table has no distributable stage: its pre-stage
+-- runs as one worker task, which alone reads the table, while the main
+-- plan's tasks share the thirty-three files.
+SET lagodb.query_offload_mode = 'force';
+SELECT pg_temp.explain_text($$
+WITH priced AS MATERIALIZED (
+    SELECT item_id, price FROM olap_item WHERE price > 15
+)
+SELECT e.item_id, count(*) AS events, sum(e.quantity) AS quantity,
+       max(p.price) AS price
+FROM olap_event AS e
+JOIN priced AS p ON p.item_id = e.item_id
+GROUP BY e.item_id
+ORDER BY e.item_id
+$$, analyze_plan => true, mask_local_memory => true);
+                                  explain_text                                   
+---------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
+   Engine: DataFusion
+   Execution Mode: Parallel
+   Maximum Launched Workers: 2
+   Parallel Runs: 1
+   Maximum Worker Fragment Peak Memory Bytes: N
+   Maximum Worker Participant Peak Memory Bytes: N
+   Local Engine Peak Memory Bytes: N
+   ->  Sort
+         Sort Key: e.item_id ASC NULLS LAST
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Projection
+                           ->  Table Scan on olap_item
+                                 Access Method: iceberg
+                                 Filter: (price > '15'::numeric)
+                                 Pushed Filter: (price > '15'::numeric)
+                                 Actual Input Batches: 1
+                                 Actual Input Rows: 3
+                                 Scan Tasks: 1
+                                 Data Files Selected: 1
+                                 Data Files Pruned: 0
+                                 Selected File Bytes: 979
+               ->  Aggregate
+                     Group Key: e.item_id
+                     Aggregates: COUNT(*), SUM(e.quantity), MAX(olap_item.price)
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: e.item_id = olap_item.item_id
+                           ->  Table Scan on olap_event e
+                                 Access Method: iceberg
+                                 Actual Input Batches: 33
+                                 Actual Input Rows: 33
+                                 Scan Tasks: 33
+                                 Data Files Selected: 33
+                                 Data Files Pruned: 0
+                                 Selected File Bytes: 43263
+                           ->  CTE Scan
+                                 CTE Name: cte1
+(40 rows)
+
+WITH priced AS MATERIALIZED (
+    SELECT item_id, price FROM olap_item WHERE price > 15
+)
+SELECT e.item_id, count(*) AS events, sum(e.quantity) AS quantity,
+       max(p.price) AS price
+FROM olap_event AS e
+JOIN priced AS p ON p.item_id = e.item_id
+GROUP BY e.item_id
+ORDER BY e.item_id;
+ item_id | events | quantity | price 
+---------+--------+----------+-------
+       2 |      9 |      459 | 20.00
+       3 |      8 |      384 | 30.00
+       4 |      8 |      408 | 40.00
+(3 rows)
+
+SET lagodb.query_offload_mode = 'off';
+WITH priced AS MATERIALIZED (
+    SELECT item_id, price FROM olap_item WHERE price > 15
+)
+SELECT e.item_id, count(*) AS events, sum(e.quantity) AS quantity,
+       max(p.price) AS price
+FROM olap_event AS e
+JOIN priced AS p ON p.item_id = e.item_id
+GROUP BY e.item_id
+ORDER BY e.item_id;
+ item_id | events | quantity | price 
+---------+--------+----------+-------
+       2 |      9 |      459 | 20.00
+       3 |      8 |      384 | 30.00
+       4 |      8 |      408 | 40.00
+(3 rows)
+
+RESET max_parallel_workers_per_gather;
+RESET lagodb.query_offload_parallel_min_scan_rows;
+RESET lagodb.customscan_mode;
+RESET lagodb.query_offload_mode;
+DROP TABLE olap_event;
+DROP TABLE olap_sale;
+DROP TABLE olap_customer;
+DROP TABLE olap_inventory;
+DROP TABLE olap_item;

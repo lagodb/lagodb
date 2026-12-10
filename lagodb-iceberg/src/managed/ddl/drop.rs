@@ -8,9 +8,7 @@ use lagodb_core::options::TableOptions;
 
 use crate::managed::ManagedResult;
 use crate::managed::catalog::metadata_table::IcebergMetadata;
-use crate::managed::storage::{
-    LocalTableRoot, ManagedTableLocation, StorageContext,
-};
+use crate::managed::storage::{LocalTableRoot, ManagedTableLocation, StorageContext};
 use crate::managed::transaction::ManagedTransaction;
 
 enum TableRootCleanup {

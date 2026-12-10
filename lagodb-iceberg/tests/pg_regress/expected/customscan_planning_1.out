@@ -1,0 +1,754 @@
+--
+-- CUSTOMSCAN PLANNING
+--
+-- Managed Iceberg CustomScan path eligibility, security and join-clause
+-- movability gates, scan-tuple projection layouts, and plan-reference
+-- (rtoffset) remapping.
+--
+-- Scope and boundaries:
+--   - Managed tables (USING iceberg) only; foreign Iceberg tables use the
+--     FDW planner (iceberg_fdw_*.sql).
+--   - Predicate pushdown coverage, conservative pruning, and path costing
+--     live in customscan_pushdown.sql.
+--   - Parameterized paths, PARAM_EXTERN/PARAM_EXEC binding, and rescan
+--     pruning live in customscan_parameters.sql.
+--   - Full DML semantics, COPY, and inheritance DDL live in
+--     iceberg_writes.sql and table_ddl.sql.
+--   - Upper query offload is disabled to isolate relation-level CustomScan
+--     planning.
+--
+DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
+CREATE EXTENSION lagodb_iceberg;
+CREATE SCHEMA customscan_planning_test;
+SET search_path = customscan_planning_test, public;
+SET lagodb.query_offload_mode = 'off';
+SET lagodb.customscan_mode = 'force';
+--
+-- Eligibility gates: DML targets, rowmarks, TABLESAMPLE, system columns,
+-- and inheritance
+--
+CREATE TABLE dml_lake (
+    k integer,
+    v integer
+) USING iceberg;
+INSERT INTO dml_lake VALUES (1, 100), (2, 200), (3, 300);
+CREATE TABLE dml_other (
+    k integer,
+    v integer
+);
+INSERT INTO dml_other VALUES (1, 0), (2, 0);
+-- Managed DML targets plan ModifyTarget CustomScans under force mode and
+-- fall back to native SeqScan when CustomScan is disabled.
+EXPLAIN (COSTS OFF)
+UPDATE dml_lake SET v = v + 1 WHERE k = 1;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Custom Scan (LagoDBModifyTable)
+   Executor: LagoDB ModifyTable fork
+   ->  Update on dml_lake
+         ->  Custom Scan (lagodb-iceberg) on dml_lake
+               Scan Purpose: ModifyTarget
+               Pushed Filter: (k = 1)
+(6 rows)
+
+SET lagodb.customscan_mode = 'off';
+EXPLAIN (COSTS OFF)
+UPDATE dml_lake SET v = v + 1 WHERE k = 1;
+             QUERY PLAN              
+-------------------------------------
+ Custom Scan (LagoDBModifyTable)
+   Executor: LagoDB ModifyTable fork
+   ->  Update on dml_lake
+         ->  Seq Scan on dml_lake
+               Filter: (k = 1)
+(5 rows)
+
+SET lagodb.customscan_mode = 'force';
+EXPLAIN (COSTS OFF)
+DELETE FROM dml_lake WHERE k = 1;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Custom Scan (LagoDBModifyTable)
+   Executor: LagoDB ModifyTable fork
+   ->  Delete on dml_lake
+         ->  Custom Scan (lagodb-iceberg) on dml_lake
+               Scan Purpose: ModifyTarget
+               Pushed Filter: (k = 1)
+(6 rows)
+
+EXPLAIN (COSTS OFF)
+MERGE INTO dml_lake AS t
+USING (VALUES (1, 999)) AS s(k, v)
+ON t.k = s.k
+WHEN MATCHED THEN UPDATE SET v = s.v;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Custom Scan (LagoDBModifyTable)
+   Executor: LagoDB ModifyTable fork
+   ->  Merge on dml_lake t
+         ->  Custom Scan (lagodb-iceberg) on dml_lake t
+               Scan Purpose: ModifyTarget
+               Pushed Filter: (k = 1)
+(6 rows)
+
+-- Rowmarks (UPDATE ... FROM source, FOR UPDATE, FOR SHARE) reject
+-- CustomScan even under force mode.
+EXPLAIN (COSTS OFF)
+UPDATE dml_other AS o
+SET v = l.v
+FROM dml_lake AS l
+WHERE o.k = l.k;
+                QUERY PLAN                
+------------------------------------------
+ Update on dml_other o
+   ->  Hash Join
+         Hash Cond: (o.k = l.k)
+         ->  Seq Scan on dml_other o
+         ->  Hash
+               ->  Seq Scan on dml_lake l
+(6 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT k, v FROM dml_lake WHERE k = 1 FOR UPDATE;
+         QUERY PLAN         
+----------------------------
+ LockRows
+   ->  Seq Scan on dml_lake
+         Filter: (k = 1)
+(3 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT k, v FROM dml_lake WHERE k = 1 FOR SHARE;
+         QUERY PLAN         
+----------------------------
+ LockRows
+   ->  Seq Scan on dml_lake
+         Filter: (k = 1)
+(3 rows)
+
+-- TABLESAMPLE rejects CustomScan and keeps PostgreSQL's Sample Scan.
+EXPLAIN (COSTS OFF)
+SELECT k, v FROM dml_lake TABLESAMPLE SYSTEM (50);
+           QUERY PLAN            
+---------------------------------
+ Sample Scan on dml_lake
+   Sampling: system ('50'::real)
+(2 rows)
+
+-- Heap-specific system columns reject CustomScan (tableoid stays eligible
+-- and is covered with projection layouts below).
+EXPLAIN (COSTS OFF)
+SELECT ctid FROM dml_lake WHERE k = 1;
+      QUERY PLAN      
+----------------------
+ Seq Scan on dml_lake
+   Filter: (k = 1)
+(2 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT xmin, xmax FROM dml_lake WHERE k = 1;
+      QUERY PLAN      
+----------------------
+ Seq Scan on dml_lake
+   Filter: (k = 1)
+(2 rows)
+
+-- Inheritance rejects the inh = true parent RTE so PostgreSQL expands the
+-- parent into member CustomScans under Append (SELECT) and ModifyTable (DML).
+CREATE TABLE inh_parent (k integer, v integer) USING iceberg;
+CREATE TABLE inh_child () INHERITS (inh_parent) USING iceberg;
+INSERT INTO inh_parent VALUES (1, 10);
+INSERT INTO inh_child VALUES (2, 20);
+EXPLAIN (COSTS OFF)
+SELECT k, v FROM inh_parent ORDER BY k;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Sort
+   Sort Key: inh_parent.k
+   ->  Append
+         ->  Custom Scan (lagodb-iceberg) on inh_parent inh_parent_1
+         ->  Custom Scan (lagodb-iceberg) on inh_child inh_parent_2
+(5 rows)
+
+EXPLAIN (COSTS OFF)
+UPDATE inh_parent SET v = v + 1 WHERE k >= 1;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Custom Scan (LagoDBModifyTable)
+   Executor: LagoDB ModifyTable fork
+   ->  Update on inh_parent
+         Update on inh_parent inh_parent_1
+         Update on inh_child inh_parent_2
+         ->  Result
+               ->  Append
+                     ->  Custom Scan (lagodb-iceberg) on inh_parent inh_parent_1
+                           Scan Purpose: ModifyTarget
+                           Pushed Filter: (k >= 1)
+                     ->  Custom Scan (lagodb-iceberg) on inh_child inh_parent_2
+                           Scan Purpose: ModifyTarget
+                           Pushed Filter: (k >= 1)
+(13 rows)
+
+UPDATE inh_parent SET v = v + 1 WHERE k >= 1;
+SELECT k, v FROM inh_parent ORDER BY k;
+ k | v  
+---+----
+ 1 | 11
+ 2 | 21
+(2 rows)
+
+DELETE FROM inh_parent WHERE k = 1;
+SELECT k, v FROM inh_parent ORDER BY k;
+ k | v  
+---+----
+ 2 | 21
+(1 row)
+
+--
+-- Row-level security, security barriers, and join-clause movability
+--
+CREATE TABLE sm_lake (
+    k integer,
+    payload text
+) USING iceberg;
+INSERT INTO sm_lake VALUES
+    (1, 'one'),
+    (2, 'two'),
+    (3, 'three'),
+    (4, 'four'),
+    (5, 'five');
+CREATE TABLE sm_other (
+    k integer,
+    v integer
+) USING iceberg;
+INSERT INTO sm_other VALUES
+    (1, 100),
+    (3, 3),
+    (5, 500);
+-- RLS attaches security_level = 0 quals to baserestrictinfo while query
+-- WHERE clauses carry security_level = 1. restriction_is_securely_promotable
+-- allows leakproof (k <= 4) to push down, blocks non-leakproof OR widening
+-- on ((k = 1 AND 1 / (k - 1) = 0) OR k = 4), and preserves RLS-first qual
+-- ordering so hidden row k = 1 never triggers division by zero.
+CREATE ROLE customscan_planning_rls_user;
+GRANT USAGE ON SCHEMA customscan_planning_test TO customscan_planning_rls_user;
+GRANT SELECT ON sm_lake TO customscan_planning_rls_user;
+ALTER TABLE sm_lake ENABLE ROW LEVEL SECURITY;
+CREATE POLICY sm_lake_even ON sm_lake FOR SELECT USING (k % 2 = 0);
+SET ROLE customscan_planning_rls_user;
+EXPLAIN (COSTS OFF)
+SELECT k, payload
+FROM sm_lake
+WHERE k <= 4
+  AND ((k = 1 AND (1 / (k - 1)) = 0) OR k = 4)
+ORDER BY k;
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Custom Scan (lagodb-iceberg) on sm_lake
+         Filter: (((k % 2) = 0) AND (((k = 1) AND ((1 / (k - 1)) = 0)) OR (k = 4)))
+         Pushed Filter: (k <= 4)
+(5 rows)
+
+SELECT k, payload
+FROM sm_lake
+WHERE k <= 4
+  AND ((k = 1 AND (1 / (k - 1)) = 0) OR k = 4)
+ORDER BY k;
+ k | payload 
+---+---------
+ 4 | four
+(1 row)
+
+RESET ROLE;
+ALTER TABLE sm_lake DISABLE ROW LEVEL SECURITY;
+DROP POLICY sm_lake_even ON sm_lake;
+REVOKE SELECT ON sm_lake FROM customscan_planning_rls_user;
+REVOKE USAGE ON SCHEMA customscan_planning_test FROM customscan_planning_rls_user;
+DROP ROLE customscan_planning_rls_user;
+-- A security_barrier view keeps non-leakproof outer predicates above the
+-- Subquery Scan while pushing the inner barrier predicate to CustomScan.
+CREATE VIEW sm_secure_view
+    WITH (security_barrier = true)
+    AS SELECT k, payload FROM sm_lake WHERE k >= 2;
+EXPLAIN (COSTS OFF)
+SELECT k, payload
+FROM sm_secure_view
+WHERE (1 / (k - 1)) = 1
+ORDER BY k;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Sort Key: sm_secure_view.k
+   ->  Subquery Scan on sm_secure_view
+         Filter: ((1 / (sm_secure_view.k - 1)) = 1)
+         ->  Custom Scan (lagodb-iceberg) on sm_lake
+               Pushed Filter: (k >= 2)
+(6 rows)
+
+SELECT k, payload
+FROM sm_secure_view
+WHERE (1 / (k - 1)) = 1
+ORDER BY k;
+ k | payload 
+---+---------
+ 2 | two
+(1 row)
+
+-- In a Nested Loop Left Join, join_clause_is_movable_to keeps other.k = lake.k
+-- off the non-nullable outer lake scan while allowing parameterization of the
+-- nullable inner other scan, preserving NULL-extended rows for keys 2 and 4.
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_material = off;
+EXPLAIN (COSTS OFF)
+SELECT lake.k AS lk, lake.payload, other.k AS ok, other.v
+FROM sm_lake lake
+LEFT JOIN sm_other other ON other.k = lake.k
+ORDER BY lake.k, other.k;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Sort
+   Sort Key: lake.k, other.k
+   ->  Nested Loop Left Join
+         ->  Custom Scan (lagodb-iceberg) on sm_lake lake
+         ->  Custom Scan (lagodb-iceberg) on sm_other other
+               Pushed Filter: (k = lake.k)
+(6 rows)
+
+SELECT lake.k AS lk, lake.payload, other.k AS ok, other.v
+FROM sm_lake lake
+LEFT JOIN sm_other other ON other.k = lake.k
+ORDER BY lake.k, other.k;
+ lk | payload | ok |  v  
+----+---------+----+-----
+  1 | one     |  1 | 100
+  2 | two     |    |    
+  3 | three   |  3 |   3
+  4 | four    |    |    
+  5 | five    |  5 | 500
+(5 rows)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET enable_material;
+-- LATERAL back-reference: sub laterally depends on l (l.lateral_referencers),
+-- so join_clause_is_movable_to blocks moving l.k = sub.v onto l.
+EXPLAIN (COSTS OFF)
+SELECT l.k, l.payload, sub.v
+FROM sm_lake l,
+LATERAL (
+    SELECT v
+    FROM sm_other o
+    WHERE o.k = l.k
+    OFFSET 0
+) sub
+WHERE l.k >= 0
+  AND l.k = sub.v
+ORDER BY l.k, sub.v;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Sort
+   Sort Key: l.k
+   ->  Nested Loop
+         ->  Custom Scan (lagodb-iceberg) on sm_lake l
+               Pushed Filter: (k >= 0)
+         ->  Subquery Scan on sub
+               Filter: (l.k = sub.v)
+               ->  Custom Scan (lagodb-iceberg) on sm_other o
+                     Pushed Filter: (k = l.k)
+(9 rows)
+
+SELECT l.k, l.payload, sub.v
+FROM sm_lake l,
+LATERAL (
+    SELECT v
+    FROM sm_other o
+    WHERE o.k = l.k
+    OFFSET 0
+) sub
+WHERE l.k >= 0
+  AND l.k = sub.v
+ORDER BY l.k, sub.v;
+ k | payload | v 
+---+---------+---
+ 3 | three   | 3
+(1 row)
+
+--
+-- Projection layouts, dropped columns, tableoid, and SubPlan Vars
+--
+-- Drop a middle text column to create an attno gap and test dropped-varlena
+-- NULL handling alongside narrow, row-only, and relation-shaped scan slots.
+CREATE TABLE proj_lake (
+    id integer,
+    dropped_note text,
+    label text,
+    amount integer,
+    score integer
+) USING iceberg;
+INSERT INTO proj_lake VALUES
+    (1, 'drop_1', 'alpha', 10, 100),
+    (2, 'drop_2', 'beta',  20, 200),
+    (3, 'drop_3', 'gamma', 30, 300),
+    (4, 'drop_4', 'delta', 40, 400);
+ALTER TABLE proj_lake DROP COLUMN dropped_note;
+SELECT attname, attnum, attisdropped
+FROM pg_attribute
+WHERE attrelid = 'proj_lake'::regclass AND attnum > 0
+ORDER BY attnum;
+           attname            | attnum | attisdropped 
+------------------------------+--------+--------------
+ id                           |      1 | f
+ ........pg.dropped.2........ |      2 | t
+ label                        |      3 | f
+ amount                       |      4 | f
+ score                        |      5 | f
+(5 rows)
+
+-- RowOnly layout: no user column appears in targetlist, qual, or custom_exprs.
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM proj_lake;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Aggregate
+   ->  Custom Scan (lagodb-iceberg) on proj_lake
+(2 rows)
+
+SELECT count(*) FROM proj_lake;
+ count 
+-------
+     4
+(1 row)
+
+-- ProjectedBase across the attno gap: reordered projection, SELECT *,
+-- residual-only columns, CoalesceExpr targetlist, and CaseExpr residual.
+EXPLAIN (COSTS OFF)
+SELECT amount, id FROM proj_lake WHERE id <= 3 ORDER BY id;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Custom Scan (lagodb-iceberg) on proj_lake
+         Pushed Filter: (id <= 3)
+(4 rows)
+
+SELECT amount, id FROM proj_lake WHERE id <= 3 ORDER BY id;
+ amount | id 
+--------+----
+     10 |  1
+     20 |  2
+     30 |  3
+(3 rows)
+
+SELECT * FROM proj_lake WHERE id >= 1 ORDER BY id;
+ id | label | amount | score 
+----+-------+--------+-------
+  1 | alpha |     10 |   100
+  2 | beta  |     20 |   200
+  3 | gamma |     30 |   300
+  4 | delta |     40 |   400
+(4 rows)
+
+SELECT id
+FROM proj_lake
+WHERE id >= 1 AND lower(label) = 'gamma'
+ORDER BY id;
+ id 
+----
+  3
+(1 row)
+
+SELECT coalesce(label, '') AS safe_label
+FROM proj_lake
+WHERE id = 4;
+ safe_label 
+------------
+ delta
+(1 row)
+
+SELECT amount
+FROM proj_lake
+WHERE id >= 1
+  AND CASE WHEN amount >= 0 THEN lower(label) ELSE '' END = 'alpha'
+ORDER BY amount;
+ amount 
+--------
+     10
+(1 row)
+
+-- Relation layout (whole-row Var): dropped text column must read as NULL in
+-- both CustomScan and Table AM SeqScan slots.
+EXPLAIN (COSTS OFF)
+SELECT t FROM proj_lake t WHERE id <= 2 ORDER BY id;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Custom Scan (lagodb-iceberg) on proj_lake t
+         Pushed Filter: (id <= 2)
+(4 rows)
+
+SELECT t FROM proj_lake t WHERE id <= 2 ORDER BY id;
+        t         
+------------------
+ (1,alpha,10,100)
+ (2,beta,20,200)
+(2 rows)
+
+SET lagodb.customscan_mode = 'off';
+SELECT t FROM proj_lake t WHERE id <= 2 ORDER BY id;
+        t         
+------------------
+ (1,alpha,10,100)
+ (2,beta,20,200)
+(2 rows)
+
+SET lagodb.customscan_mode = 'force';
+-- Relation layout with storage-column pruning (tableoid): reads only the
+-- referenced user columns in both targetlist and residual quals.
+EXPLAIN (COSTS OFF)
+SELECT tableoid::regclass AS tbl, id, amount
+FROM proj_lake
+WHERE id >= 1
+ORDER BY id;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Custom Scan (lagodb-iceberg) on proj_lake
+         Pushed Filter: (id >= 1)
+(4 rows)
+
+SELECT tableoid::regclass AS tbl, id, amount
+FROM proj_lake
+WHERE id >= 1
+ORDER BY id;
+    tbl    | id | amount 
+-----------+----+--------
+ proj_lake |  1 |     10
+ proj_lake |  2 |     20
+ proj_lake |  3 |     30
+ proj_lake |  4 |     40
+(4 rows)
+
+SELECT tableoid::regclass AS tbl, id
+FROM proj_lake
+WHERE id >= 1 AND amount > 25
+ORDER BY id;
+    tbl    | id 
+-----------+----
+ proj_lake |  3
+ proj_lake |  4
+(2 rows)
+
+-- NOT IN retains a SubPlan for NULL semantics; its relation-local Vars must
+-- be remapped in both ProjectedBase and tableoid (Relation) layouts.
+CREATE TABLE subplan_helper (x integer);
+INSERT INTO subplan_helper VALUES (1), (3);
+EXPLAIN (COSTS OFF)
+SELECT id
+FROM proj_lake
+WHERE id >= 1
+  AND amount NOT IN (SELECT x * 10 FROM subplan_helper)
+ORDER BY id;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: proj_lake.id
+   ->  Custom Scan (lagodb-iceberg) on proj_lake
+         Filter: (NOT (hashed SubPlan 1))
+         Pushed Filter: (id >= 1)
+         SubPlan 1
+           ->  Seq Scan on subplan_helper
+(7 rows)
+
+SELECT id
+FROM proj_lake
+WHERE id >= 1
+  AND amount NOT IN (SELECT x * 10 FROM subplan_helper)
+ORDER BY id;
+ id 
+----
+  2
+  4
+(2 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT tableoid::regclass AS tbl, id, label
+FROM proj_lake
+WHERE id >= 1
+  AND id NOT IN (SELECT x FROM subplan_helper)
+ORDER BY id;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: proj_lake.id
+   ->  Custom Scan (lagodb-iceberg) on proj_lake
+         Filter: (NOT (hashed SubPlan 1))
+         Pushed Filter: (id >= 1)
+         SubPlan 1
+           ->  Seq Scan on subplan_helper
+(7 rows)
+
+SELECT tableoid::regclass AS tbl, id, label
+FROM proj_lake
+WHERE id >= 1
+  AND id NOT IN (SELECT x FROM subplan_helper)
+ORDER BY id;
+    tbl    | id | label 
+-----------+----+-------
+ proj_lake |  2 | beta
+ proj_lake |  4 | delta
+(2 rows)
+
+--
+-- Plan-reference remapping (rtoffset) through nested queries
+--
+-- Two data files exercise predicate binding and pruning after setrefs
+-- remaps scan-relation RTIs.
+CREATE TABLE rto_lake (
+    k integer,
+    payload text
+) USING iceberg;
+INSERT INTO rto_lake SELECT g, 'lake_' || g FROM generate_series(1, 5) AS g;
+INSERT INTO rto_lake SELECT g, 'lake_' || g FROM generate_series(100, 105) AS g;
+CREATE TABLE rto_outer (id integer);
+INSERT INTO rto_outer VALUES (3), (50), (102);
+-- OFFSET 0 subquery (rtoffset = 1).
+EXPLAIN (COSTS OFF)
+SELECT sub.k, sub.payload
+FROM (
+    SELECT k, payload
+    FROM rto_lake
+    WHERE k = 102
+    OFFSET 0
+) sub
+ORDER BY sub.k, sub.payload;
+                   QUERY PLAN                   
+------------------------------------------------
+ Sort
+   Sort Key: rto_lake.k, rto_lake.payload
+   ->  Custom Scan (lagodb-iceberg) on rto_lake
+         Pushed Filter: (k = 102)
+(4 rows)
+
+SELECT sub.k, sub.payload
+FROM (
+    SELECT k, payload
+    FROM rto_lake
+    WHERE k = 102
+    OFFSET 0
+) sub
+ORDER BY sub.k, sub.payload;
+  k  | payload  
+-----+----------
+ 102 | lake_102
+(1 row)
+
+-- MATERIALIZED CTE (rtoffset = 1).
+EXPLAIN (COSTS OFF)
+WITH lake_cte AS MATERIALIZED (
+    SELECT k, payload FROM rto_lake WHERE k = 3
+)
+SELECT k, payload FROM lake_cte ORDER BY k, payload;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Sort
+   Sort Key: lake_cte.k, lake_cte.payload
+   CTE lake_cte
+     ->  Custom Scan (lagodb-iceberg) on rto_lake
+           Pushed Filter: (k = 3)
+   ->  CTE Scan on lake_cte
+(6 rows)
+
+WITH lake_cte AS MATERIALIZED (
+    SELECT k, payload FROM rto_lake WHERE k = 3
+)
+SELECT k, payload FROM lake_cte ORDER BY k, payload;
+ k | payload 
+---+---------
+ 3 | lake_3
+(1 row)
+
+-- MATERIALIZED CTE inside an OFFSET 0 subquery (nested rtoffset = 2).
+EXPLAIN (COSTS OFF)
+SELECT outer_sub.k, outer_sub.payload
+FROM (
+    WITH inner_cte AS MATERIALIZED (
+        SELECT k, payload FROM rto_lake WHERE k = 102
+    )
+    SELECT k, payload FROM inner_cte
+    OFFSET 0
+) outer_sub
+ORDER BY outer_sub.k, outer_sub.payload;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Sort
+   Sort Key: inner_cte.k, inner_cte.payload
+   ->  CTE Scan on inner_cte
+         CTE inner_cte
+           ->  Custom Scan (lagodb-iceberg) on rto_lake
+                 Pushed Filter: (k = 102)
+(6 rows)
+
+SELECT outer_sub.k, outer_sub.payload
+FROM (
+    WITH inner_cte AS MATERIALIZED (
+        SELECT k, payload FROM rto_lake WHERE k = 102
+    )
+    SELECT k, payload FROM inner_cte
+    OFFSET 0
+) outer_sub
+ORDER BY outer_sub.k, outer_sub.payload;
+  k  | payload  
+-----+----------
+ 102 | lake_102
+(1 row)
+
+-- LATERAL OFFSET 0 wrapper: combines rtoffset remapping with PARAM_EXEC
+-- rescanning across both files and a missing key (50).
+EXPLAIN (COSTS OFF)
+SELECT o.id, sub.k, sub.payload
+FROM rto_outer o,
+LATERAL (
+    SELECT k, payload
+    FROM rto_lake
+    WHERE k = o.id
+    OFFSET 0
+) sub
+ORDER BY o.id, sub.k, sub.payload;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Sort
+   Sort Key: o.id, rto_lake.k, rto_lake.payload
+   ->  Nested Loop
+         ->  Seq Scan on rto_outer o
+         ->  Custom Scan (lagodb-iceberg) on rto_lake
+               Pushed Filter: (k = o.id)
+(6 rows)
+
+SELECT o.id, sub.k, sub.payload
+FROM rto_outer o,
+LATERAL (
+    SELECT k, payload
+    FROM rto_lake
+    WHERE k = o.id
+    OFFSET 0
+) sub
+ORDER BY o.id, sub.k, sub.payload;
+ id  |  k  | payload  
+-----+-----+----------
+   3 |   3 | lake_3
+ 102 | 102 | lake_102
+(2 rows)
+
+--
+-- Cleanup
+--
+RESET lagodb.customscan_mode;
+RESET lagodb.query_offload_mode;
+RESET search_path;
+DROP SCHEMA customscan_planning_test CASCADE;
+DROP EXTENSION lagodb_iceberg CASCADE;

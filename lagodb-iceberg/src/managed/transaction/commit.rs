@@ -97,12 +97,6 @@ impl<'a> TableCommitCoordinator<'a> {
         retry_count: u32,
     ) -> ManagedResult<Option<PublishedAttempt<'a>>> {
         let latest_location = IcebergMetadata::get(self.relid)?.metadata_location;
-        let schedule = match self.plan.exclusive_action {
-            Some(vacuum) => vacuum
-                .completion_token
-                .completion_schedule(&latest_location),
-            None => self.data_schedule,
-        };
         if self
             .plan
             .truncate_guard
@@ -144,6 +138,10 @@ impl<'a> TableCommitCoordinator<'a> {
         let vacuum = vacuum_attempt
             .map(|attempt| attempt.finish(&updated_table))
             .transpose()?;
+        let schedule = match &vacuum {
+            Some(result) => result.completion_schedule(&latest_location),
+            None => self.data_schedule,
+        };
 
         let accepted = if new_location == latest_location {
             metadata_attempt.discard()?;
@@ -194,7 +192,9 @@ impl<'a> TableCommitCoordinator<'a> {
             latest_location,
             schedule,
         ) {
-            Ok(()) => Ok(Some(false)),
+            Ok(maintenance_deadline_advanced) => {
+                Ok(Some(maintenance_deadline_advanced))
+            }
             Err(ManagedTableError::MetadataCatalog(
                 MetadataCatalogError::Conflict,
             )) => Ok(None),

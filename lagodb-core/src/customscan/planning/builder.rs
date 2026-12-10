@@ -16,6 +16,7 @@ use crate::customscan::provider::{
 use crate::expr::pushdown::{
     FilterPlanSummary, PathFilterEstimates, PathFilterSet, RelationFilterEstimator,
 };
+use crate::expr::relation::PlanRelationResolver;
 
 /// Context for [`emit_custom_path`].
 pub(crate) struct EmitCustomPathContext<'a> {
@@ -58,13 +59,10 @@ pub(crate) unsafe fn emit_custom_path<P: LagodbCustomScanProvider>(
     };
 
     // SAFETY: `emit_custom_path` receives live planner nodes, and
-    // `resolve_rte` returns the live RTE for `ctx.baserel` under its contract.
+    // `query_rte` returns the live RTE for `ctx.baserel` under its contract.
     let path_ctx = unsafe {
-        PathContext::from_refs(
-            &*resolve_rte(ctx.root, ctx.baserel),
-            &*ctx.root,
-            &*ctx.baserel,
-        )
+        let rte = PlanRelationResolver::new(ctx.root).query_rte((*ctx.baserel).relid);
+        PathContext::from_refs(&*rte, &*ctx.root, &*ctx.baserel)
     };
     let pushdown = FilterPlanSummary::from_path_set(ctx.filters);
     let filters = PathFilterEstimates::new(
@@ -201,26 +199,6 @@ pub(crate) unsafe fn emit_custom_path<P: LagodbCustomScanProvider>(
         }
     }
     Ok(true)
-}
-
-/// `rt_fetch(rel->relid, root->parse->rtable)`.
-///
-/// # Safety
-///
-/// `root` and `rel` must be live planner nodes from the same planning
-/// invocation. `root->parse->rtable` must be a valid list, and `rel->relid`
-/// must identify a non-NULL `RangeTblEntry` in that list.
-unsafe fn resolve_rte(
-    root: *mut pg_sys::PlannerInfo,
-    rel: *mut pg_sys::RelOptInfo,
-) -> *mut pg_sys::RangeTblEntry {
-    let parse = unsafe { (*root).parse };
-    let rtable = unsafe { (*parse).rtable };
-    let relid = unsafe { (*rel).relid };
-    unsafe {
-        pg_sys::list_nth(rtable, (relid - 1) as core::ffi::c_int)
-            as *mut pg_sys::RangeTblEntry
-    }
 }
 
 #[cfg(test)]

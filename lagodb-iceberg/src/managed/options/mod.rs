@@ -15,9 +15,7 @@ use lagodb_core::options::{OptionAccess, OptionDef, OptionKind};
 
 use crate::scan::parallel::TaskGrouping;
 
-pub(in crate::managed) use cache::{
-    IcebergTableOptions, MANAGED_ROW_GROUP_MAX_ROWS,
-};
+pub(in crate::managed) use cache::{IcebergTableOptions, MANAGED_ROW_GROUP_MAX_ROWS};
 pub(in crate::managed) use resolved::ResolvedIcebergOptions;
 
 // ============================================================================

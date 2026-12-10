@@ -5,9 +5,7 @@ use lagodb_arrow::{ArrowColumnDecoder, BoundBatch};
 use lagodb_core::prelude::*;
 use pgrx::pg_sys;
 
-use crate::managed::access::mutation::{
-    IcebergFileSource, IcebergModifyQueryState,
-};
+use crate::managed::access::mutation::{IcebergFileSource, IcebergModifyQueryState};
 use crate::scan::PositionedBatches;
 use crate::scan::batch::{ArrowBatches, RowLocationLayout, RowPositions};
 use crate::write::DataFileId;

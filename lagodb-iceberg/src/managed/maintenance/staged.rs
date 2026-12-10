@@ -41,9 +41,10 @@ pub(super) struct PreparedOrphanPolicy {
 
 #[derive(Clone, Debug)]
 pub(in crate::managed) struct PreparedVacuum {
-    pub(in crate::managed) completion_token: MaintenanceCompletionToken,
+    pub(super) completion_token: MaintenanceCompletionToken,
     pub(super) owned_table_root: ManagedTableRoot,
     pub(super) rewrite: Option<PreparedRewrite>,
+    pub(super) has_more_compaction_work: bool,
     pub(super) expiration: PreparedExpiration,
     pub(super) manifest_rewrite: Option<PreparedManifestRewrite>,
     pub(super) orphan_cleanup: Option<PreparedOrphanPolicy>,

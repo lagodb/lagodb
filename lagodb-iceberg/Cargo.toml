@@ -25,7 +25,7 @@ pgrx = { workspace = true }
 lagodb-core = { path = "../lagodb-core", default-features = false }
 lagodb-storage = { workspace = true }
 lagodb-arrow = { path = "../lagodb-arrow", default-features = false }
-iceberg-lite = { git = "https://github.com/lagodb/iceberg-lite.git", rev = "ae23396837ddb28424b45f2afdaf9fff62d91558" }
+iceberg-lite = { git = "https://github.com/lagodb/iceberg-lite.git", rev = "032d4e7ad13da988d4fb4a765392e48f4ff76fce" }
 thiserror = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_cbor = "0.11"

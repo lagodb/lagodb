@@ -56,10 +56,7 @@ impl SchemaEvolutionUpdate {
         });
     }
 
-    pub(in crate::managed) fn drop_not_null(
-        &mut self,
-        name: impl Into<String>,
-    ) {
+    pub(in crate::managed) fn drop_not_null(&mut self, name: impl Into<String>) {
         self.ops
             .push(SchemaEvolutionOp::DropNotNull { name: name.into() });
     }
@@ -132,9 +129,7 @@ impl SchemaEvolutionUpdate {
             .any(|op| matches!(op, SchemaEvolutionOp::AddNullableColumn { .. }))
     }
 
-    pub(in crate::managed) fn drop_column_names(
-        &self,
-    ) -> impl Iterator<Item = &str> {
+    pub(in crate::managed) fn drop_column_names(&self) -> impl Iterator<Item = &str> {
         self.ops.iter().filter_map(|op| match op {
             SchemaEvolutionOp::DropColumn { name } => Some(name.as_str()),
             SchemaEvolutionOp::AddNullableColumn { .. }

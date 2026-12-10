@@ -232,27 +232,9 @@ impl IcebergMetadata {
                     column::PREVIOUS_METADATA_LOCATION,
                     new.previous_metadata_location,
                 );
-                let current_due = reader.maintenance_due_at();
-                let maintenance_deadline_advanced = match new.maintenance_schedule {
-                    MaintenanceScheduleUpdate::Preserve => false,
-                    MaintenanceScheduleUpdate::ScheduleNoLaterThan(proposed)
-                        if current_due.is_none_or(|current| proposed < current) =>
-                    {
-                        replacement.set(column::MAINTENANCE_DUE_AT, Some(proposed));
-                        true
-                    }
-                    MaintenanceScheduleUpdate::ScheduleNoLaterThan(_) => false,
-                    MaintenanceScheduleUpdate::CompleteIfDueMatches(expected_due)
-                        if current_due == expected_due && current_due.is_some() =>
-                    {
-                        replacement.set::<pg_sys::TimestampTz>(
-                            column::MAINTENANCE_DUE_AT,
-                            None,
-                        );
-                        false
-                    }
-                    MaintenanceScheduleUpdate::CompleteIfDueMatches(_) => false,
-                };
+                let maintenance_deadline_advanced = new
+                    .maintenance_schedule
+                    .apply(reader.maintenance_due_at(), &mut replacement);
 
                 // SAFETY: `catalog` owns both its `TupleDesc` and `old_tuple`.
                 let new_tuple = unsafe {

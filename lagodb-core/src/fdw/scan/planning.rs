@@ -8,6 +8,7 @@ use pgrx::pg_guard;
 use pgrx::pg_sys;
 
 use crate::expr::pg::expr_list;
+use crate::expr::planning::ParameterizedCandidates;
 use crate::expr::pushdown::{
     FilterNegotiator, FilterPlanningContext, NegotiatedFilterSet, PathFilterSet,
     ScanClauseSource,
@@ -30,8 +31,6 @@ use super::plan_private::{
     DecodedPathPrivate, decode_path_private, encode_scan_private,
 };
 use super::projection::{ProjectionAnalysis, ScanProjectionPolicy};
-
-use super::parameterized::ParameterizedCandidates;
 
 pub(super) struct PlannerState<P: FdwScan> {
     provider_state: P::PlannerState,
@@ -192,7 +191,7 @@ pub(crate) unsafe extern "C-unwind" fn get_foreign_paths<P: FdwScan>(
         }?;
 
         let candidates =
-            unsafe { ParameterizedCandidates::new(baserel).enumerate(root) }?;
+            unsafe { ParameterizedCandidates::new(baserel).enumerate(root) };
         for required_outer in candidates {
             let param_info = unsafe {
                 pg_sys::get_baserel_parampathinfo(root, baserel, required_outer)

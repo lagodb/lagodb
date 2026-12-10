@@ -1,0 +1,583 @@
+--
+-- PARALLEL SCANS
+--
+-- PostgreSQL-native parallel relation scans under Gather and Gather Merge for
+-- managed Iceberg tables (Parallel Custom Scan) and foreign Iceberg tables
+-- (Parallel Foreign Scan): DSM task distribution, pushed-filter transfer,
+-- partitioned-table worker estimation and pruning, historical schema_id
+-- binding, uncommitted-write parallel-safety gates, cached-plan leader
+-- fallback across rescans, and SAVEPOINT restoration.
+--
+-- Scope vs. sibling regression suites:
+--   * parallel_scans.sql tests PostgreSQL-native Gather/Gather Merge
+--     parallel scans with query offload disabled.
+--   * query_offload_parallel.sql and query_offload_foreign_tables.sql test
+--     DataFusion query-offload parallel execution.
+--   * customscan_planning.sql, customscan_pushdown.sql, partitioned_scan.sql,
+--     and iceberg_fdw_*.sql test serial planning, pushdown, pruning, and DML
+--     with max_parallel_workers_per_gather = 0.
+--
+SELECT rest_uri AS regress_rest_uri
+FROM lagodb_regress.object_storage_fixture
+\gset
+DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
+CREATE EXTENSION lagodb_iceberg;
+CREATE SCHEMA native_parallel_test;
+SET search_path = native_parallel_test, public;
+SET lagodb.query_offload_mode = 'off';
+SET lagodb.customscan_mode = 'force';
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 2;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET parallel_leader_participation = off;
+\i include/explain_text.sql
+-- Text EXPLAIN helper that preserves plan shape while masking unstable
+-- PostgreSQL and LagoDB metrics across PG15-PG18.
+CREATE FUNCTION pg_temp.explain_text(
+    query text,
+    analyze_plan boolean DEFAULT false,
+    verbose_plan boolean DEFAULT false,
+    costs boolean DEFAULT false,
+    timing boolean DEFAULT false,
+    mask_local_memory boolean DEFAULT false
+) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    ln text;
+BEGIN
+    SET LOCAL jit = off;
+    FOR ln IN
+        EXECUTE format(
+            'EXPLAIN (ANALYZE %s, VERBOSE %s, COSTS %s, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
+            analyze_plan::text, verbose_plan::text, costs::text, timing::text, query)
+    LOOP
+        IF costs THEN
+            ln := regexp_replace(ln, 'cost=\d+\.\d\d\.\.\d+\.\d\d', 'cost=N..N');
+            ln := regexp_replace(ln, 'width=\d+', 'width=N');
+            ln := regexp_replace(ln, '(Estimated Bytes Read): [1-9][0-9]* bytes', '\1: N bytes');
+            ln := regexp_replace(ln, '(Provider Startup Cost): \d+\.\d\d', '\1: N');
+        END IF;
+        IF analyze_plan THEN
+            ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
+                                 'actual rows=N loops=N');
+            ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            IF mask_local_memory THEN
+                ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
+                                     '\1: N');
+            END IF;
+            IF timing THEN
+                ln := regexp_replace(ln, '\d+\.\d+ ms', 'N ms', 'g');
+            END IF;
+        END IF;
+        RETURN NEXT ln;
+    END LOOP;
+END;
+$$;
+--
+-- Managed unpartitioned parallel CustomScan
+--
+CREATE TABLE managed_t (
+    id integer,
+    payload text,
+    qty numeric(15,2)
+) USING iceberg;
+-- Require a two-worker partial path independently of this small fixture.
+ALTER TABLE managed_t SET (parallel_workers = 2);
+INSERT INTO managed_t VALUES (1, 'one', 10.00);
+INSERT INTO managed_t VALUES (2, 'two', 24.50);
+INSERT INTO managed_t VALUES (3, 'three', -3.25);
+-- Projected read without pushed predicates. With leader participation off and
+-- Workers Launched > 0, every returned row must be scanned by a worker via DSM.
+EXPLAIN (COSTS OFF)
+SELECT id, payload
+FROM managed_t
+ORDER BY id;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Custom Scan (lagodb-iceberg) on managed_t
+(5 rows)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id, payload FROM managed_t ORDER BY id',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Workers (Planned|Launched):';
+      plan_line      
+---------------------
+ Workers Planned: 2
+ Workers Launched: 2
+(2 rows)
+
+SELECT id, payload
+FROM managed_t
+ORDER BY id;
+ id | payload 
+----+---------
+  1 | one
+  2 | two
+  3 | three
+(3 rows)
+
+-- A pushed numeric literal is bound into the DSM task payload and decoded by
+-- InitializeDSMCustomScan and worker execution.
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM managed_t WHERE qty < 24;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Custom Scan (lagodb-iceberg) on managed_t
+               Pushed Filter: (qty < '24'::numeric)
+(5 rows)
+
+SELECT count(*) FROM managed_t WHERE qty < 24;
+ count 
+-------
+     2
+(1 row)
+
+-- Serial baseline parity.
+SET max_parallel_workers_per_gather = 0;
+SELECT id, payload
+FROM managed_t
+ORDER BY id;
+ id | payload 
+----+---------
+  1 | one
+  2 | two
+  3 | three
+(3 rows)
+
+SET max_parallel_workers_per_gather = 2;
+-- Uncommitted local writes exclude parallel paths for the modified managed
+-- table; rolling back to the savepoint restores parallel eligibility.
+BEGIN;
+SAVEPOINT before_managed_write;
+INSERT INTO managed_t VALUES (4, 'four', 5.00);
+EXPLAIN (COSTS OFF)
+SELECT id, payload
+FROM managed_t
+ORDER BY id;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Custom Scan (lagodb-iceberg) on managed_t
+(3 rows)
+
+SELECT id, payload
+FROM managed_t
+ORDER BY id;
+ id | payload 
+----+---------
+  1 | one
+  2 | two
+  3 | three
+  4 | four
+(4 rows)
+
+ROLLBACK TO SAVEPOINT before_managed_write;
+EXPLAIN (COSTS OFF)
+SELECT id, payload
+FROM managed_t
+ORDER BY id;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Custom Scan (lagodb-iceberg) on managed_t
+(5 rows)
+
+ROLLBACK;
+--
+-- Managed partitioned parallel CustomScan
+--
+-- Partitioned tables use physical page estimates without reloption overrides;
+-- 63 selected Snappy files also span multiple groups at the 4 MiB open cost.
+CREATE TABLE partitioned_t (
+    id integer,
+    region integer,
+    payload text
+) PARTITION BY LIST (region) USING iceberg
+WITH ("write.parquet.compression-codec" = 'snappy');
+INSERT INTO partitioned_t
+SELECT id, id, (SELECT string_agg(md5(id::text || ':' || part::text), '')
+               FROM generate_series(1, 32) AS part)
+FROM generate_series(1, 64) AS id;
+ANALYZE partitioned_t;
+EXPLAIN (COSTS OFF)
+SELECT id FROM partitioned_t WHERE region >= 2;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Gather
+   Workers Planned: 2
+   ->  Parallel Custom Scan (lagodb-iceberg) on partitioned_t
+         Pushed Filter: (region >= 2)
+(4 rows)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM partitioned_t WHERE region >= 2',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Gather|Workers (Planned|Launched):|Parallel Custom Scan|Data Files (Selected|Pruned):|Pushed Filter';
+                                                plan_line                                                
+---------------------------------------------------------------------------------------------------------
+ Gather (actual rows=N loops=N)
+ Workers Planned: 2
+ Workers Launched: 2
+ ->  Parallel Custom Scan (lagodb-iceberg) on native_parallel_test.partitioned_t (actual rows=N loops=N)
+ Data Files Selected: 63
+ Data Files Pruned: 1
+ Pushed Filter Exact: (region >= 2)
+(7 rows)
+
+SELECT array_agg(id ORDER BY id) AS parallel_rows
+FROM partitioned_t WHERE region >= 2;
+                                                                                     parallel_rows                                                                                      
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64}
+(1 row)
+
+SET max_parallel_workers_per_gather = 0;
+SELECT array_agg(id ORDER BY id) AS serial_rows
+FROM partitioned_t WHERE region >= 2;
+                                                                                      serial_rows                                                                                       
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64}
+(1 row)
+
+SET max_parallel_workers_per_gather = 2;
+DROP TABLE partitioned_t;
+--
+-- Foreign parallel ForeignScan: pushed and residual predicates
+--
+CREATE SERVER native_parallel_rest
+TYPE 'rest'
+FOREIGN DATA WRAPPER lagodb_iceberg
+OPTIONS (uri :'regress_rest_uri');
+CREATE FOREIGN TABLE fdw_filters (
+    id integer,
+    payload text,
+    event_date date
+)
+SERVER native_parallel_rest
+OPTIONS (table 'fdw_reads.filter_rows_v2');
+-- Launched workers reconstruct the remote Iceberg reader with pushed filters.
+EXPLAIN (COSTS OFF)
+SELECT id, payload
+FROM fdw_filters
+WHERE id >= 2
+ORDER BY id;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Gather Merge
+   Workers Planned: 2
+   ->  Sort
+         Sort Key: id
+         ->  Parallel Foreign Scan on fdw_filters
+               Pushed Filter: id >= 2
+(6 rows)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id, payload FROM fdw_filters WHERE id >= 2 ORDER BY id',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Workers (Planned|Launched):';
+      plan_line      
+---------------------
+ Workers Planned: 2
+ Workers Launched: 2
+(2 rows)
+
+SELECT id, payload
+FROM fdw_filters
+WHERE id >= 2
+ORDER BY id;
+ id | payload 
+----+---------
+  2 | two
+  3 | 
+  4 | four
+(3 rows)
+
+SET max_parallel_workers_per_gather = 0;
+SELECT id, payload
+FROM fdw_filters
+WHERE id >= 2
+ORDER BY id;
+ id | payload 
+----+---------
+  2 | two
+  3 | 
+  4 | four
+(3 rows)
+
+SET max_parallel_workers_per_gather = 2;
+-- A PostgreSQL-only expression stays a residual Filter on the parallel
+-- ForeignScan; no storage predicate is invented or lost in the worker.
+EXPLAIN (COSTS OFF)
+SELECT id, payload
+FROM fdw_filters
+WHERE length(payload) > 0
+ORDER BY id;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Gather Merge
+   Workers Planned: 2
+   ->  Sort
+         Sort Key: id
+         ->  Parallel Foreign Scan on fdw_filters
+               Filter: (length(payload) > 0)
+(6 rows)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id, payload FROM fdw_filters WHERE length(payload) > 0 ORDER BY id',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Workers (Planned|Launched):';
+      plan_line      
+---------------------
+ Workers Planned: 2
+ Workers Launched: 2
+(2 rows)
+
+SELECT id, payload
+FROM fdw_filters
+WHERE length(payload) > 0
+ORDER BY id;
+ id | payload 
+----+---------
+  1 | one
+  2 | two
+  4 | four
+(3 rows)
+
+SET max_parallel_workers_per_gather = 0;
+SELECT id, payload
+FROM fdw_filters
+WHERE length(payload) > 0
+ORDER BY id;
+ id | payload 
+----+---------
+  1 | one
+  2 | two
+  4 | four
+(3 rows)
+
+SET max_parallel_workers_per_gather = 2;
+--
+-- Foreign historical schema_id binding in parallel workers
+--
+-- Schema 1 and the current schema share id/body names; this local subset
+-- reverses the definition order and keeps an unused removed column unbound.
+CREATE FOREIGN TABLE fdw_historical (
+    body text,
+    id integer,
+    removed integer
+)
+SERVER native_parallel_rest
+OPTIONS (table 'fdw_schema.evolving', schema_id '1');
+EXPLAIN (COSTS OFF)
+SELECT id, body
+FROM fdw_historical
+WHERE body >= 'one'
+ORDER BY id;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Gather Merge
+   Workers Planned: 2
+   ->  Sort
+         Sort Key: id
+         ->  Parallel Foreign Scan on fdw_historical
+               Pushed Filter: body >= 'one'::text
+(6 rows)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    $$SELECT id, body FROM fdw_historical WHERE body >= 'one' ORDER BY id$$,
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Workers (Planned|Launched):';
+      plan_line      
+---------------------
+ Workers Planned: 2
+ Workers Launched: 2
+(2 rows)
+
+SELECT id, body
+FROM fdw_historical
+WHERE body >= 'one'
+ORDER BY id;
+ id | body 
+----+------
+  1 | one
+  2 | two
+(2 rows)
+
+--
+-- Foreign uncommitted writes, cached-plan leader fallback, and SAVEPOINT
+--
+-- Cache partial plans before writing. The second query follows PostgreSQL's
+-- select_parallel.sql rescan pattern; disabling Material forces DSM reuse.
+CREATE FOREIGN TABLE fdw_filters_alias ()
+SERVER native_parallel_rest
+OPTIONS (table 'fdw_reads.filter_rows_v2', schema_id '0');
+SET enable_material = off;
+PREPARE native_cached_gather AS
+SELECT count(*), sum(id) FROM fdw_filters WHERE id >= 2;
+PREPARE native_cached_merge AS
+SELECT v.n, s.id
+FROM (SELECT id FROM fdw_filters
+      WHERE id >= 2 ORDER BY id) s
+RIGHT JOIN (VALUES (1), (2)) v(n) ON true
+ORDER BY v.n, s.id;
+EXPLAIN (COSTS OFF) EXECUTE native_cached_gather;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial Aggregate
+               ->  Parallel Foreign Scan on fdw_filters
+                     Pushed Filter: id >= 2
+(6 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE native_cached_merge;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Sort
+   Sort Key: "*VALUES*".column1, fdw_filters.id
+   ->  Nested Loop Left Join
+         ->  Values Scan on "*VALUES*"
+         ->  Gather Merge
+               Workers Planned: 2
+               ->  Sort
+                     Sort Key: fdw_filters.id
+                     ->  Parallel Foreign Scan on fdw_filters
+                           Pushed Filter: id >= 2
+(10 rows)
+
+BEGIN;
+SAVEPOINT before_foreign_write;
+-- The schema_id alias writes the same identity observed by the cached scans.
+INSERT INTO fdw_filters_alias VALUES (5, 'five', DATE '2024-01-05');
+-- New plans exclude workers for both aliases, but not for an untouched table.
+EXPLAIN (COSTS OFF) SELECT id FROM fdw_filters;
+         QUERY PLAN          
+-----------------------------
+ Foreign Scan on fdw_filters
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT id FROM fdw_filters_alias;
+            QUERY PLAN             
+-----------------------------------
+ Foreign Scan on fdw_filters_alias
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT id FROM fdw_historical;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Gather
+   Workers Planned: 2
+   ->  Parallel Foreign Scan on fdw_historical
+(3 rows)
+
+-- Cached plans retain Gather, but launch zero workers and run on the leader
+-- even with parallel_leader_participation = off.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'EXECUTE native_cached_gather',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Gather|Workers (Planned|Launched):';
+             plan_line              
+------------------------------------
+ ->  Gather (actual rows=N loops=N)
+ Workers Planned: 2
+ Workers Launched: 0
+(3 rows)
+
+EXECUTE native_cached_gather;
+ count | sum 
+-------+-----
+     4 |  14
+(1 row)
+
+-- The inner Gather Merge is initialized, shut down, and reinitialized across
+-- both outer VALUES rows while keeping Workers Launched = 0.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'EXECUTE native_cached_merge',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Nested Loop|Gather Merge|Workers (Planned|Launched):';
+                     plan_line                     
+---------------------------------------------------
+ ->  Nested Loop Left Join (actual rows=N loops=N)
+ ->  Gather Merge (actual rows=N loops=N)
+ Workers Planned: 2
+ Workers Launched: 0
+(4 rows)
+
+EXECUTE native_cached_merge;
+ n | id 
+---+----
+ 1 |  2
+ 1 |  3
+ 1 |  4
+ 1 |  5
+ 2 |  2
+ 2 |  3
+ 2 |  4
+ 2 |  5
+(8 rows)
+
+ROLLBACK TO SAVEPOINT before_foreign_write;
+-- Eligibility comes from the restored action log, not a sticky modified flag.
+EXPLAIN (COSTS OFF) SELECT id FROM fdw_filters_alias;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Gather
+   Workers Planned: 2
+   ->  Parallel Foreign Scan on fdw_filters_alias
+(3 rows)
+
+EXECUTE native_cached_gather;
+ count | sum 
+-------+-----
+     3 |   9
+(1 row)
+
+ROLLBACK;
+DEALLOCATE native_cached_gather;
+DEALLOCATE native_cached_merge;
+RESET enable_material;
+--
+-- Cleanup
+--
+DROP SERVER native_parallel_rest CASCADE;
+RESET search_path;
+DROP SCHEMA native_parallel_test CASCADE;
+DROP FUNCTION pg_temp.explain_text(text, boolean, boolean, boolean, boolean, boolean);
+RESET parallel_leader_participation;
+RESET parallel_tuple_cost;
+RESET parallel_setup_cost;
+RESET max_parallel_workers_per_gather;
+RESET min_parallel_table_scan_size;
+RESET lagodb.customscan_mode;
+RESET lagodb.query_offload_mode;
+DROP EXTENSION lagodb_iceberg CASCADE;

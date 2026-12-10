@@ -9,7 +9,6 @@ mod executor;
 mod explain;
 mod filter;
 mod parallel;
-mod parameterized;
 mod path_builder;
 mod pathkeys;
 mod pending_paths;

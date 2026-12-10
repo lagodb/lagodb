@@ -1,5 +1,9 @@
 -- query_offload_olap.sql
 -- Query offload of the analytic query shapes of a decision-support workload.
+-- PostgreSQL 18 prints named WindowAgg clauses (`Window: w1 AS (...)` and
+-- `rank() OVER w1`); _1.out is PG 17 (`rank() OVER (?)`), _2.out is PG 16
+-- (also `InitPlan N (returns $M)`), and _3.out is PG 15 (no zero-cost
+-- trivial SubqueryScan, so forced DerivedRelationCandidate absorbs outer Sort/Limit).
 
 DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
 CREATE EXTENSION IF NOT EXISTS lagodb_iceberg;
@@ -1644,13 +1648,13 @@ FROM generate_series(1, 33) AS event_id
 \gexec
 \set ECHO all
 
-\i include/explain_analyze_text.sql
+\i include/explain_text.sql
 
 SET lagodb.customscan_mode = 'off';
 SET lagodb.query_offload_parallel_min_scan_rows = 0;
 SET max_parallel_workers_per_gather = 2;
 SET lagodb.query_offload_mode = 'force';
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 WITH per_item AS MATERIALIZED (
     SELECT item_id, sum(quantity) AS quantity, count(*) AS events
     FROM olap_event
@@ -1661,7 +1665,7 @@ FROM per_item AS a
 JOIN per_item AS b ON b.item_id = a.item_id
 WHERE a.quantity > 100
 ORDER BY a.item_id
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 WITH per_item AS MATERIALIZED (
     SELECT item_id, sum(quantity) AS quantity, count(*) AS events
     FROM olap_event
@@ -1688,7 +1692,7 @@ ORDER BY a.item_id;
 -- runs as one worker task, which alone reads the table, while the main
 -- plan's tasks share the thirty-three files.
 SET lagodb.query_offload_mode = 'force';
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 WITH priced AS MATERIALIZED (
     SELECT item_id, price FROM olap_item WHERE price > 15
 )
@@ -1698,7 +1702,7 @@ FROM olap_event AS e
 JOIN priced AS p ON p.item_id = e.item_id
 GROUP BY e.item_id
 ORDER BY e.item_id
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 WITH priced AS MATERIALIZED (
     SELECT item_id, price FROM olap_item WHERE price > 15
 )

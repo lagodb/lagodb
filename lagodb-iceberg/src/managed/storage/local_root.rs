@@ -50,10 +50,7 @@ impl LocalTableRoot {
     /// metadata location, so it cannot reclaim retired generations. There is no
     /// durable retirement record for retry; these leftovers require external
     /// cleanup.
-    pub(in crate::managed) fn retire(
-        self,
-        file_io: FileIO,
-    ) -> IcebergResult<()> {
+    pub(in crate::managed) fn retire(self, file_io: FileIO) -> IcebergResult<()> {
         LocalTableRetirement::register(self.directory, file_io)
     }
 }

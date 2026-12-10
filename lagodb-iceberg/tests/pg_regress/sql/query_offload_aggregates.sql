@@ -745,20 +745,20 @@ SET lagodb.query_offload_mode = 'force';
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT group_i4, count(*) AS rows
 FROM query_offload_aggregate_basic
-WHERE id >= 2 AND lower(value_text) = 'alpha'
+WHERE id >= 2 AND quote_ident(value_text) = 'alpha'
 GROUP BY group_i4
 ORDER BY group_i4;
 
 SELECT group_i4, count(*) AS rows
 FROM query_offload_aggregate_basic
-WHERE id >= 2 AND lower(value_text) = 'alpha'
+WHERE id >= 2 AND quote_ident(value_text) = 'alpha'
 GROUP BY group_i4
 ORDER BY group_i4;
 
 SET lagodb.query_offload_mode = 'off';
 SELECT group_i4, count(*) AS rows
 FROM query_offload_aggregate_basic
-WHERE id >= 2 AND lower(value_text) = 'alpha'
+WHERE id >= 2 AND quote_ident(value_text) = 'alpha'
 GROUP BY group_i4
 ORDER BY group_i4;
 
@@ -768,14 +768,14 @@ ORDER BY group_i4;
 SET lagodb.query_offload_mode = 'force';
 EXPLAIN (COSTS OFF)
 SELECT group_i4,
-       count(*) FILTER (WHERE lower(value_text) = 'alpha') AS alpha_rows
+       count(*) FILTER (WHERE quote_ident(value_text) = 'alpha') AS alpha_rows
 FROM query_offload_aggregate_basic
 GROUP BY group_i4
 HAVING mod(-sum(value_i4), 7) <= 0
 ORDER BY group_i4;
 
 SELECT group_i4,
-       count(*) FILTER (WHERE lower(value_text) = 'alpha') AS alpha_rows
+       count(*) FILTER (WHERE quote_ident(value_text) = 'alpha') AS alpha_rows
 FROM query_offload_aggregate_basic
 GROUP BY group_i4
 HAVING mod(-sum(value_i4), 7) <= 0
@@ -783,7 +783,7 @@ ORDER BY group_i4;
 
 SET lagodb.query_offload_mode = 'off';
 SELECT group_i4,
-       count(*) FILTER (WHERE lower(value_text) = 'alpha') AS alpha_rows
+       count(*) FILTER (WHERE quote_ident(value_text) = 'alpha') AS alpha_rows
 FROM query_offload_aggregate_basic
 GROUP BY group_i4
 HAVING mod(-sum(value_i4), 7) <= 0

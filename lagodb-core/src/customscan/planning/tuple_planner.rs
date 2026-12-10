@@ -167,14 +167,11 @@ impl BaseScanTuplePlanner {
         exprs: *mut pg_sys::List,
         analysis: &mut LayoutAnalysis,
     ) {
-        if exprs.is_null() {
-            return;
-        }
         let len = unsafe { pg_sys::list_length(exprs) };
         for index in 0..len {
             let expr = unsafe { pg_sys::list_nth(exprs, index) } as *mut pg_sys::Expr;
             unsafe { self.inspect_expr(expr, analysis) };
-            if !expr.is_null() && unsafe { (*expr).type_ } == pg_sys::NodeTag::T_Var {
+            if unsafe { (*expr).type_ } == pg_sys::NodeTag::T_Var {
                 let var = expr.cast::<pg_sys::Var>();
                 if unsafe { self.is_local_user_var(var) } {
                     analysis.direct_outputs.push(DirectOutput {
@@ -193,23 +190,14 @@ impl BaseScanTuplePlanner {
         targetlist: *mut pg_sys::List,
         analysis: &mut LayoutAnalysis,
     ) {
-        if targetlist.is_null() {
-            return;
-        }
         let len = unsafe { pg_sys::list_length(targetlist) };
         for index in 0..len {
             let tle = unsafe { pg_sys::list_nth(targetlist, index) }
                 as *mut pg_sys::TargetEntry;
-            if tle.is_null()
-                || unsafe { (*tle).xpr.type_ } != pg_sys::NodeTag::T_TargetEntry
-            {
-                analysis.can_narrow_tuple = false;
-                continue;
-            }
             let expr = unsafe { (*tle).expr };
             unsafe { self.inspect_expr(expr, analysis) };
 
-            if !expr.is_null() && unsafe { (*expr).type_ } == pg_sys::NodeTag::T_Var {
+            if unsafe { (*expr).type_ } == pg_sys::NodeTag::T_Var {
                 let var = expr.cast::<pg_sys::Var>();
                 if unsafe { self.is_local_user_var(var) } {
                     analysis.direct_outputs.push(DirectOutput {
@@ -228,9 +216,6 @@ impl BaseScanTuplePlanner {
         list: *mut pg_sys::List,
         analysis: &mut LayoutAnalysis,
     ) {
-        if list.is_null() {
-            return;
-        }
         let len = unsafe { pg_sys::list_length(list) };
         for index in 0..len {
             let expr = unsafe { pg_sys::list_nth(list, index) } as *mut pg_sys::Expr;
@@ -243,9 +228,6 @@ impl BaseScanTuplePlanner {
         expr: *mut pg_sys::Expr,
         analysis: &mut LayoutAnalysis,
     ) {
-        if expr.is_null() {
-            return;
-        }
         // PostgreSQL's set_customscan_references() rewrites plan.qual and
         // custom_exprs against custom_scan_tlist through fix_upper_expr().
         // Its expression mutator descends into SubPlan.testexpr and

@@ -146,13 +146,9 @@ impl CustomScanCandidate {
 
     /// Relation-local expression usage consulted by path-stage gates.
     unsafe fn collect_usage(self) -> RelationExprUsage {
-        let relids = unsafe { (*self.rel).relids };
-        let scope = if relids.is_null() {
-            RelationScope::exact(unsafe { (*self.rel).relid })
-        } else {
-            RelationScope::relids(relids)
-        };
-        let analyzer = RelationExprAnalyzer::new(scope);
+        let analyzer = RelationExprAnalyzer::new(RelationScope::exact(unsafe {
+            (*self.rel).relid
+        }));
         let mut usage = RelationExprUsage::default();
 
         let reltarget = unsafe { (*self.rel).reltarget };
@@ -184,9 +180,6 @@ impl CustomScanCandidate {
         row_marks: *mut pg_sys::List,
         relid: pg_sys::Index,
     ) -> bool {
-        if row_marks.is_null() {
-            return false;
-        }
         let len = unsafe { pg_sys::list_length(row_marks) };
         for i in 0..len {
             let mark =

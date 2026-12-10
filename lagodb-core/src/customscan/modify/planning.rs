@@ -9,6 +9,7 @@ use crate::catalog::find_all_inheritors;
 use crate::customscan::modify::LagodbCustomModifyProvider;
 use crate::customscan::provider::RelationContext;
 use crate::diag::{PgError, PgReportError, ReportableError};
+use crate::expr::relation::PlanRelationResolver;
 
 use super::scan_filters::ModifyScanFilters;
 use super::{methods, registry};
@@ -24,19 +25,11 @@ unsafe fn list_ptr(list: *mut pg_sys::List, index: i32) -> *mut c_void {
     unsafe { pg_sys::list_nth(list, index) }
 }
 
-unsafe fn rte_for(
-    root: *mut pg_sys::PlannerInfo,
-    rti: pg_sys::Index,
-) -> *mut pg_sys::RangeTblEntry {
-    let parse = unsafe { (*root).parse };
-    unsafe { list_ptr((*parse).rtable, (rti - 1) as i32).cast() }
-}
-
 unsafe fn provider_for_rti(
     root: *mut pg_sys::PlannerInfo,
     rti: pg_sys::Index,
 ) -> Option<&'static dyn registry::ErasedModifyProvider> {
-    let rte = unsafe { rte_for(root, rti) };
+    let rte = unsafe { PlanRelationResolver::new(root).query_rte(rti) };
     unsafe { provider_for_rte(rte) }
 }
 

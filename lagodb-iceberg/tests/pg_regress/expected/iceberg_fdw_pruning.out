@@ -1,150 +1,345 @@
--- Physical partition pruning across historical/current remote partition specs.
--- The immutable Spark fixture has write.metadata.metrics.default=none:
--- column bounds and null counts cannot mask a partition-projection regression.
+--
+-- ICEBERG_FDW_PRUNING
+--
+-- Native FDW predicate pushdown, cross-spec physical partition pruning,
+-- layout-based scan-volume cost estimation, V3 nanosecond timestamp
+-- microsecond-bound translation, and foreign scalar predicate truth sets.
+--
+-- Scope vs. sibling regression suites:
+--   * iceberg_fdw_pruning.sql covers foreign Iceberg tables under native FDW
+--     with lagodb.query_offload_mode = 'off' (partition evolution pruning,
+--     layout costing, V3 nanosecond bounds/parameters, and foreign scalar types
+--     including Iceberg fixed-width binary, time, and evolved columns).
+--   * iceberg_fdw_reads.sql covers FDW catalog/storage routing, v3 deletion
+--     vectors, nested JSONB decoding, basic pushdown plan identity, and
+--     stale-plan invalidation.
+--   * iceberg_fdw_writes.sql covers FDW DML, COPY, transactions, and
+--     write-time validation (including fixed-width binary length checks).
+--   * customscan_pushdown.sql and customscan_parameters.sql cover managed
+--     Iceberg table (USING iceberg) CustomScan pushdown, pruning, costing,
+--     and parameter binding.
+--   * query_offload_foreign_tables.sql and query_offload_predicates.sql cover
+--     DataFusion query-offload foreign-table pruning and predicate adapters.
+--
 SELECT rest_uri AS regress_rest_uri
 FROM lagodb_regress.object_storage_fixture
 \gset
-SET client_min_messages = warning;
 DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
-RESET client_min_messages;
 CREATE EXTENSION lagodb_iceberg;
 CREATE SCHEMA iceberg_fdw_pruning;
+SET search_path = iceberg_fdw_pruning, public;
+\i include/explain_text.sql
+-- Text EXPLAIN helper that preserves plan shape while masking unstable
+-- PostgreSQL and LagoDB metrics across PG15-PG18.
+CREATE FUNCTION pg_temp.explain_text(
+    query text,
+    analyze_plan boolean DEFAULT false,
+    verbose_plan boolean DEFAULT false,
+    costs boolean DEFAULT false,
+    timing boolean DEFAULT false,
+    mask_local_memory boolean DEFAULT false
+) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    ln text;
+BEGIN
+    SET LOCAL jit = off;
+    FOR ln IN
+        EXECUTE format(
+            'EXPLAIN (ANALYZE %s, VERBOSE %s, COSTS %s, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
+            analyze_plan::text, verbose_plan::text, costs::text, timing::text, query)
+    LOOP
+        IF costs THEN
+            ln := regexp_replace(ln, 'cost=\d+\.\d\d\.\.\d+\.\d\d', 'cost=N..N');
+            ln := regexp_replace(ln, 'width=\d+', 'width=N');
+            ln := regexp_replace(ln, '(Estimated Bytes Read): [1-9][0-9]* bytes', '\1: N bytes');
+            ln := regexp_replace(ln, '(Provider Startup Cost): \d+\.\d\d', '\1: N');
+        END IF;
+        IF analyze_plan THEN
+            ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
+                                 'actual rows=N loops=N');
+            ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            IF mask_local_memory THEN
+                ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
+                                     '\1: N');
+            END IF;
+            IF timing THEN
+                ln := regexp_replace(ln, '\d+\.\d+ ms', 'N ms', 'g');
+            END IF;
+        END IF;
+        RETURN NEXT ln;
+    END LOOP;
+END;
+$$;
 CREATE SERVER iceberg_pruning_rest
 TYPE 'rest'
 FOREIGN DATA WRAPPER lagodb_iceberg
 OPTIONS (uri :'regress_rest_uri');
 CREATE USER MAPPING FOR CURRENT_USER SERVER iceberg_pruning_rest;
-CREATE FOREIGN TABLE iceberg_fdw_pruning.source ()
-SERVER iceberg_pruning_rest
-OPTIONS (
-    table 'fdw_reads.partition_evolution_v2'
-);
-CREATE FOREIGN TABLE iceberg_fdw_pruning.inventory ()
-SERVER iceberg_pruning_rest
-OPTIONS (
-    table 'fdw_reads.partition_pruning_inventory'
-);
-SET lagodb.customscan_mode = 'off';
 SET lagodb.query_offload_mode = 'off';
 SET max_parallel_workers_per_gather = 0;
--- As in PostgreSQL's explain.sql, use a short EXECUTE adapter to expose
--- stable EXPLAIN JSON fields. Test assertions remain ordinary SELECT results.
-CREATE FUNCTION pg_temp.partition_query_json(query text) RETURNS jsonb
-LANGUAGE plpgsql AS $$
-DECLARE
-    result jsonb;
-BEGIN
-    EXECUTE query INTO result;
-    RETURN result;
-END;
-$$;
--- Both historical/current specs must be populated and have no column metrics.
-SELECT count(*) FILTER (WHERE case_name = 'all') AS populated_specs,
-       bool_and(file_count > 0) FILTER (WHERE case_name = 'all') AS nonempty_specs,
-       bool_and(metrics_absent IS NOT DISTINCT FROM true) AS metrics_absent
-FROM iceberg_fdw_pruning.inventory;
- populated_specs | nonempty_specs | metrics_absent 
------------------+----------------+----------------
-               2 | t              | t
+--
+-- Physical partition pruning across historical and current partition specs
+--
+-- The immutable Spark fixture sets write.metadata.metrics.default=none so
+-- column min/max bounds and null counts cannot mask a partition-projection
+-- regression. Spec 0 partitions by (day(event_date), truncate(2, category));
+-- spec 1 adds bucket(4, id).
+CREATE FOREIGN TABLE source ()
+SERVER iceberg_pruning_rest
+OPTIONS (table 'fdw_reads.partition_evolution_v2');
+CREATE FOREIGN TABLE inventory ()
+SERVER iceberg_pruning_rest
+OPTIONS (table 'fdw_reads.partition_pruning_inventory');
+-- Confirm both partition specs are populated and carry no column metrics.
+SELECT spec_id, file_count, metrics_absent
+FROM inventory
+WHERE case_name = 'all'
+ORDER BY spec_id;
+ spec_id | file_count | metrics_absent 
+---------+------------+----------------
+       0 |          2 | t
+       1 |          3 | t
+(2 rows)
+
+-- Unfiltered baseline: every data file across both specs is selected.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                             plan_line                              
+--------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Data Files Selected: 5
+ Data Files Pruned: 0
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids FROM source;
+      ids      
+---------------
+ {1,2,3,4,5,6}
 (1 row)
 
-CREATE TEMP TABLE pruning_cases (
-    ordinal integer, case_name text, predicate text, pushed_first text, pushed_second text
-);
-INSERT INTO pruning_cases VALUES
-    (1, 'all', 'true', '', ''),
-    (2, 'old_day', 'event_date = DATE ''2024-01-01''', 'event_date =', ''),
-    (3, 'new_day', 'event_date = DATE ''2024-01-03''', 'event_date =', ''),
-    (4, 'new_range', 'event_date >= DATE ''2024-01-03'' AND event_date < DATE ''2024-01-05''', 'event_date >=', 'event_date <'),
-    (5, 'cross_range', 'event_date >= DATE ''2024-01-02'' AND event_date < DATE ''2024-01-04''', 'event_date >=', 'event_date <'),
-    (6, 'category', 'category = ''alpha''', 'category =', ''),
-    (7, 'bucket', 'id = 4', 'id =', ''),
-    (8, 'null_day', 'event_date IS NULL', 'event_date IS NULL', '');
--- Old/new day cases isolate each spec; mixed cases preserve truncate/bucket
--- collisions. Expected counts come from Spark's physical files inventory.
-CREATE TEMP VIEW pruning_results AS
-SELECT ordinal, case_name, scan->>'Node Type' AS scan_type,
-       (scan->>'Data Files Selected')::bigint =
-           (SELECT sum(file_count) FROM iceberg_fdw_pruning.inventory i
-            WHERE i.case_name = c.case_name)
-       AND (scan->>'Data Files Pruned')::bigint =
-           (SELECT sum(file_count) FILTER (WHERE i.case_name = 'all')
-                 - sum(file_count) FILTER (WHERE i.case_name = c.case_name)
-            FROM iceberg_fdw_pruning.inventory i) AS files_match,
-       strpos(pushed, pushed_first) > 0 AND strpos(pushed, pushed_second) > 0 AS filter_bound,
-       pg_temp.partition_query_json(
-           'SELECT to_jsonb(array_agg(id ORDER BY id)) FROM iceberg_fdw_pruning.source WHERE ' || predicate) AS ids
-FROM pruning_cases c
-CROSS JOIN LATERAL pg_temp.partition_query_json(
-    'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON)
-     SELECT count(*) FROM iceberg_fdw_pruning.source WHERE ' || predicate) AS explained(plan)
-CROSS JOIN LATERAL jsonb_path_query_first(plan,
-    '$[0].Plan.** ? (@."Node Type" == "Table Scan" || @."Node Type" == "Foreign Scan")') AS selected(scan)
-CROSS JOIN LATERAL concat_ws(' ', scan->>'Pushed Filter',
-                                scan #>> '{LagoDB Pushdown,Pushed Filter Exact}',
-                                scan #>> '{LagoDB Pushdown,Pushed Filter Conservative}') AS filters(pushed);
--- Finite DATE literals now execute through query offload as well.
--- Both routes must bind and physically prune the same predicates.
-SET lagodb.query_offload_mode = 'force';
-SELECT case_name, scan_type, files_match, filter_bound, ids
-FROM pruning_results ORDER BY ordinal;
-  case_name  | scan_type  | files_match | filter_bound |        ids         
--------------+------------+-------------+--------------+--------------------
- all         | Table Scan | t           | t            | [1, 2, 3, 4, 5, 6]
- old_day     | Table Scan | t           | t            | [1, 2]
- new_day     | Table Scan | t           | t            | [4]
- new_range   | Table Scan | t           | t            | [4, 5]
- cross_range | Table Scan | t           | t            | [3, 4]
- category    | Table Scan | t           | t            | [1, 4]
- bucket      | Table Scan | t           | t            | [4]
- null_day    | Table Scan | t           | t            | [6]
-(8 rows)
+-- Historical spec day(event_date) partition.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source WHERE event_date = DATE ''2024-01-01''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                             plan_line                              
+--------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Filter: (source.event_date = '01-01-2024'::date)
+ Data Files Selected: 1
+ Data Files Pruned: 4
+ Pushed Filter Conservative: event_date = '01-01-2024'::date
+(5 rows)
 
--- Native FDW must independently bind and prune the same predicates.
-SET lagodb.query_offload_mode = 'off';
-SELECT case_name, scan_type, files_match, filter_bound, ids
-FROM pruning_results ORDER BY ordinal;
-  case_name  |  scan_type   | files_match | filter_bound |        ids         
--------------+--------------+-------------+--------------+--------------------
- all         | Foreign Scan | t           | t            | [1, 2, 3, 4, 5, 6]
- old_day     | Foreign Scan | t           | t            | [1, 2]
- new_day     | Foreign Scan | t           | t            | [4]
- new_range   | Foreign Scan | t           | t            | [4, 5]
- cross_range | Foreign Scan | t           | t            | [3, 4]
- category    | Foreign Scan | t           | t            | [1, 4]
- bucket      | Foreign Scan | t           | t            | [4]
- null_day    | Foreign Scan | t           | t            | [6]
-(8 rows)
+SELECT array_agg(id ORDER BY id) AS ids
+FROM source WHERE event_date = DATE '2024-01-01';
+  ids  
+-------
+ {1,2}
+(1 row)
 
-DROP VIEW pruning_results;
-DROP TABLE pruning_cases;
--- A range over the bucket source also retains the complete row truth set.
-SELECT array_agg(id ORDER BY id) AS partitioned_id_rows
-FROM iceberg_fdw_pruning.source
-WHERE id >= 4;
- partitioned_id_rows 
----------------------
+-- Current spec day(event_date) partition.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source WHERE event_date = DATE ''2024-01-03''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                             plan_line                              
+--------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Filter: (source.event_date = '01-03-2024'::date)
+ Data Files Selected: 1
+ Data Files Pruned: 4
+ Pushed Filter Conservative: event_date = '01-03-2024'::date
+(5 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM source WHERE event_date = DATE '2024-01-03';
+ ids 
+-----
+ {4}
+(1 row)
+
+-- Range confined to current spec.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source WHERE event_date >= DATE ''2024-01-03'' AND event_date < DATE ''2024-01-05''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                                            plan_line                                             
+--------------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Filter: ((source.event_date >= '01-03-2024'::date) AND (source.event_date < '01-05-2024'::date))
+ Data Files Selected: 2
+ Data Files Pruned: 3
+ Pushed Filter Conservative: event_date >= '01-03-2024'::date AND event_date < '01-05-2024'::date
+(5 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM source
+WHERE event_date >= DATE '2024-01-03' AND event_date < DATE '2024-01-05';
+  ids  
+-------
+ {4,5}
+(1 row)
+
+-- Cross-spec range spanning historical spec 0 and current spec 1.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source WHERE event_date >= DATE ''2024-01-02'' AND event_date < DATE ''2024-01-04''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                                            plan_line                                             
+--------------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Filter: ((source.event_date >= '01-02-2024'::date) AND (source.event_date < '01-04-2024'::date))
+ Data Files Selected: 2
+ Data Files Pruned: 3
+ Pushed Filter Conservative: event_date >= '01-02-2024'::date AND event_date < '01-04-2024'::date
+(5 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM source
+WHERE event_date >= DATE '2024-01-02' AND event_date < DATE '2024-01-04';
+  ids  
+-------
+ {3,4}
+(1 row)
+
+-- truncate(2, category) across both specs retains truncate-prefix collisions
+-- ('alpha' / 'alpine') while pruning unrelated partitions.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source WHERE category = ''alpha''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                             plan_line                              
+--------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Data Files Selected: 2
+ Data Files Pruned: 3
+ Pushed Filter Exact: category = 'alpha'::text
+(4 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM source WHERE category = 'alpha';
+  ids  
+-------
+ {1,4}
+(1 row)
+
+-- bucket(4, id) exists only in spec 1: historical spec 0 files are kept while
+-- non-matching spec 1 buckets are pruned.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source WHERE id = 4',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                             plan_line                              
+--------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Data Files Selected: 3
+ Data Files Pruned: 2
+ Pushed Filter Exact: id = 4
+(4 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM source WHERE id = 4;
+ ids 
+-----
+ {4}
+(1 row)
+
+-- NULL partition pruning.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source WHERE event_date IS NULL',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                             plan_line                              
+--------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Data Files Selected: 1
+ Data Files Pruned: 4
+ Pushed Filter Exact: event_date IS NULL
+(4 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM source WHERE event_date IS NULL;
+ ids 
+-----
+ {6}
+(1 row)
+
+-- A range predicate over a bucket-partitioned column must not prune any file.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM source WHERE id >= 4',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+                             plan_line                              
+--------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.source (actual rows=N loops=N)
+ Data Files Selected: 5
+ Data Files Pruned: 0
+ Pushed Filter Exact: id >= 4
+(4 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM source WHERE id >= 4;
+   ids   
+---------
  {4,5,6}
 (1 row)
 
--- Foreign scan cost prices layout pruning only. With PostgreSQL's CPU costs at
--- zero, its run cost is seq_page_cost times the pages it expects to read, so
--- the filtered run cost over the unfiltered one is the scanned fraction; the
--- REST startup cost is left out. The table is unanalyzed: day(event_date) in
--- both specs keeps PostgreSQL's default 1/200 of the days, which
--- lagodb_iceberg.scan_min_fraction raises to 0.02.
+--
+-- Foreign scan layout-only cost estimation
+--
+-- With PostgreSQL's CPU costs at zero, Foreign Scan run cost is seq_page_cost
+-- times the pages expected to be read, so filtered run cost over unfiltered
+-- run cost is the estimated scanned fraction (excluding REST startup cost).
+-- Unanalyzed day(event_date) selectivity is 1/200, floored to 0.02 by
+-- lagodb_iceberg.scan_min_fraction.
+CREATE FUNCTION pg_temp.scan_run_cost(query text) RETURNS float8
+LANGUAGE plpgsql AS $$
+DECLARE
+    plan json;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || query INTO plan;
+    RETURN (plan -> 0 -> 'Plan' ->> 'Total Cost')::float8
+         - (plan -> 0 -> 'Plan' ->> 'Startup Cost')::float8;
+END;
+$$;
 SET cpu_tuple_cost = 0;
 SET cpu_operator_cost = 0;
-SELECT round((((pruned #>> '{0,Plan,Total Cost}')::float8
-                - (pruned #>> '{0,Plan,Startup Cost}')::float8)
-              / ((whole #>> '{0,Plan,Total Cost}')::float8
-                 - (whole #>> '{0,Plan,Startup Cost}')::float8))::numeric, 4)
-       AS scanned_fraction
-FROM pg_temp.partition_query_json(
-         'EXPLAIN (FORMAT JSON) SELECT id FROM iceberg_fdw_pruning.source
-          WHERE event_date = DATE ''2024-01-03''') AS pruned,
-     pg_temp.partition_query_json(
-         'EXPLAIN (FORMAT JSON) SELECT id FROM iceberg_fdw_pruning.source') AS whole;
+SELECT round((pg_temp.scan_run_cost(
+                  'SELECT id FROM source WHERE event_date = DATE ''2024-01-03''')
+              / pg_temp.scan_run_cost('SELECT id FROM source'))::numeric, 4)
+       AS scanned_fraction;
  scanned_fraction 
 ------------------
            0.0200
@@ -152,15 +347,16 @@ FROM pg_temp.partition_query_json(
 
 RESET cpu_tuple_cost;
 RESET cpu_operator_cost;
--- Nanosecond storage comparisons preserve PostgreSQL microsecond predicates.
-CREATE FOREIGN TABLE iceberg_fdw_pruning.nanos ()
+DROP FUNCTION pg_temp.scan_run_cost(text);
+--
+-- V3 nanosecond timestamps: microsecond-interval bounds, parameters, and limits
+--
+CREATE FOREIGN TABLE nanos ()
 SERVER iceberg_pruning_rest
-OPTIONS (
-    table 'fdw_nanos.rows_v3'
-);
-CREATE TEMP TABLE nanos_pg AS SELECT id, ts, tz FROM iceberg_fdw_pruning.nanos;
--- These three distinct Arrow nanoseconds decode to the same PG microsecond.
-SELECT id, ts, tz FROM iceberg_fdw_pruning.nanos WHERE id >= 5 AND id <= 7 ORDER BY id;
+OPTIONS (table 'fdw_nanos.rows_v3');
+-- Rows 5..7 hold distinct Arrow nanoseconds (0, 1, 999 ns) that all floor to
+-- the same PostgreSQL microsecond (1970-01-01 00:00:00).
+SELECT id, ts, tz FROM nanos WHERE id BETWEEN 5 AND 7 ORDER BY id;
  id |            ts            |              tz              
 ----+--------------------------+------------------------------
   5 | Thu Jan 01 00:00:00 1970 | Wed Dec 31 16:00:00 1969 PST
@@ -168,61 +364,204 @@ SELECT id, ts, tz FROM iceberg_fdw_pruning.nanos WHERE id >= 5 AND id <= 7 ORDER
   7 | Thu Jan 01 00:00:00 1970 | Wed Dec 31 16:00:00 1969 PST
 (3 rows)
 
--- Six supported comparisons, both time types, and both sides of the epoch.
--- Every case has excluded rows in the same file. Zero rows removed by the PG
--- residual proves that storage filtering ran, not just that planning accepted it.
-CREATE TEMP TABLE nanos_cases AS
-SELECT col, op, ordinal,
-       format('%I %s %s %L', col, op, typ, instant || zone) AS predicate
-FROM (VALUES ('ts', 'TIMESTAMP', ''), ('tz', 'TIMESTAMPTZ', '+00')) AS types(col, typ, zone)
-CROSS JOIN (VALUES (1, '='), (2, '<'), (3, '<='), (4, '>'), (5, '>='), (6, '<>')) AS ops(ordinal, op)
-CROSS JOIN (VALUES ('1970-01-01 00:00:00'),
-                   ('1969-12-31 23:59:59.999999')) AS instants(instant);
-SELECT col, op,
-       bool_and(pg_temp.partition_query_json(
-           'SELECT to_jsonb(array_agg(id ORDER BY id)) FROM iceberg_fdw_pruning.nanos WHERE ' || predicate)
-           IS NOT DISTINCT FROM pg_temp.partition_query_json(
-           'SELECT to_jsonb(array_agg(id ORDER BY id)) FROM nanos_pg WHERE ' || predicate)) AS same_rows,
-       bool_and((scan->>'Node Type' = 'Foreign Scan'
-           AND (scan->'LagoDB Pushdown') ? 'Pushed Filter Conservative' AND scan ? 'Filter'
-           AND (scan->>'Rows Removed by Filter')::integer = 0) IS TRUE) AS storage_filtered
-FROM nanos_cases
-CROSS JOIN LATERAL pg_temp.partition_query_json(
-    'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON)
-     SELECT id FROM iceberg_fdw_pruning.nanos WHERE ' || predicate) AS explained(plan)
-CROSS JOIN LATERAL (SELECT plan->0->'Plan') AS selected(scan)
-GROUP BY col, op, ordinal ORDER BY col, ordinal;
- col | op | same_rows | storage_filtered 
------+----+-----------+------------------
- ts  | =  | t         | t
- ts  | <  | t         | t
- ts  | <= | t         | t
- ts  | >  | t         | t
- ts  | >= | t         | t
- ts  | <> | t         | t
- tz  | =  | t         | t
- tz  | <  | t         | t
- tz  | <= | t         | t
- tz  | >  | t         | t
- tz  | >= | t         | t
- tz  | <> | t         | t
-(12 rows)
+-- Every comparison translates PG microsecond u to the half-open nanosecond
+-- interval [u*1000, (u+1)*1000), including negative epochs (1969-12-31).
+-- All rows live in one file; the absence of "Rows Removed by Filter" in text
+-- EXPLAIN (ANALYZE, VERBOSE) proves storage filtering removed every excluded
+-- row before the conservative PG residual ran.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM nanos WHERE ts = TIMESTAMP ''1969-12-31 23:59:59.999999''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Filter:|Rows Removed by Filter:|Pushed Filter';
+                                            plan_line                                            
+-------------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.nanos (actual rows=N loops=N)
+ Filter: (nanos.ts = 'Wed Dec 31 23:59:59.999999 1969'::timestamp without time zone)
+ Pushed Filter Conservative: ts = 'Wed Dec 31 23:59:59.999999 1969'::timestamp without time zone
+(3 rows)
 
--- Reversed operands and Boolean composition retain the PG truth set.
-SELECT array_agg(id ORDER BY id) = ARRAY[2,3,4,8] AS composed
-FROM iceberg_fdw_pruning.nanos
-WHERE (TIMESTAMP '1970-01-01' > ts AND ts >= TIMESTAMP '1969-12-31 23:59:59.999999')
-   OR tz >= TIMESTAMPTZ '1970-01-01 00:00:00.000001+00';
- composed 
-----------
- t
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE ts = TIMESTAMP '1969-12-31 23:59:59.999999';
+   ids   
+---------
+ {2,3,4}
 (1 row)
 
--- Generic cached plans must retain source precision through plan serialization.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM nanos WHERE ts <> TIMESTAMP ''1970-01-01 00:00:00''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Filter:|Rows Removed by Filter:|Pushed Filter';
+                                         plan_line                                         
+-------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.nanos (actual rows=N loops=N)
+ Filter: (nanos.ts <> 'Thu Jan 01 00:00:00 1970'::timestamp without time zone)
+ Pushed Filter Conservative: ts != 'Thu Jan 01 00:00:00 1970'::timestamp without time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE ts <> TIMESTAMP '1970-01-01 00:00:00';
+     ids     
+-------------
+ {1,2,3,4,8}
+(1 row)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM nanos WHERE ts < TIMESTAMP ''1970-01-01 00:00:00''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Filter:|Rows Removed by Filter:|Pushed Filter';
+                                        plan_line                                         
+------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.nanos (actual rows=N loops=N)
+ Filter: (nanos.ts < 'Thu Jan 01 00:00:00 1970'::timestamp without time zone)
+ Pushed Filter Conservative: ts < 'Thu Jan 01 00:00:00 1970'::timestamp without time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE ts < TIMESTAMP '1970-01-01 00:00:00';
+    ids    
+-----------
+ {1,2,3,4}
+(1 row)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM nanos WHERE ts <= TIMESTAMP ''1969-12-31 23:59:59.999999''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Filter:|Rows Removed by Filter:|Pushed Filter';
+                                            plan_line                                             
+--------------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.nanos (actual rows=N loops=N)
+ Filter: (nanos.ts <= 'Wed Dec 31 23:59:59.999999 1969'::timestamp without time zone)
+ Pushed Filter Conservative: ts <= 'Wed Dec 31 23:59:59.999999 1969'::timestamp without time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE ts <= TIMESTAMP '1969-12-31 23:59:59.999999';
+    ids    
+-----------
+ {1,2,3,4}
+(1 row)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM nanos WHERE ts > TIMESTAMP ''1969-12-31 23:59:59.999999''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Filter:|Rows Removed by Filter:|Pushed Filter';
+                                            plan_line                                            
+-------------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.nanos (actual rows=N loops=N)
+ Filter: (nanos.ts > 'Wed Dec 31 23:59:59.999999 1969'::timestamp without time zone)
+ Pushed Filter Conservative: ts > 'Wed Dec 31 23:59:59.999999 1969'::timestamp without time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE ts > TIMESTAMP '1969-12-31 23:59:59.999999';
+    ids    
+-----------
+ {5,6,7,8}
+(1 row)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM nanos WHERE ts >= TIMESTAMP ''1970-01-01 00:00:00''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Filter:|Rows Removed by Filter:|Pushed Filter';
+                                         plan_line                                         
+-------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.nanos (actual rows=N loops=N)
+ Filter: (nanos.ts >= 'Thu Jan 01 00:00:00 1970'::timestamp without time zone)
+ Pushed Filter Conservative: ts >= 'Thu Jan 01 00:00:00 1970'::timestamp without time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE ts >= TIMESTAMP '1970-01-01 00:00:00';
+    ids    
+-----------
+ {5,6,7,8}
+(1 row)
+
+-- Representative timestamptz cases exercise the with_timezone datum path on
+-- both zero and negative epochs.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM nanos WHERE tz = TIMESTAMPTZ ''1970-01-01 00:00:00+00''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Filter:|Rows Removed by Filter:|Pushed Filter';
+                                         plan_line                                         
+-------------------------------------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.nanos (actual rows=N loops=N)
+ Filter: (nanos.tz = 'Wed Dec 31 16:00:00 1969 PST'::timestamp with time zone)
+ Pushed Filter Conservative: tz = 'Wed Dec 31 16:00:00 1969 PST'::timestamp with time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE tz = TIMESTAMPTZ '1970-01-01 00:00:00+00';
+   ids   
+---------
+ {5,6,7}
+(1 row)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE tz <= TIMESTAMPTZ '1969-12-31 23:59:59.999999+00';
+    ids    
+-----------
+ {1,2,3,4}
+(1 row)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE tz > TIMESTAMPTZ '1969-12-31 23:59:59.999999+00';
+    ids    
+-----------
+ {5,6,7,8}
+(1 row)
+
+-- Reversed operands and Boolean composition retain the exact PG truth set.
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos
+WHERE (TIMESTAMP '1970-01-01' > ts AND ts >= TIMESTAMP '1969-12-31 23:59:59.999999')
+   OR tz >= TIMESTAMPTZ '1970-01-01 00:00:00.000001+00';
+    ids    
+-----------
+ {2,3,4,8}
+(1 row)
+
+-- Generic cached plans (PARAM_EXTERN) retain nanosecond source precision
+-- across plan serialization and filter at the storage layer.
 SET plan_cache_mode = force_generic_plan;
 PREPARE nanos_lookup(timestamp, timestamptz) AS
 SELECT coalesce(array_agg(id ORDER BY id), '{}'::integer[]) AS ids
-FROM iceberg_fdw_pruning.nanos WHERE ts = $1 AND tz = $2;
+FROM nanos WHERE ts = $1 AND tz = $2;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'EXECUTE nanos_lookup(''1970-01-01'', ''1970-01-01 00:00:00+00'')',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Foreign Scan|Filter:|Rows Removed by Filter:|Pushed Filter';
+                               plan_line                               
+-----------------------------------------------------------------------
+ ->  Foreign Scan on iceberg_fdw_pruning.nanos (actual rows=N loops=N)
+ Filter: ((nanos.ts = $1) AND (nanos.tz = $2))
+ Pushed Filter Conservative: ts = $1 AND tz = $2
+(3 rows)
+
 EXECUTE nanos_lookup('1970-01-01', '1970-01-01 00:00:00+00');
    ids   
 ---------
@@ -241,21 +580,30 @@ EXECUTE nanos_lookup(NULL, NULL);
  {}
 (1 row)
 
-SELECT jsonb_path_exists(pg_temp.partition_query_json(
-    'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON)
-     EXECUTE nanos_lookup(''1970-01-01'', ''1970-01-01 00:00:00+00'')'),
-    '$[0].Plan.** ? (@."Node Type" == "Foreign Scan" && exists(@."LagoDB Pushdown"."Pushed Filter Conservative") && @."Rows Removed by Filter" == 0)') AS parameter_filtered;
- parameter_filtered 
---------------------
- t
-(1 row)
+DEALLOCATE nanos_lookup;
+RESET plan_cache_mode;
+-- Parameterized rescans (PARAM_EXEC) rebind each outer timestamp value.
+EXPLAIN (COSTS OFF)
+SELECT wanted.label, matched.id
+FROM (VALUES ('negative', TIMESTAMP '1969-12-31 23:59:59.999999'),
+             ('zero', TIMESTAMP '1970-01-01')) AS wanted(label, ts)
+CROSS JOIN LATERAL (
+    SELECT id FROM nanos WHERE nanos.ts = wanted.ts OFFSET 0
+) AS matched;
+                QUERY PLAN                 
+-------------------------------------------
+ Nested Loop
+   ->  Values Scan on "*VALUES*"
+   ->  Foreign Scan on nanos
+         Filter: (ts = "*VALUES*".column2)
+         Pushed Filter: ts = $1
+(5 rows)
 
--- Parameterized rescans must rebind each outer timestamp value.
 SELECT wanted.label, array_agg(matched.id ORDER BY matched.id) AS ids
 FROM (VALUES ('negative', TIMESTAMP '1969-12-31 23:59:59.999999'),
              ('zero', TIMESTAMP '1970-01-01')) AS wanted(label, ts)
 CROSS JOIN LATERAL (
-    SELECT id FROM iceberg_fdw_pruning.nanos WHERE nanos.ts = wanted.ts OFFSET 0
+    SELECT id FROM nanos WHERE nanos.ts = wanted.ts OFFSET 0
 ) AS matched
 GROUP BY wanted.label ORDER BY wanted.label;
   label   |   ids   
@@ -264,53 +612,132 @@ GROUP BY wanted.label ORDER BY wanted.label;
  zero     | {5,6,7}
 (2 rows)
 
-DEALLOCATE nanos_lookup;
-RESET plan_cache_mode;
--- Out-of-range constants and infinity retain PG residual evaluation.
-SELECT array_agg(id ORDER BY id) = ARRAY[1,2,3,4,5,6,7,8] AS rows_ok
-FROM iceberg_fdw_pruning.nanos WHERE ts < TIMESTAMP '2500-01-01';
- rows_ok 
----------
- t
+-- Out-of-range constants (outside i64 nanoseconds) and +/-infinity abandon
+-- storage pruning at bind time and fall back cleanly to the PG residual Filter.
+EXPLAIN (COSTS OFF)
+SELECT id FROM nanos WHERE ts < TIMESTAMP '2500-01-01';
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Foreign Scan on nanos
+   Filter: (ts < 'Fri Jan 01 00:00:00 2500'::timestamp without time zone)
+   Pushed Filter: ts < 'Fri Jan 01 00:00:00 2500'::timestamp without time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE ts < TIMESTAMP '2500-01-01';
+        ids        
+-------------------
+ {1,2,3,4,5,6,7,8}
 (1 row)
 
-SELECT array_agg(id ORDER BY id) = ARRAY[1,2,3,4,5,6,7,8] AS rows_ok
-FROM iceberg_fdw_pruning.nanos WHERE tz > TIMESTAMPTZ '1600-01-01 00:00:00+00';
- rows_ok 
----------
- t
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE tz > TIMESTAMPTZ '1600-01-01 00:00:00+00';
+        ids        
+-------------------
+ {1,2,3,4,5,6,7,8}
 (1 row)
 
-SELECT array_agg(id ORDER BY id) = ARRAY[1,2,3,4,5,6,7,8] AS rows_ok
-FROM iceberg_fdw_pruning.nanos WHERE ts > '-infinity'::timestamp AND tz < 'infinity'::timestamptz;
- rows_ok 
----------
- t
+EXPLAIN (COSTS OFF)
+SELECT id FROM nanos WHERE ts > '-infinity'::timestamp AND tz < 'infinity'::timestamptz;
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ Foreign Scan on nanos
+   Filter: ((ts > '-infinity'::timestamp without time zone) AND (tz < 'infinity'::timestamp with time zone))
+   Pushed Filter: ts > '-infinity'::timestamp without time zone AND tz < 'infinity'::timestamp with time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM nanos WHERE ts > '-infinity'::timestamp AND tz < 'infinity'::timestamptz;
+        ids        
+-------------------
+ {1,2,3,4,5,6,7,8}
 (1 row)
 
--- Scalar operators: exercise each truth set once on matching, nonmatching and
--- NULL rows. UUID, fixed binary and time retain their actual Iceberg types.
-CREATE FOREIGN TABLE iceberg_fdw_pruning.scalars ()
+--
+-- Foreign scalar predicates and Iceberg-specific types
+--
+-- Single-file fixture mixing matching, nonmatching, and NULL rows across
+-- boolean, binary, UUID, fixed[2], fixed[16], temporal, time, and an evolved
+-- optional boolean column absent from the data file.
+CREATE FOREIGN TABLE scalars ()
 SERVER iceberg_pruning_rest
 OPTIONS (table 'fdw_predicates.rows_v2');
+-- Boolean bare column, negation, and all six SQL two-valued BooleanTest kinds.
 EXPLAIN (COSTS OFF)
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE flag IS NOT TRUE;
+SELECT id FROM scalars WHERE flag IS NOT TRUE;
             QUERY PLAN             
 -----------------------------------
  Foreign Scan on scalars
    Pushed Filter: flag IS NOT TRUE
 (2 rows)
 
+SELECT 'flag' AS pred, array_agg(id ORDER BY id) AS ids FROM scalars WHERE flag
+UNION ALL
+SELECT 'not_flag', array_agg(id ORDER BY id) FROM scalars WHERE NOT flag
+UNION ALL
+SELECT 'is_true', array_agg(id ORDER BY id) FROM scalars WHERE flag IS TRUE
+UNION ALL
+SELECT 'is_not_true', array_agg(id ORDER BY id) FROM scalars WHERE flag IS NOT TRUE
+UNION ALL
+SELECT 'is_false', array_agg(id ORDER BY id) FROM scalars WHERE flag IS FALSE
+UNION ALL
+SELECT 'is_not_false', array_agg(id ORDER BY id) FROM scalars WHERE flag IS NOT FALSE
+UNION ALL
+SELECT 'is_unknown', array_agg(id ORDER BY id) FROM scalars WHERE flag IS UNKNOWN
+UNION ALL
+SELECT 'is_not_unknown', array_agg(id ORDER BY id) FROM scalars WHERE flag IS NOT UNKNOWN;
+      pred      |   ids   
+----------------+---------
+ flag           | {1,4}
+ not_flag       | {2}
+ is_true        | {1,4}
+ is_not_true    | {2,3}
+ is_false       | {2}
+ is_not_false   | {1,3,4}
+ is_unknown     | {3}
+ is_not_unknown | {1,2,4}
+(8 rows)
+
+-- Variable-length binary (bytea): unsigned byte ordering and prefix length
+-- across all six comparison operators plus NULL tests.
 EXPLAIN (COSTS OFF)
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload < '\x8000'::bytea;
+SELECT id FROM scalars WHERE payload < '\x8000'::bytea;
                  QUERY PLAN                 
 --------------------------------------------
  Foreign Scan on scalars
    Pushed Filter: payload < '\x8000'::bytea
 (2 rows)
 
+SELECT '=' AS op, array_agg(id ORDER BY id) AS ids FROM scalars WHERE payload = '\x8000'::bytea
+UNION ALL
+SELECT '<>', array_agg(id ORDER BY id) FROM scalars WHERE payload <> '\x8000'::bytea
+UNION ALL
+SELECT '<', array_agg(id ORDER BY id) FROM scalars WHERE payload < '\x8000'::bytea
+UNION ALL
+SELECT '<=', array_agg(id ORDER BY id) FROM scalars WHERE payload <= '\x8000'::bytea
+UNION ALL
+SELECT '>', array_agg(id ORDER BY id) FROM scalars WHERE payload > '\x8000'::bytea
+UNION ALL
+SELECT '>=', array_agg(id ORDER BY id) FROM scalars WHERE payload >= '\x8000'::bytea
+UNION ALL
+SELECT 'is_null', array_agg(id ORDER BY id) FROM scalars WHERE payload IS NULL
+UNION ALL
+SELECT 'is_not_null', array_agg(id ORDER BY id) FROM scalars WHERE payload IS NOT NULL;
+     op      |   ids   
+-------------+---------
+ =           | {2}
+ <>          | {1,4}
+ <           | {1}
+ <=          | {1,2}
+ >           | {4}
+ >=          | {2,4}
+ is_null     | {3}
+ is_not_null | {1,2,4}
+(8 rows)
+
+-- UUID: unsigned high-bit ordering, inequality, NULL, and conservative IN set.
 EXPLAIN (COSTS OFF)
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key >= '80000000-0000-0000-0000-000000000000'::uuid;
+SELECT id FROM scalars WHERE key >= '80000000-0000-0000-0000-000000000000'::uuid;
                               QUERY PLAN                              
 ----------------------------------------------------------------------
  Foreign Scan on scalars
@@ -318,7 +745,7 @@ SELECT id FROM iceberg_fdw_pruning.scalars WHERE key >= '80000000-0000-0000-0000
 (2 rows)
 
 EXPLAIN (COSTS OFF)
-SELECT id FROM iceberg_fdw_pruning.scalars
+SELECT id FROM scalars
 WHERE key IN ('80000000-0000-0000-0000-000000000000', '00000000-0000-0000-0000-000000000000');
                                                      QUERY PLAN                                                     
 --------------------------------------------------------------------------------------------------------------------
@@ -327,296 +754,220 @@ WHERE key IN ('80000000-0000-0000-0000-000000000000', '00000000-0000-0000-0000-0
    Pushed Filter: key = ANY ('{80000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000}'::uuid[])
 (3 rows)
 
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE flag ORDER BY id;
- id 
-----
-  1
-  4
-(2 rows)
+SELECT '=' AS op, array_agg(id ORDER BY id) AS ids
+FROM scalars WHERE key = '80000000-0000-0000-0000-000000000000'::uuid
+UNION ALL
+SELECT '<>', array_agg(id ORDER BY id)
+FROM scalars WHERE key <> '80000000-0000-0000-0000-000000000000'::uuid
+UNION ALL
+SELECT '<', array_agg(id ORDER BY id)
+FROM scalars WHERE key < '80000000-0000-0000-0000-000000000000'::uuid
+UNION ALL
+SELECT '>=', array_agg(id ORDER BY id)
+FROM scalars WHERE key >= '80000000-0000-0000-0000-000000000000'::uuid
+UNION ALL
+SELECT 'is_null', array_agg(id ORDER BY id)
+FROM scalars WHERE key IS NULL
+UNION ALL
+SELECT 'in', array_agg(id ORDER BY id)
+FROM scalars
+WHERE key IN ('80000000-0000-0000-0000-000000000000', '00000000-0000-0000-0000-000000000000');
+   op    |  ids  
+---------+-------
+ =       | {2}
+ <>      | {1,4}
+ <       | {1}
+ >=      | {2,4}
+ is_null | {3}
+ in      | {2}
+(6 rows)
 
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE NOT flag ORDER BY id;
- id 
-----
-  2
+-- Fixed-width binary stays Conservative (PG bytea carries no fixed width):
+-- matching-width comparisons filter conservatively; mismatched-width literals
+-- abandon pruning at bind time and evaluate via PG Filter. fixed[16] retains
+-- binary semantics rather than UUID semantics.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT id FROM scalars WHERE fixed_payload = '\x8000'::bytea;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Foreign Scan on iceberg_fdw_pruning.scalars
+   Output: id
+   Filter: (scalars.fixed_payload = '\x8000'::bytea)
+   Provider: lagodb_iceberg
+   Pushed Filter Conservative: fixed_payload = '\x8000'::bytea
+(5 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM scalars WHERE fixed_payload = '\x8000'::bytea;
+  ids  
+-------
+ {2,4}
 (1 row)
 
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE flag IS TRUE ORDER BY id;
- id 
-----
-  1
-  4
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE flag IS NOT TRUE ORDER BY id;
- id 
-----
-  2
-  3
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE flag IS FALSE ORDER BY id;
- id 
-----
-  2
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE flag IS NOT FALSE ORDER BY id;
- id 
-----
-  1
-  3
-  4
-(3 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE flag IS UNKNOWN ORDER BY id;
- id 
-----
-  3
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE flag IS NOT UNKNOWN ORDER BY id;
- id 
-----
-  1
-  2
-  4
-(3 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload = '\x8000'::bytea ORDER BY id;
- id 
-----
-  2
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload <> '\x8000'::bytea ORDER BY id;
- id 
-----
-  1
-  4
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload < '\x8000'::bytea ORDER BY id;
- id 
-----
-  1
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload <= '\x8000'::bytea ORDER BY id;
- id 
-----
-  1
-  2
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload > '\x8000'::bytea ORDER BY id;
- id 
-----
-  4
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload >= '\x8000'::bytea ORDER BY id;
- id 
-----
-  2
-  4
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload IS NULL ORDER BY id;
- id 
-----
-  3
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE payload IS NOT NULL ORDER BY id;
- id 
-----
-  1
-  2
-  4
-(3 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key = '80000000-0000-0000-0000-000000000000'::uuid ORDER BY id;
- id 
-----
-  2
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key <> '80000000-0000-0000-0000-000000000000'::uuid ORDER BY id;
- id 
-----
-  1
-  4
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key < '80000000-0000-0000-0000-000000000000'::uuid ORDER BY id;
- id 
-----
-  1
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key <= '80000000-0000-0000-0000-000000000000'::uuid ORDER BY id;
- id 
-----
-  1
-  2
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key > '80000000-0000-0000-0000-000000000000'::uuid ORDER BY id;
- id 
-----
-  4
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key >= '80000000-0000-0000-0000-000000000000'::uuid ORDER BY id;
- id 
-----
-  2
-  4
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key IS NULL ORDER BY id;
- id 
-----
-  3
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE key IS NOT NULL ORDER BY id;
- id 
-----
-  1
-  2
-  4
-(3 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE day <> DATE '2000-01-01' ORDER BY id;
- id 
-----
-  1
-  4
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE stamp <> TIMESTAMP '2000-01-01' ORDER BY id;
- id 
-----
-  1
-  4
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE instant <> TIMESTAMPTZ '2000-01-01+00' ORDER BY id;
- id 
-----
-  1
-  4
-(2 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE clock IS NULL ORDER BY id;
- id 
-----
-  3
-(1 row)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE clock IS NOT NULL ORDER BY id;
- id 
-----
-  1
-  2
-  4
-(3 rows)
-
--- Fixed binary equality uses the source width, not UUID semantics.
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE fixed_payload = '\x8000'::bytea ORDER BY id;
- id 
-----
-  2
-  4
-(2 rows)
-
--- A write whose length differs from the fixed width is rejected.
-INSERT INTO iceberg_fdw_pruning.scalars (id, fixed_payload) VALUES (100, '\x01');
-ERROR:  binary value has length 1, but the target fixed-width binary column requires 2 bytes
--- A newly added optional boolean is NULL in every older data file.
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE later_flag IS TRUE ORDER BY id;
- id 
-----
-(0 rows)
-
-SELECT id FROM iceberg_fdw_pruning.scalars WHERE later_flag IS NOT TRUE ORDER BY id;
- id 
-----
-  1
-  2
-  3
-  4
-(4 rows)
-
--- CustomScan shares predicate planning with FDW; check its exact and
--- conservative execution boundaries without repeating the operator matrix.
-CREATE TABLE iceberg_fdw_pruning.scalar_managed (
-    id integer, flag boolean, stamp timestamp(6), small smallint, wide bigint
-) USING iceberg;
-INSERT INTO iceberg_fdw_pruning.scalar_managed
-SELECT id, flag, stamp, small, wide FROM iceberg_fdw_pruning.scalars;
-SET lagodb.customscan_mode = 'force';
 EXPLAIN (COSTS OFF)
-SELECT id FROM iceberg_fdw_pruning.scalar_managed WHERE flag IS NOT TRUE;
+SELECT id FROM scalars WHERE fixed_payload < '\x80'::bytea;
                    QUERY PLAN                   
 ------------------------------------------------
- Custom Scan (lagodb-iceberg) on scalar_managed
-   Pushed Filter: (flag IS NOT TRUE)
-(2 rows)
+ Foreign Scan on scalars
+   Filter: (fixed_payload < '\x80'::bytea)
+   Pushed Filter: fixed_payload < '\x80'::bytea
+(3 rows)
 
-SELECT id FROM iceberg_fdw_pruning.scalar_managed WHERE flag IS NOT TRUE ORDER BY id;
- id 
-----
-  2
-  3
-(2 rows)
+SELECT array_agg(id ORDER BY id) AS ids
+FROM scalars WHERE fixed_payload < '\x80'::bytea;
+ ids 
+-----
+ {1}
+(1 row)
 
 EXPLAIN (COSTS OFF)
-SELECT id FROM iceberg_fdw_pruning.scalar_managed WHERE stamp <> TIMESTAMP '2000-01-01';
-                                     QUERY PLAN                                      
--------------------------------------------------------------------------------------
- Custom Scan (lagodb-iceberg) on scalar_managed
-   Filter: (stamp <> 'Sat Jan 01 00:00:00 2000'::timestamp without time zone)
-   Pushed Filter: (stamp <> 'Sat Jan 01 00:00:00 2000'::timestamp without time zone)
+SELECT id FROM scalars
+WHERE fixed16_payload = '\x80000000000000000000000000000000'::bytea;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Foreign Scan on scalars
+   Filter: (fixed16_payload = '\x80000000000000000000000000000000'::bytea)
+   Pushed Filter: fixed16_payload = '\x80000000000000000000000000000000'::bytea
 (3 rows)
 
-SELECT id FROM iceberg_fdw_pruning.scalar_managed WHERE stamp <> TIMESTAMP '2000-01-01' ORDER BY id;
- id 
-----
-  1
-  4
+SELECT array_agg(id ORDER BY id) AS ids
+FROM scalars
+WHERE fixed16_payload = '\x80000000000000000000000000000000'::bytea;
+  ids  
+-------
+ {2,4}
+(1 row)
+
+-- Conservative temporal inequality (<>) and Iceberg TIME (admits only null
+-- tests; ordered/equality comparisons remain residual).
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalars WHERE day <> DATE '2000-01-01';
+                 QUERY PLAN                 
+--------------------------------------------
+ Foreign Scan on scalars
+   Filter: (day <> '01-01-2000'::date)
+   Pushed Filter: day != '01-01-2000'::date
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM scalars WHERE day <> DATE '2000-01-01';
+  ids  
+-------
+ {1,4}
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalars WHERE stamp <> TIMESTAMP '2000-01-01';
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Foreign Scan on scalars
+   Filter: (stamp <> 'Sat Jan 01 00:00:00 2000'::timestamp without time zone)
+   Pushed Filter: stamp != 'Sat Jan 01 00:00:00 2000'::timestamp without time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM scalars WHERE stamp <> TIMESTAMP '2000-01-01';
+  ids  
+-------
+ {1,4}
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalars WHERE instant <> TIMESTAMPTZ '2000-01-01+00';
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Foreign Scan on scalars
+   Filter: (instant <> 'Fri Dec 31 16:00:00 1999 PST'::timestamp with time zone)
+   Pushed Filter: instant != 'Fri Dec 31 16:00:00 1999 PST'::timestamp with time zone
+(3 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM scalars WHERE instant <> TIMESTAMPTZ '2000-01-01+00';
+  ids  
+-------
+ {1,4}
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalars WHERE clock IS NULL;
+           QUERY PLAN           
+--------------------------------
+ Foreign Scan on scalars
+   Pushed Filter: clock IS NULL
 (2 rows)
 
--- Cross-width operators and an int8 boundary outside Iceberg int range.
-SELECT id FROM iceberg_fdw_pruning.scalar_managed WHERE small = 2::bigint ORDER BY id;
- id 
-----
-  2
+SELECT array_agg(id ORDER BY id) AS ids FROM scalars WHERE clock IS NULL;
+ ids 
+-----
+ {3}
 (1 row)
 
-SELECT id FROM iceberg_fdw_pruning.scalar_managed WHERE wide > 2::smallint ORDER BY id;
- id 
-----
-  4
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalars WHERE clock IS NOT NULL;
+             QUERY PLAN             
+------------------------------------
+ Foreign Scan on scalars
+   Pushed Filter: clock IS NOT NULL
+(2 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids FROM scalars WHERE clock IS NOT NULL;
+   ids   
+---------
+ {1,2,4}
 (1 row)
 
-SELECT id FROM iceberg_fdw_pruning.scalar_managed WHERE small < 2147483648::bigint ORDER BY id;
- id 
-----
-  1
-  2
-  4
-(3 rows)
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalars WHERE clock = TIME '12:00:00';
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Foreign Scan on scalars
+   Filter: (clock = '12:00:00'::time without time zone)
+(2 rows)
 
-DROP TABLE iceberg_fdw_pruning.scalar_managed;
-DROP FOREIGN TABLE iceberg_fdw_pruning.scalars;
-DROP TABLE nanos_cases, nanos_pg;
-DROP FUNCTION pg_temp.partition_query_json(text);
-SET client_min_messages = warning;
-DROP SCHEMA iceberg_fdw_pruning CASCADE;
-DROP SERVER iceberg_pruning_rest CASCADE;
-RESET client_min_messages;
+SELECT array_agg(id ORDER BY id) AS ids FROM scalars WHERE clock = TIME '12:00:00';
+ ids 
+-----
+ {2}
+(1 row)
+
+-- Schema-evolved optional boolean column absent from older data files reads as
+-- NULL under both IS TRUE and IS NOT TRUE pushdown.
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalars WHERE later_flag IS TRUE;
+             QUERY PLAN              
+-------------------------------------
+ Foreign Scan on scalars
+   Pushed Filter: later_flag IS TRUE
+(2 rows)
+
+SELECT coalesce(array_agg(id ORDER BY id), '{}'::integer[]) AS ids
+FROM scalars WHERE later_flag IS TRUE;
+ ids 
+-----
+ {}
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalars WHERE later_flag IS NOT TRUE;
+               QUERY PLAN                
+-----------------------------------------
+ Foreign Scan on scalars
+   Pushed Filter: later_flag IS NOT TRUE
+(2 rows)
+
+SELECT array_agg(id ORDER BY id) AS ids
+FROM scalars WHERE later_flag IS NOT TRUE;
+    ids    
+-----------
+ {1,2,3,4}
+(1 row)
+
+--
+-- Cleanup
+--
 RESET max_parallel_workers_per_gather;
 RESET lagodb.query_offload_mode;
-RESET lagodb.customscan_mode;
+RESET search_path;
+DROP SCHEMA iceberg_fdw_pruning CASCADE;
+DROP SERVER iceberg_pruning_rest CASCADE;
+DROP EXTENSION lagodb_iceberg CASCADE;

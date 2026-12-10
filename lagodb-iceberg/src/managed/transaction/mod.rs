@@ -56,9 +56,7 @@ use crate::error::IcebergError;
 use crate::isolation::PgTransactionIsolation;
 use crate::managed::ManagedResult;
 use crate::managed::catalog::metadata_table::IcebergMetadata;
-use crate::managed::maintenance::{
-    AutomaticMaintenanceNotifier, PreparedVacuum,
-};
+use crate::managed::maintenance::{AutomaticMaintenanceNotifier, PreparedVacuum};
 use crate::write::{
     ActiveWriteGuard, ExclusiveTransactionAction, RelationMutationRegistry,
     StagedWrite, TableActionLog, TablePropertyUpdate, TableTransactionState,

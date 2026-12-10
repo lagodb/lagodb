@@ -1,5 +1,9 @@
 -- query_offload_olap.sql
 -- Query offload of the analytic query shapes of a decision-support workload.
+-- PostgreSQL 18 prints named WindowAgg clauses (`Window: w1 AS (...)` and
+-- `rank() OVER w1`); _1.out is PG 17 (`rank() OVER (?)`), _2.out is PG 16
+-- (also `InitPlan N (returns $M)`), and _3.out is PG 15 (no zero-cost
+-- trivial SubqueryScan, so forced DerivedRelationCandidate absorbs outer Sort/Limit).
 DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
 CREATE EXTENSION IF NOT EXISTS lagodb_iceberg;
 CREATE TABLE olap_item (
@@ -3086,20 +3090,14 @@ CREATE TABLE olap_event (
     quantity integer
 ) USING iceberg;
 \set ECHO none
-\i include/explain_analyze_text.sql
--- Text EXPLAIN ANALYZE with PostgreSQL's regression options. PostgreSQL row
--- counts are masked as in partition_prune.sql because their text format
--- differs across major versions. LagoDB worker peak memory depends on how
--- producer batches interleave in each worker, so it is masked as
--- select_parallel.sql masks parallel sort memory. A caller can opt into the
--- same treatment for a leader network-boundary peak while retaining the
--- invariant that the peak is nonzero. Other LagoDB metrics are left unchanged.
--- LagoDB duration properties ("N ms") are masked as explain.sql masks them,
--- but PostgreSQL's per-node actual time is not, so callers that request timing
--- select only the properties they assert.
-CREATE FUNCTION pg_temp.explain_analyze_text(
+\i include/explain_text.sql
+-- Text EXPLAIN helper that preserves plan shape while masking unstable
+-- PostgreSQL and LagoDB metrics across PG15-PG18.
+CREATE FUNCTION pg_temp.explain_text(
     query text,
+    analyze_plan boolean DEFAULT false,
     verbose_plan boolean DEFAULT false,
+    costs boolean DEFAULT false,
     timing boolean DEFAULT false,
     mask_local_memory boolean DEFAULT false
 ) RETURNS SETOF text
@@ -3107,21 +3105,31 @@ LANGUAGE plpgsql AS $$
 DECLARE
     ln text;
 BEGIN
+    SET LOCAL jit = off;
     FOR ln IN
         EXECUTE format(
-            'EXPLAIN (ANALYZE, VERBOSE %s, COSTS OFF, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
-            verbose_plan::text, timing::text, query)
+            'EXPLAIN (ANALYZE %s, VERBOSE %s, COSTS %s, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
+            analyze_plan::text, verbose_plan::text, costs::text, timing::text, query)
     LOOP
-        ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
-                             'actual rows=N loops=N');
-        ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
-        IF mask_local_memory THEN
-            ln := regexp_replace(
-                ln,
-                '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
-                '\1: N');
+        IF costs THEN
+            ln := regexp_replace(ln, 'cost=\d+\.\d\d\.\.\d+\.\d\d', 'cost=N..N');
+            ln := regexp_replace(ln, 'width=\d+', 'width=N');
+            ln := regexp_replace(ln, '(Estimated Bytes Read): [1-9][0-9]* bytes', '\1: N bytes');
+            ln := regexp_replace(ln, '(Provider Startup Cost): \d+\.\d\d', '\1: N');
         END IF;
-        ln := regexp_replace(ln, '\d+\.\d+ ms', 'N ms', 'g');
+        IF analyze_plan THEN
+            ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
+                                 'actual rows=N loops=N');
+            ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            IF mask_local_memory THEN
+                ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
+                                     '\1: N');
+            END IF;
+            IF timing THEN
+                ln := regexp_replace(ln, '\d+\.\d+ ms', 'N ms', 'g');
+            END IF;
+        END IF;
         RETURN NEXT ln;
     END LOOP;
 END;
@@ -3130,7 +3138,7 @@ SET lagodb.customscan_mode = 'off';
 SET lagodb.query_offload_parallel_min_scan_rows = 0;
 SET max_parallel_workers_per_gather = 2;
 SET lagodb.query_offload_mode = 'force';
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 WITH per_item AS MATERIALIZED (
     SELECT item_id, sum(quantity) AS quantity, count(*) AS events
     FROM olap_event
@@ -3141,8 +3149,8 @@ FROM per_item AS a
 JOIN per_item AS b ON b.item_id = a.item_id
 WHERE a.quantity > 100
 ORDER BY a.item_id
-$$, mask_local_memory => true);
-                          explain_analyze_text                           
+$$, analyze_plan => true, mask_local_memory => true);
+                              explain_text                               
 -------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion
@@ -3221,7 +3229,7 @@ ORDER BY a.item_id;
 -- runs as one worker task, which alone reads the table, while the main
 -- plan's tasks share the thirty-three files.
 SET lagodb.query_offload_mode = 'force';
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 WITH priced AS MATERIALIZED (
     SELECT item_id, price FROM olap_item WHERE price > 15
 )
@@ -3231,8 +3239,8 @@ FROM olap_event AS e
 JOIN priced AS p ON p.item_id = e.item_id
 GROUP BY e.item_id
 ORDER BY e.item_id
-$$, mask_local_memory => true);
-                              explain_analyze_text                               
+$$, analyze_plan => true, mask_local_memory => true);
+                                  explain_text                                   
 ---------------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion

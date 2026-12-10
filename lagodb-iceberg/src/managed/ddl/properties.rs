@@ -16,9 +16,7 @@ impl ManagedTablePropertyUpdate {
     /// Resolve AM-owned PostgreSQL options into a catalog-independent update.
     /// RESET removes an override from `lagodb.table_options`; the AM option
     /// resolver supplies the CREATE default before this object is constructed.
-    pub(in crate::managed) fn from_options(
-        options: ResolvedIcebergOptions,
-    ) -> Self {
+    pub(in crate::managed) fn from_options(options: ResolvedIcebergOptions) -> Self {
         Self {
             update: TablePropertyUpdate::new(
                 options.format_version(),

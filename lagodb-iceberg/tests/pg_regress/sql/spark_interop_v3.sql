@@ -8,6 +8,9 @@ SET client_min_messages = warning;
 DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
 RESET client_min_messages;
 CREATE EXTENSION lagodb_iceberg;
+-- Keep background maintenance off until the explicit VACUUM (FULL) step so a
+-- slow Spark step cannot compact delete files before final inspects them.
+ALTER DATABASE :"DBNAME" SET lagodb_iceberg.auto_maintenance_enabled = off;
 
 \set object_tablespace regress_spark_v3
 \i include/object_tablespace.sql
@@ -72,6 +75,35 @@ INSERT INTO spark_interop_v3.external VALUES (5, 'five-lagodb');
 \set spark_run_step final
 \i include/spark_run.sql
 
+-- VACUUM (FULL) materializes deletion vectors, expires old snapshots, and
+-- reclaims deleted S3 objects while keeping the managed tables readable by Spark.
+ALTER TABLE spark_interop_v3.mutations SET (
+    "history.expire.max-snapshot-age-ms" = '0',
+    "history.expire.min-snapshots-to-keep" = '1'
+);
+ALTER TABLE spark_interop_v3.partitioned_mutations SET (
+    "history.expire.max-snapshot-age-ms" = '0',
+    "history.expire.min-snapshots-to-keep" = '1'
+);
+VACUUM (FULL) spark_interop_v3.mutations, spark_interop_v3.partitioned_mutations;
+
+SELECT regexp_replace(value, '^[^:]+://[^/]+/', '') || '/' AS object_path
+FROM lagodb.table_option_values
+WHERE relid = 'spark_interop_v3.mutations'::regclass
+  AND name = 'location' \gset
+\setenv LAGODB_REGRESS_OBJECT_PATH :object_path
+\! bin/wait_for_maintenance_item 30
+SELECT regexp_replace(value, '^[^:]+://[^/]+/', '') || '/' AS object_path
+FROM lagodb.table_option_values
+WHERE relid = 'spark_interop_v3.partitioned_mutations'::regclass
+  AND name = 'location' \gset
+\setenv LAGODB_REGRESS_OBJECT_PATH :object_path
+\! bin/wait_for_maintenance_item 30
+
+\set spark_run_step vacuumed
+\i include/spark_run.sql
+
+ALTER DATABASE :"DBNAME" RESET lagodb_iceberg.auto_maintenance_enabled;
 SET client_min_messages = warning;
 DROP SCHEMA spark_interop_v3 CASCADE;
 DROP SERVER spark_v3_rest CASCADE;

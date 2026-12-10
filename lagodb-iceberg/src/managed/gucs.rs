@@ -14,7 +14,7 @@ static VACUUM_COMPACT_DATA_FILES: GucSetting<bool> = GucSetting::<bool>::new(tru
 static VACUUM_ORPHAN_RETENTION_S: GucSetting<i32> = GucSetting::<i32>::new(259_200);
 
 /// Enable automatic background maintenance of managed Iceberg tables.
-static AUTO_MAINTENANCE_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(false);
+static AUTO_MAINTENANCE_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
 
 /// Delay in seconds before changed tables become eligible for automatic maintenance.
 static AUTO_MAINTENANCE_NAPTIME_S: GucSetting<i32> = GucSetting::<i32>::new(300);

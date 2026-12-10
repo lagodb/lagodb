@@ -232,24 +232,24 @@ ORDER BY value_text NULLS LAST,
 -- One mixed predicate is sufficient to verify the DISTINCT-specific wiring.
 -- ============================================================================
 
--- The integer conjunct is available for Iceberg pruning; lower(value_text)
+-- The integer conjunct is available for Iceberg pruning; quote_ident(value_text)
 -- remains in the complete DataFusion residual as one PostgreSQL UDF.
 SET lagodb.query_offload_mode = 'force';
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT DISTINCT value_i4
 FROM query_offload_distinct_basic
-WHERE id <= 4 AND lower(value_text) = 'alpha'
+WHERE id <= 4 AND quote_ident(value_text) = 'alpha'
 ORDER BY value_i4 NULLS LAST;
 
 SELECT DISTINCT value_i4
 FROM query_offload_distinct_basic
-WHERE id <= 4 AND lower(value_text) = 'alpha'
+WHERE id <= 4 AND quote_ident(value_text) = 'alpha'
 ORDER BY value_i4 NULLS LAST;
 
 SET lagodb.query_offload_mode = 'off';
 SELECT DISTINCT value_i4
 FROM query_offload_distinct_basic
-WHERE id <= 4 AND lower(value_text) = 'alpha'
+WHERE id <= 4 AND quote_ident(value_text) = 'alpha'
 ORDER BY value_i4 NULLS LAST;
 
 -- DISTINCT ON remains outside the query-level DISTINCT capability.

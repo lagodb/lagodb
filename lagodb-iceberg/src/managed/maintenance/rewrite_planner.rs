@@ -17,6 +17,7 @@ const OVERSIZED_PERCENT: u64 = 180;
 const PERCENT_SCALE: u64 = 100;
 const DELETE_RATIO_PERCENT: u64 = 30;
 const MIN_INPUT_FILES: usize = 5;
+const MIN_DELETE_FILES: usize = 5;
 
 #[derive(Clone, Debug)]
 pub(super) struct RewriteInput {
@@ -189,7 +190,8 @@ impl DataFileRewritePlanner {
                 )
                 .into());
             }
-            let delete_heavy = Self::is_delete_heavy(&file, &task.deletes)?;
+            let delete_heavy =
+                Self::is_delete_heavy(&file, &task.deletes, policy.mode)?;
             let size = file.file_size_in_bytes();
             let undersized = u128::from(size) * u128::from(PERCENT_SCALE)
                 < u128::from(target_bytes) * u128::from(UNDERSIZED_PERCENT);
@@ -316,6 +318,7 @@ impl DataFileRewritePlanner {
             )
             .into());
         }
+        let _ = properties.manifest_merge_enabled()?;
         Ok(target_file_size_bytes)
     }
 
@@ -336,25 +339,31 @@ impl DataFileRewritePlanner {
     fn is_delete_heavy(
         file: &DataFile,
         deletes: &[FileScanTaskDeleteFile],
+        mode: TableMaintenanceMode,
     ) -> ManagedResult<bool> {
+        if mode == TableMaintenanceMode::Full {
+            return Ok(!deletes.is_empty());
+        }
         if file.record_count() == 0 {
             return Ok(false);
         }
-        let deleted_rows = deletes
-            .iter()
-            .filter(|delete| {
-                delete.referenced_data_file_path() == Some(file.file_path())
-            })
-            .try_fold(0_u64, |total, delete| {
-                total.checked_add(delete.record_count())
-            })
-            .ok_or_else(|| {
-                IcebergVacuumError::resource_limit(
-                    "file-scoped deleted-row count overflow",
-                )
-            })?;
-        Ok(u128::from(deleted_rows) * u128::from(PERCENT_SCALE)
-            >= u128::from(file.record_count()) * u128::from(DELETE_RATIO_PERCENT))
+        let mut file_scoped_delete_files = 0_usize;
+        let mut deleted_rows = 0_u64;
+        for delete in deletes {
+            if delete.referenced_data_file_path() == Some(file.file_path()) {
+                file_scoped_delete_files += 1;
+                deleted_rows = deleted_rows
+                    .checked_add(delete.record_count())
+                    .ok_or_else(|| {
+                        IcebergVacuumError::resource_limit(
+                            "file-scoped deleted-row count overflow",
+                        )
+                    })?;
+            }
+        }
+        Ok(file_scoped_delete_files >= MIN_DELETE_FILES
+            || u128::from(deleted_rows) * u128::from(PERCENT_SCALE)
+                >= u128::from(file.record_count()) * u128::from(DELETE_RATIO_PERCENT))
     }
 
     fn bin_pack(

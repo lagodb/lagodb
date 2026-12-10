@@ -160,9 +160,7 @@ impl CatalogServerOptions {
         Ok(())
     }
 
-    pub(in crate::foreign) fn into_properties(
-        mut self,
-    ) -> HashMap<String, String> {
+    pub(in crate::foreign) fn into_properties(mut self) -> HashMap<String, String> {
         if self.catalog_type == CatalogType::Rest {
             let request_vended_credentials = self
                 .properties

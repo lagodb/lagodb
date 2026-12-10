@@ -1,703 +1,562 @@
--- Predicate pushdown, residual filtering, pruning, and path costing.
--- PostgreSQL 15 has no presorted aggregates, so its plans have no Sort below
--- an ordered or DISTINCT aggregate; _1.out is the PostgreSQL 15 output.
-
--- Exact equality: plans and results.
+--
+-- CUSTOMSCAN_PUSHDOWN
+--
+-- Relation-level CustomScan predicate pushdown, exact vs. conservative
+-- contracts, physical data-file pruning, partial/OR-widening residual
+-- composition, auto mode, and scan-volume cost estimation for managed
+-- Iceberg tables.
+--
+-- Scope vs. sibling regression suites:
+--   * customscan_pushdown.sql covers managed Iceberg tables (USING iceberg)
+--     with lagodb.query_offload_mode = 'off' (constant/expression pushdown,
+--     type semantics, physical pruning, and cost estimation).
+--   * customscan_planning.sql covers eligibility gates, RLS/security barriers,
+--     join movability, scan-tuple projection layouts, and rtoffset remapping.
+--   * customscan_parameters.sql covers parameterized joins, PARAM_EXTERN /
+--     PARAM_EXEC / InitPlan binding, and rescan pruning.
+--   * iceberg_fdw_pruning.sql covers foreign Iceberg table FDW pruning.
+--
 
 DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
-CREATE EXTENSION IF NOT EXISTS lagodb_iceberg;
+CREATE EXTENSION lagodb_iceberg;
 
--- Disable upper query offload to isolate relation-level CustomScan behavior.
+CREATE SCHEMA customscan_pushdown_test;
+SET search_path = customscan_pushdown_test, public;
+
+\i include/explain_text.sql
+
 SET lagodb.query_offload_mode = 'off';
-
-CREATE TABLE customscan_where_eq_t (
-    a integer,
-    b text
-) USING iceberg;
-
-INSERT INTO customscan_where_eq_t VALUES (1, 'one');
-INSERT INTO customscan_where_eq_t VALUES (2, 'two');
-INSERT INTO customscan_where_eq_t VALUES (3, 'three');
-
-SELECT COUNT(*) AS total_rows FROM customscan_where_eq_t;
-
-
--- An exact equality is pushed without a local residual.
 SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT a, b FROM customscan_where_eq_t WHERE a = 1;
 
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT a, b FROM customscan_where_eq_t WHERE a = 1;
+--
+-- Exact integer pushdown, NULL 3VL, cross-width bounds, IN pruning,
+-- and EXPLAIN (VERBOSE)
+--
 
-
-SET lagodb.customscan_mode = 'force';
-SELECT a, b FROM customscan_where_eq_t WHERE a = 1 ORDER BY a, b;
-
-SET lagodb.customscan_mode = 'off';
-SELECT a, b FROM customscan_where_eq_t WHERE a = 1 ORDER BY a, b;
-
--- VERBOSE exposes the provider, exact filter, and recheck expression.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (VERBOSE, COSTS OFF)
-SELECT a, b FROM customscan_where_eq_t WHERE a = 1;
-
-RESET lagodb.customscan_mode;
-DROP TABLE customscan_where_eq_t;
--- Exact integer predicates.
-
-
--- Use three files with disjoint integer ranges. The second includes NULL ids to check
--- strict comparison semantics.
-
-CREATE TABLE customscan_exact_pushdown_int4 (
+-- Three files with disjoint ranges. File 2 interleaves three NULL rows at
+-- g in {102, 119, 136}; File 3 uses int8 values above 2^32.
+CREATE TABLE int_lake (
     id integer,
+    id2 smallint,
+    id8 bigint,
     payload text
 ) USING iceberg;
 
--- File 1: id in [1, 50]
-INSERT INTO customscan_exact_pushdown_int4
-SELECT g, 'i4_a_' || g
+INSERT INTO int_lake
+SELECT g, g::smallint, g::bigint, 'a_' || g
 FROM generate_series(1, 50) AS g;
 
--- File 2: id in [100, 150] with three NULLs interleaved
-INSERT INTO customscan_exact_pushdown_int4
-SELECT
-    CASE WHEN g % 17 = 0 THEN NULL ELSE g END,
-    'i4_b_' || g
+INSERT INTO int_lake
+SELECT CASE WHEN g % 17 = 0 THEN NULL ELSE g END,
+       CASE WHEN g % 17 = 0 THEN NULL ELSE g::smallint END,
+       CASE WHEN g % 17 = 0 THEN NULL ELSE g::bigint END,
+       'b_' || g
 FROM generate_series(100, 150) AS g;
 
--- File 3: id in [1000, 1050]
-INSERT INTO customscan_exact_pushdown_int4
-SELECT g, 'i4_c_' || g
+INSERT INTO int_lake
+SELECT g, g::smallint, (10000000000 + g - 1000)::bigint, 'c_' || g
 FROM generate_series(1000, 1050) AS g;
 
-SELECT COUNT(*) AS int4_total_rows FROM customscan_exact_pushdown_int4;
-SELECT COUNT(*) AS int4_null_rows
-FROM customscan_exact_pushdown_int4 WHERE id IS NULL;
+SELECT count(*) AS total_rows,
+       count(*) FILTER (WHERE id IS NULL) AS null_rows
+FROM int_lake;
 
-CREATE TABLE customscan_exact_pushdown_int8 (
-    id bigint,
-    payload text
-) USING iceberg;
-
--- File 1: id in [1, 50]
-INSERT INTO customscan_exact_pushdown_int8
-SELECT g::bigint, 'i8_a_' || g
-FROM generate_series(1, 50) AS g;
-
--- File 2: id in [100, 150] with three NULLs interleaved
-INSERT INTO customscan_exact_pushdown_int8
-SELECT
-    CASE WHEN g % 17 = 0 THEN NULL ELSE g::bigint END,
-    'i8_b_' || g
-FROM generate_series(100, 150) AS g;
-
--- File 3: id in [10_000_000_000, 10_000_000_050]
-INSERT INTO customscan_exact_pushdown_int8
-SELECT (10000000000 + g)::bigint, 'i8_c_' || g
-FROM generate_series(0, 50) AS g;
-
-SELECT COUNT(*) AS int8_total_rows FROM customscan_exact_pushdown_int8;
-SELECT COUNT(*) AS int8_null_rows
-FROM customscan_exact_pushdown_int8 WHERE id IS NULL;
-
--- Exact int4 comparisons.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id = 25;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id = 25;
+-- VERBOSE exposes Scan Purpose, Provider, Pushed Filter Exact, and Recheck;
+-- customscan_mode = 'off' falls back to native SeqScan.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT id, payload FROM int_lake WHERE id = 25;
 
 SET lagodb.customscan_mode = 'off';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id = 25;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id = 25;
-
--- NULL ids must not satisfy the inequality.
+SELECT id, payload FROM int_lake WHERE id = 25;
 SET lagodb.customscan_mode = 'force';
+
+-- Physical manifest pruning on File 1 hit (1 selected, 2 pruned).
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id, payload FROM int_lake WHERE id = 25',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Custom Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter|Recheck:';
+
+SELECT id, payload FROM int_lake WHERE id = 25;
+
+-- All six int4 comparison operators, NULL 3VL (<> must exclude NULLs), and
+-- exact AND range composition.
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <> 25;
+SELECT id FROM int_lake WHERE id <> 25;
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM int_lake WHERE id <> 25;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <> 25;
-
-SET lagodb.customscan_mode = 'off';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <> 25;
+SELECT id FROM int_lake WHERE id < 120;
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM int_lake WHERE id < 120;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <> 25;
-
-SET lagodb.customscan_mode = 'force';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id < 120;
+SELECT id FROM int_lake WHERE id <= 120;
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM int_lake WHERE id <= 120;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id < 120;
-
-SET lagodb.customscan_mode = 'off';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id < 120;
+SELECT id FROM int_lake WHERE id > 120;
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM int_lake WHERE id > 120;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id < 120;
-
-SET lagodb.customscan_mode = 'force';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <= 120;
+SELECT id FROM int_lake WHERE id >= 120;
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM int_lake WHERE id >= 120;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <= 120;
-
-SET lagodb.customscan_mode = 'off';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <= 120;
+SELECT id FROM int_lake WHERE id >= 100 AND id <= 150;
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM int_lake WHERE id >= 100 AND id <= 150;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <= 120;
-
-SET lagodb.customscan_mode = 'force';
+-- Exact IS NULL and IS NOT NULL pushdown.
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id > 120;
+SELECT id FROM int_lake WHERE id IS NULL;
+SELECT count(*) AS null_rows FROM int_lake WHERE id IS NULL;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id > 120;
-
-SET lagodb.customscan_mode = 'off';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id > 120;
+SELECT id FROM int_lake WHERE id IS NOT NULL;
+SELECT count(*) AS non_null_rows FROM int_lake WHERE id IS NOT NULL;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id > 120;
-
-SET lagodb.customscan_mode = 'force';
+-- smallint (int2) and 64-bit int8 (> 2^32) comparisons.
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id >= 120;
+SELECT id2, payload FROM int_lake WHERE id2 = 25::smallint;
+SELECT id2, payload FROM int_lake WHERE id2 = 25::smallint;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id >= 120;
-
-SET lagodb.customscan_mode = 'off';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id >= 120;
+SELECT id8, payload FROM int_lake WHERE id8 = 10000000025;
+SELECT id8, payload FROM int_lake WHERE id8 = 10000000025;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id >= 120;
-
--- Exact int8 comparisons.
-
--- Use a literal above 2^32 to exercise the 64-bit comparison path.
-SET lagodb.customscan_mode = 'force';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id = 10000000025;
+SELECT id8 FROM int_lake WHERE id8 >= 10000000000::bigint;
+SELECT count(*) AS rows, min(id8) AS min_id8, max(id8) AS max_id8
+FROM int_lake WHERE id8 >= 10000000000::bigint;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id = 10000000025;
-
-SET lagodb.customscan_mode = 'off';
+-- Cross-width integer comparisons (Int2ToLong, Int8ToInt on int2/int4):
+-- `< 10^10` simplifies to IS NOT NULL (excluding the 3 NULL rows);
+-- `= 10^10` simplifies to AlwaysFalse.
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id = 10000000025;
+SELECT id2, payload FROM int_lake WHERE id2 = 25::bigint;
+SELECT id2, payload FROM int_lake WHERE id2 = 25::bigint;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id = 10000000025;
-
-SET lagodb.customscan_mode = 'force';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id <> 25::bigint;
+SELECT id8 FROM int_lake WHERE id8 > 1050::smallint;
+SELECT count(*) AS rows, min(id8) AS min_id8, max(id8) AS max_id8
+FROM int_lake WHERE id8 > 1050::smallint;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id <> 25::bigint;
-
-SET lagodb.customscan_mode = 'off';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id <> 25::bigint;
+SELECT id FROM int_lake WHERE id < 10000000000::bigint;
+SELECT count(*) AS rows FROM int_lake WHERE id < 10000000000::bigint;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id <> 25::bigint;
-
-SET lagodb.customscan_mode = 'force';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id < 120::bigint;
+SELECT id FROM int_lake WHERE id = 10000000000::bigint;
+SELECT count(*) AS rows FROM int_lake WHERE id = 10000000000::bigint;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id < 120::bigint;
+-- Conservative IN (= ANY) set pruning skips File 2 while PostgreSQL retains
+-- the exact hashed ScalarArrayOp residual.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id, payload FROM int_lake WHERE id IN (25, 1025)',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Custom Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
 
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id < 120::bigint;
+SELECT id, payload FROM int_lake WHERE id IN (25, 1025) ORDER BY id;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id < 120::bigint;
+-- Combining an IN set (pruning-only) with a per-row predicate inside OR builds
+-- a projected Arrow row filter while keeping the original OR in Filter.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id, payload FROM int_lake WHERE (id IN (25, 1025) AND payload = ''a_25'') OR id = 10',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Custom Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
 
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id <= 120::bigint;
+SELECT id, payload
+FROM int_lake
+WHERE (id IN (25, 1025) AND payload = 'a_25') OR id = 10
+ORDER BY id;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id <= 120::bigint;
+--
+-- Text, prefix (LIKE / starts_with), and character(n) / bpchar
+--
 
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id <= 120::bigint;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id <= 120::bigint;
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id > 9999999999::bigint;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id > 9999999999::bigint;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id > 9999999999::bigint;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id > 9999999999::bigint;
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id >= 10000000000::bigint;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id >= 10000000000::bigint;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id >= 10000000000::bigint;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id >= 10000000000::bigint;
-
--- NULL semantics and AND composition
-
--- Equality on the NULL-bearing int4 file.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id = 119;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id = 119;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id = 119;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id = 119;
-
--- NULL ids must not satisfy the inequality.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <> 119;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <> 119;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <> 119;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id <> 119;
-
--- Both exact range clauses are pushed without a residual.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id >= 100 AND id <= 150;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id >= 100 AND id <= 150;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id >= 100 AND id <= 150;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int4
-WHERE id >= 100 AND id <= 150;
-
--- Type resolution through PG's resolved operator identity
-
--- An explicitly typed int8 literal resolves to the same pushdown operator.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id = 25::bigint;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id = 25::bigint;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id = 25::bigint;
-
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || payload, E'\n' ORDER BY id, payload), '')) AS row_digest
-FROM customscan_exact_pushdown_int8
-WHERE id = 25::bigint;
-
--- Text equality is exact under deterministic collations. Keep the column on the
--- database default collation.
-
-CREATE TABLE customscan_exact_pushdown_text (
+CREATE TABLE text_lake (
     id integer,
-    label text
+    label text,
+    label_c text COLLATE "C",
+    code character(4),
+    raw bpchar
 ) USING iceberg;
 
-INSERT INTO customscan_exact_pushdown_text VALUES
-    (1, 'apple'),
-    (2, 'Banana'),
-    (3, 'banana'),
-    (4, 'Cherry'),
-    (5, 'cherry');
+INSERT INTO text_lake VALUES
+    (1, 'alpha',   'apple',  'ab',   'ab'),
+    (2, 'Banana',  'cherry', 'ab  ', 'ab  '),
+    (3, 'banana',  'date',   'abc',  'abc');
+INSERT INTO text_lake VALUES
+    (4, 'alps',    'fig',    NULL,   NULL),
+    (5, 'cherry',  'mango',  'xy',   'xy');
 
--- Equality under the column default collation.
-SET lagodb.customscan_mode = 'force';
+-- Default deterministic-collation equality, inequality, and explicit POSIX.
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || label, E'\n' ORDER BY id, label), '')) AS row_digest
-FROM customscan_exact_pushdown_text
-WHERE label = 'banana';
+SELECT id, label FROM text_lake WHERE label = 'banana' ORDER BY id;
+SELECT id, label FROM text_lake WHERE label = 'banana' ORDER BY id;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || label, E'\n' ORDER BY id, label), '')) AS row_digest
-FROM customscan_exact_pushdown_text
-WHERE label = 'banana';
-
-SET lagodb.customscan_mode = 'off';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || label, E'\n' ORDER BY id, label), '')) AS row_digest
-FROM customscan_exact_pushdown_text
-WHERE label = 'banana';
+SELECT id, label FROM text_lake WHERE label <> 'banana' ORDER BY id;
+SELECT id, label FROM text_lake WHERE label <> 'banana' ORDER BY id;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || label, E'\n' ORDER BY id, label), '')) AS row_digest
-FROM customscan_exact_pushdown_text
-WHERE label = 'banana';
-
--- An explicit deterministic predicate collation uses the same equality policy.
-SET lagodb.customscan_mode = 'force';
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || label, E'\n' ORDER BY id, label), '')) AS row_digest
-FROM customscan_exact_pushdown_text
-WHERE label COLLATE "POSIX" = 'banana';
+SELECT id, label FROM text_lake WHERE label COLLATE "POSIX" = 'banana' ORDER BY id;
+SELECT id, label FROM text_lake WHERE label COLLATE "POSIX" = 'banana' ORDER BY id;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || label, E'\n' ORDER BY id, label), '')) AS row_digest
-FROM customscan_exact_pushdown_text
-WHERE label COLLATE "POSIX" = 'banana';
-
-SET lagodb.customscan_mode = 'off';
+-- Ordered text comparison under an explicit C collation is exact.
 EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || label, E'\n' ORDER BY id, label), '')) AS row_digest
-FROM customscan_exact_pushdown_text
-WHERE label COLLATE "POSIX" = 'banana';
+SELECT id, label_c FROM text_lake WHERE label_c < 'fig' ORDER BY id;
+SELECT id, label_c FROM text_lake WHERE label_c < 'fig' ORDER BY id;
 
-SELECT COUNT(*) AS row_count,
-       md5(COALESCE(string_agg(id::text || '|' || label, E'\n' ORDER BY id, label), '')) AS row_digest
-FROM customscan_exact_pushdown_text
-WHERE label COLLATE "POSIX" = 'banana';
+-- Prefix pushdown via LIKE 'pre%' and starts_with() (ExactNoComplement);
+-- negating starts_with() stays residual because it has no exact complement.
+EXPLAIN (COSTS OFF)
+SELECT id, label FROM text_lake WHERE label LIKE 'al%' ORDER BY id;
+SELECT id, label FROM text_lake WHERE label LIKE 'al%' ORDER BY id;
 
-RESET lagodb.customscan_mode;
-DROP TABLE customscan_exact_pushdown_int4;
-DROP TABLE customscan_exact_pushdown_int8;
-DROP TABLE customscan_exact_pushdown_text;
--- Partial pushdown and residual composition.
+EXPLAIN (COSTS OFF)
+SELECT id, label FROM text_lake WHERE starts_with(label, 'al') ORDER BY id;
+SELECT id, label FROM text_lake WHERE starts_with(label, 'al') ORDER BY id;
 
+EXPLAIN (COSTS OFF)
+SELECT id, label FROM text_lake WHERE NOT starts_with(label, 'al') ORDER BY id;
+SELECT id, label FROM text_lake WHERE NOT starts_with(label, 'al') ORDER BY id;
 
-CREATE TABLE customscan_partial_pushdown_t (
+-- character(4) pads comparison values to the declared width so = and <> are
+-- exact. Extra trailing blanks are clipped; over-width values match no row
+-- under =, every non-NULL row under <>, and are dropped from an IN set.
+EXPLAIN (COSTS OFF)
+SELECT id FROM text_lake WHERE code = 'ab' ORDER BY id;
+SELECT id FROM text_lake WHERE code = 'ab' ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM text_lake WHERE code <> 'ab' ORDER BY id;
+SELECT id FROM text_lake WHERE code <> 'ab' ORDER BY id;
+
+SELECT id FROM text_lake WHERE code = 'ab    ' ORDER BY id;
+SELECT id FROM text_lake WHERE code = 'abcdef' ORDER BY id;
+SELECT id FROM text_lake WHERE code <> 'abcdef' ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM text_lake WHERE code IN ('ab', 'abcdef') ORDER BY id;
+SELECT id FROM text_lake WHERE code IN ('ab', 'abcdef') ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM text_lake WHERE code IS NULL ORDER BY id;
+SELECT id FROM text_lake WHERE code IS NULL ORDER BY id;
+
+-- Unconstrained bpchar keeps caller-supplied trailing blanks and is not pushed.
+EXPLAIN (COSTS OFF)
+SELECT id FROM text_lake WHERE raw = 'ab' ORDER BY id;
+SELECT id FROM text_lake WHERE raw = 'ab' ORDER BY id;
+
+--
+-- Numeric, float (-0 / NaN / DoubleOnFloat), boolean, uuid, and bytea
+--
+
+-- Fixed-precision numeric comparisons with representable constants (and NaN)
+-- push down exactly; out-of-range literals stay residual without error.
+CREATE TABLE numeric_lake (
+    id integer,
+    val numeric(10, 2)
+) USING iceberg;
+INSERT INTO numeric_lake VALUES (1, 10.50), (2, 50.00), (3, 99.99);
+INSERT INTO numeric_lake VALUES (4, 100.50), (5, 200.00), (6, 999.99);
+
+EXPLAIN (COSTS OFF)
+SELECT id, val FROM numeric_lake WHERE val < 100.5 ORDER BY id;
+SELECT id, val FROM numeric_lake WHERE val < 100.5 ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id, val FROM numeric_lake WHERE val < 'NaN'::numeric ORDER BY id;
+SELECT id, val FROM numeric_lake WHERE val < 'NaN'::numeric ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id, val FROM numeric_lake WHERE val < 1e40::numeric ORDER BY id;
+SELECT id, val FROM numeric_lake WHERE val < 1e40::numeric ORDER BY id;
+
+-- Float comparisons are exact: -0 equals 0, and every NaN (including -NaN)
+-- sorts above every finite number. NaN rows live in their own file so
+-- f8 > 0.1 must NOT prune it, while f8 = 'NaN' prunes the finite-only file.
+CREATE TABLE float_lake (
+    id integer,
+    f4 real,
+    f8 double precision
+) USING iceberg;
+INSERT INTO float_lake VALUES
+    (1, 1, 1), (3, '-0', '-0'), (4, 0, 0), (6, 0.1, 0.1), (7, NULL, NULL);
+INSERT INTO float_lake VALUES
+    (2, -'NaN'::real, -'NaN'::float8), (5, 'NaN', 'NaN');
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM float_lake WHERE f8 <= 0 ORDER BY id;
+SELECT id FROM float_lake WHERE f8 <= 0 ORDER BY id;
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM float_lake WHERE f8 > 0.1',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Custom Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+SELECT id FROM float_lake WHERE f8 > 0.1 ORDER BY id;
+
+SELECT id FROM float_lake WHERE f8 <> 0 ORDER BY id;
+
+-- Real column compared with a double constant compares in double precision.
+EXPLAIN (COSTS OFF)
+SELECT id FROM float_lake WHERE f4 <= 0.1::float8 ORDER BY id;
+SELECT id FROM float_lake WHERE f4 <= 0.1::float8 ORDER BY id;
+
+-- NaN literal normalization: IsNan (=), IsNotNan (<> / <), StrictTrue (<=),
+-- and StrictFalse (>).
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id FROM float_lake WHERE f8 = ''NaN''::float8',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Custom Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+SELECT id FROM float_lake WHERE f8 = 'NaN'::float8 ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM float_lake WHERE f8 <> 'NaN'::float8 ORDER BY id;
+SELECT id FROM float_lake WHERE f8 <> 'NaN'::float8 ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM float_lake WHERE f8 <= 'NaN'::float8 ORDER BY id;
+SELECT id FROM float_lake WHERE f8 <= 'NaN'::float8 ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM float_lake WHERE f8 > 'NaN'::float8 ORDER BY id;
+SELECT id FROM float_lake WHERE f8 > 'NaN'::float8 ORDER BY id;
+
+-- Boolean (bare column, NOT, IS NOT TRUE), uuid, and bytea exact pushdown.
+CREATE TABLE scalar_lake (
+    id integer,
+    flag boolean,
+    u uuid,
+    b bytea
+) USING iceberg;
+INSERT INTO scalar_lake VALUES
+    (1, true,  '00000000-0000-0000-0000-000000000001', '\x0102'),
+    (2, false, '00000000-0000-0000-0000-000000000002', '\x0203');
+INSERT INTO scalar_lake VALUES
+    (3, NULL,  '80000000-0000-0000-0000-000000000001', '\x8001'),
+    (4, true,  NULL,                                   NULL);
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalar_lake WHERE flag ORDER BY id;
+SELECT id FROM scalar_lake WHERE flag ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalar_lake WHERE NOT flag ORDER BY id;
+SELECT id FROM scalar_lake WHERE NOT flag ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalar_lake WHERE flag IS NOT TRUE ORDER BY id;
+SELECT id FROM scalar_lake WHERE flag IS NOT TRUE ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalar_lake
+WHERE u >= '80000000-0000-0000-0000-000000000000'::uuid
+ORDER BY id;
+SELECT id FROM scalar_lake
+WHERE u >= '80000000-0000-0000-0000-000000000000'::uuid
+ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM scalar_lake WHERE b < '\x8000'::bytea ORDER BY id;
+SELECT id FROM scalar_lake WHERE b < '\x8000'::bytea ORDER BY id;
+
+--
+-- Conservative temporal pruning and exact-vs-conservative EXPLAIN split
+--
+
+-- Three files with disjoint date/timestamp ranges (2020-2021, 2023, 2024-2025).
+CREATE TABLE temporal_lake (
+    id integer,
+    d date,
+    ts timestamp,
+    tstz timestamptz
+) USING iceberg;
+
+INSERT INTO temporal_lake VALUES
+    (1, DATE '2020-03-15', TIMESTAMP '2020-03-15 08:00:00', TIMESTAMPTZ '2020-03-15 08:00:00+00'),
+    (2, DATE '2021-07-20', TIMESTAMP '2021-07-20 16:30:00', TIMESTAMPTZ '2021-07-20 16:30:00+00');
+INSERT INTO temporal_lake VALUES
+    (3, DATE '2023-06-20', TIMESTAMP '2023-06-20 12:00:00', TIMESTAMPTZ '2023-06-20 12:00:00+00'),
+    (4, DATE '2023-12-31', TIMESTAMP '2023-12-31 23:59:59', TIMESTAMPTZ '2023-12-31 23:59:59+00');
+INSERT INTO temporal_lake VALUES
+    (5, DATE '2024-06-15', TIMESTAMP '2024-06-15 12:34:56', TIMESTAMPTZ '2024-06-15 12:34:56+00'),
+    (6, DATE '2025-01-10', TIMESTAMP '2025-01-10 23:59:59', TIMESTAMPTZ '2025-01-10 23:59:59+00');
+
+-- Conservative date pruning: File 2 hit (1 selected, 2 pruned) and inter-file
+-- gap (0 selected, 3 pruned).
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id, d FROM temporal_lake WHERE d = DATE ''2023-06-20''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Custom Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+SELECT id, d FROM temporal_lake WHERE d = DATE '2023-06-20';
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT id, d FROM temporal_lake WHERE d = DATE ''2022-06-01''',
+    analyze_plan => true,
+    verbose_plan => true
+) AS ln
+WHERE ln ~ 'Custom Scan|Data Files (Selected|Pruned):|Filter:|Pushed Filter';
+SELECT id, d FROM temporal_lake WHERE d = DATE '2022-06-01';
+
+-- VERBOSE separates exact integer pushdown (with Recheck) from conservative
+-- date pruning (which stays in Filter).
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT id, d FROM temporal_lake
+WHERE id = 3 AND d < DATE '2024-01-01';
+SELECT id, d FROM temporal_lake
+WHERE id = 3 AND d < DATE '2024-01-01'
+ORDER BY id;
+
+-- Timestamp and timestamptz pruning across the 2024 boundary.
+EXPLAIN (COSTS OFF)
+SELECT id, ts FROM temporal_lake
+WHERE ts >= TIMESTAMP '2024-01-01 00:00:00'
+ORDER BY id;
+SELECT id, ts FROM temporal_lake
+WHERE ts >= TIMESTAMP '2024-01-01 00:00:00'
+ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id, tstz FROM temporal_lake
+WHERE tstz >= TIMESTAMPTZ '2024-01-01 00:00:00+00'
+ORDER BY id;
+SELECT id, tstz FROM temporal_lake
+WHERE tstz >= TIMESTAMPTZ '2024-01-01 00:00:00+00'
+ORDER BY id;
+
+-- Folded date + interval and mirrored timestamp > date bounds push down;
+-- date vs. timestamptz depends on session timezone and stays residual.
+EXPLAIN (COSTS OFF)
+SELECT id, d FROM temporal_lake
+WHERE d >= DATE '2023-01-01' + INTERVAL '1 year'
+ORDER BY id;
+SELECT id, d FROM temporal_lake
+WHERE d >= DATE '2023-01-01' + INTERVAL '1 year'
+ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id, d FROM temporal_lake
+WHERE TIMESTAMP '2024-06-15 12:00:00' > d
+ORDER BY id;
+SELECT id, d FROM temporal_lake
+WHERE TIMESTAMP '2024-06-15 12:00:00' > d
+ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id, d FROM temporal_lake
+WHERE d < TIMESTAMPTZ '2024-01-01 00:00:00+00'
+ORDER BY id;
+SELECT id, d FROM temporal_lake
+WHERE d < TIMESTAMPTZ '2024-01-01 00:00:00+00'
+ORDER BY id;
+
+--
+-- Partial pushdown, unsupported-only filters, and OR widening gates
+--
+
+CREATE TABLE partial_lake (
     a integer,
     b text
 ) USING iceberg;
+INSERT INTO partial_lake VALUES
+    (1, 'one'),
+    (2, 'two'),
+    (3, ''),
+    (1, NULL);
 
-INSERT INTO customscan_partial_pushdown_t VALUES (1, 'one');
-INSERT INTO customscan_partial_pushdown_t VALUES (2, 'two');
-INSERT INTO customscan_partial_pushdown_t VALUES (3, '');
-
-SELECT COUNT(*) AS total_rows FROM customscan_partial_pushdown_t;
-
--- Push a = 1 while PostgreSQL evaluates length(b) > 0 as a residual.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 AND length(b) > 0;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 AND length(b) > 0;
-
-SET lagodb.customscan_mode = 'force';
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 AND length(b) > 0
-ORDER BY a, b;
-
-SET lagodb.customscan_mode = 'off';
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 AND length(b) > 0
-ORDER BY a, b;
-
--- VERBOSE separates the exact filter and recheck from the local residual.
-SET lagodb.customscan_mode = 'force';
+-- Partial pushdown: VERBOSE separates exact pushdown + Recheck from residual.
 EXPLAIN (VERBOSE, COSTS OFF)
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 AND length(b) > 0;
+SELECT a, b FROM partial_lake WHERE a = 1 AND length(b) > 0;
+SELECT a, b FROM partial_lake WHERE a = 1 AND length(b) > 0 ORDER BY a, b;
 
--- An OR with an unsupported child remains entirely residual.
-
+-- Unsupported-only filter: CustomScan executes with no Pushed Filter.
 EXPLAIN (COSTS OFF)
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 OR length(b) > 0;
+SELECT a, b FROM partial_lake WHERE length(b) > 0;
+SELECT a, b FROM partial_lake WHERE length(b) > 0 ORDER BY a, b;
 
-SET lagodb.customscan_mode = 'off';
+-- An OR with an unsupported branch stays entirely residual.
 EXPLAIN (COSTS OFF)
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 OR length(b) > 0;
+SELECT a, b FROM partial_lake WHERE a = 1 OR length(b) > 0;
+SELECT a, b FROM partial_lake WHERE a = 1 OR length(b) > 0 ORDER BY a, b NULLS LAST;
 
-SET lagodb.customscan_mode = 'force';
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 OR length(b) > 0
-ORDER BY a, b;
-
-SET lagodb.customscan_mode = 'off';
-SELECT a, b FROM customscan_partial_pushdown_t
-WHERE a = 1 OR length(b) > 0
-ORDER BY a, b;
-
--- Row-valued IS NULL and IS NOT NULL are not complements. Keep NOT (t IS NULL) as the
--- original residual when widening the OR; row (1, NULL) distinguishes the results.
-INSERT INTO customscan_partial_pushdown_t VALUES (1, NULL);
-
-SET lagodb.customscan_mode = 'force';
+-- Row-valued IS NULL and IS NOT NULL are not complements. OR widening pushes
+-- (a = 1 OR a = 2) while keeping NOT (t IS NULL) in Filter; row (1, NULL)
+-- distinguishes the two semantics.
 EXPLAIN (COSTS OFF)
 SELECT a, b
-FROM customscan_partial_pushdown_t AS t
+FROM partial_lake AS t
 WHERE (a = 1 AND NOT (t IS NULL)) OR a = 2;
-
-SELECT count(*) AS matched_rows
-FROM customscan_partial_pushdown_t AS t
-WHERE (a = 1 AND NOT (t IS NULL)) OR a = 2;
-
-SET lagodb.customscan_mode = 'off';
-SELECT count(*) AS matched_rows
-FROM customscan_partial_pushdown_t AS t
-WHERE (a = 1 AND NOT (t IS NULL)) OR a = 2;
+SELECT a, b
+FROM partial_lake AS t
+WHERE (a = 1 AND NOT (t IS NULL)) OR a = 2
+ORDER BY a, b NULLS LAST;
 
 -- Volatile functions and SubPlans block OR widening; the clause stays residual.
-SET lagodb.customscan_mode = 'force';
 EXPLAIN (COSTS OFF)
-SELECT a FROM customscan_partial_pushdown_t
+SELECT a FROM partial_lake
 WHERE (a = 1 AND random() < 2.0) OR a = 2;
+SELECT a FROM partial_lake
+WHERE (a = 1 AND random() < 2.0) OR a = 2
+ORDER BY a;
 
 EXPLAIN (COSTS OFF)
-SELECT a FROM customscan_partial_pushdown_t AS t
+SELECT a FROM partial_lake AS t
 WHERE (a = 1 AND (SELECT v.x FROM (VALUES (1)) AS v(x) WHERE v.x = t.a) = 1)
    OR a = 2;
+SELECT a FROM partial_lake AS t
+WHERE (a = 1 AND (SELECT v.x FROM (VALUES (1)) AS v(x) WHERE v.x = t.a) = 1)
+   OR a = 2
+ORDER BY a;
 
-RESET lagodb.customscan_mode;
-DROP TABLE customscan_partial_pushdown_t;
--- Auto mode on a read: the provider replaces the table AM SeqScan, so the
--- Plain CustomScan is the only path, and filters are still pushed down.
-CREATE TABLE customscan_auto_read_t (
-    id integer,
-    payload text
-) USING iceberg;
+--
+-- Auto mode and scan-volume cost estimation
+--
 
-INSERT INTO customscan_auto_read_t
-SELECT g, 'auto_' || g
-FROM generate_series(1, 2000) AS g;
-
+-- Auto mode: the Iceberg provider replaces table AM SeqScan for both
+-- unfiltered and filtered reads.
 SET lagodb.customscan_mode = 'auto';
 
 EXPLAIN (COSTS OFF)
-SELECT id, payload FROM customscan_auto_read_t;
+SELECT id, payload FROM int_lake;
 
 EXPLAIN (COSTS OFF)
-SELECT id, payload FROM customscan_auto_read_t WHERE id = 1500;
-
-SELECT id, payload FROM customscan_auto_read_t WHERE id = 1500 ORDER BY id, payload;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, payload FROM customscan_auto_read_t WHERE id = 1500 ORDER BY id, payload;
+SELECT id, payload FROM int_lake WHERE id = 25;
+SELECT id, payload FROM int_lake WHERE id = 25;
 
 RESET lagodb.customscan_mode;
-DROP TABLE customscan_auto_read_t;
 
--- Pruning estimates. With PostgreSQL's CPU costs at zero, the CustomScan costs
--- only seq_page_cost times the pages it is expected to read, so the cost of a
--- filtered read over the unfiltered one is the estimated scanned fraction, free
--- of file sizes. Every data file holds 1000 rows and is one pruning unit, and
--- ANALYZE samples these small tables whole and in insertion order.
+-- Pruning cost estimates. With PostgreSQL's CPU costs at zero, the CustomScan
+-- costs only seq_page_cost times the pages it expects to read, so the cost of
+-- a filtered read over the unfiltered one is the estimated scanned fraction,
+-- independent of file sizes. Each data file holds 1000 rows (one pruning unit)
+-- and ANALYZE samples these small tables whole and in insertion order.
 CREATE FUNCTION pg_temp.scan_cost(query text) RETURNS float8
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -711,576 +570,76 @@ $$;
 SET cpu_tuple_cost = 0;
 SET cpu_operator_cost = 0;
 
--- Files hold ids 1-1000, 1001-2000, ... in that order.
-CREATE TABLE customscan_pruning_cost_t (id integer) USING iceberg;
-INSERT INTO customscan_pruning_cost_t SELECT generate_series(1, 1000);
-INSERT INTO customscan_pruning_cost_t SELECT generate_series(1001, 2000);
-INSERT INTO customscan_pruning_cost_t SELECT generate_series(2001, 3000);
-INSERT INTO customscan_pruning_cost_t SELECT generate_series(3001, 4000);
-ANALYZE customscan_pruning_cost_t;
+-- Files hold ids 1-1000, 1001-2000, ... in insertion order (correlation 1).
+CREATE TABLE pruning_cost_t (id integer) USING iceberg;
+INSERT INTO pruning_cost_t SELECT generate_series(1, 1000);
+INSERT INTO pruning_cost_t SELECT generate_series(1001, 2000);
+INSERT INTO pruning_cost_t SELECT generate_series(2001, 3000);
+INSERT INTO pruning_cost_t SELECT generate_series(3001, 4000);
+ANALYZE pruning_cost_t;
 
--- Correlation 1: the qualifying rows fill one unit of four, as in
--- brincostestimate.
-SELECT round((pg_temp.scan_cost('SELECT id FROM customscan_pruning_cost_t WHERE id = 1500')
-              / pg_temp.scan_cost('SELECT id FROM customscan_pruning_cost_t'))::numeric, 4)
+-- Correlation 1: qualifying rows fill one unit of four, as in brincostestimate.
+SELECT round((pg_temp.scan_cost('SELECT id FROM pruning_cost_t WHERE id = 1500')
+              / pg_temp.scan_cost('SELECT id FROM pruning_cost_t'))::numeric, 4)
        AS scanned_fraction;
 
 -- lagodb_iceberg.scan_min_fraction floors the estimate.
 SET lagodb_iceberg.scan_min_fraction = 0.5;
-SELECT round((pg_temp.scan_cost('SELECT id FROM customscan_pruning_cost_t WHERE id = 1500')
-              / pg_temp.scan_cost('SELECT id FROM customscan_pruning_cost_t'))::numeric, 4)
+SELECT round((pg_temp.scan_cost('SELECT id FROM pruning_cost_t WHERE id = 1500')
+              / pg_temp.scan_cost('SELECT id FROM pruning_cost_t'))::numeric, 4)
        AS scanned_fraction;
 RESET lagodb_iceberg.scan_min_fraction;
 
--- Files hold parts 2, 4, 1, 3 in that order, ids following the part, so both
--- columns correlate with physical order by only 1/16.
-CREATE TABLE customscan_layout_cost_t (id integer, part integer)
+-- Files hold parts 2, 4, 1, 3 in that order, so correlation is only 1/16.
+CREATE TABLE layout_cost_t (id integer, part integer)
 PARTITION BY LIST (part) USING iceberg;
-INSERT INTO customscan_layout_cost_t SELECT g, 2 FROM generate_series(1001, 2000) AS g;
-INSERT INTO customscan_layout_cost_t SELECT g, 4 FROM generate_series(3001, 4000) AS g;
-INSERT INTO customscan_layout_cost_t SELECT g, 1 FROM generate_series(1, 1000) AS g;
-INSERT INTO customscan_layout_cost_t SELECT g, 3 FROM generate_series(2001, 3000) AS g;
-ANALYZE customscan_layout_cost_t;
+INSERT INTO layout_cost_t SELECT g, 2 FROM generate_series(1001, 2000) AS g;
+INSERT INTO layout_cost_t SELECT g, 4 FROM generate_series(3001, 4000) AS g;
+INSERT INTO layout_cost_t SELECT g, 1 FROM generate_series(1, 1000) AS g;
+INSERT INTO layout_cost_t SELECT g, 3 FROM generate_series(2001, 3000) AS g;
+ANALYZE layout_cost_t;
 
--- The identity partition prunes by layout: its selectivity is the fraction,
--- whatever the correlation.
-SELECT round((pg_temp.scan_cost('SELECT id FROM customscan_layout_cost_t WHERE part = 2')
-              / pg_temp.scan_cost('SELECT id FROM customscan_layout_cost_t'))::numeric, 4)
+-- Identity partition prunes by layout regardless of physical correlation.
+SELECT round((pg_temp.scan_cost('SELECT id FROM layout_cost_t WHERE part = 2')
+              / pg_temp.scan_cost('SELECT id FROM layout_cost_t'))::numeric, 4)
        AS scanned_fraction;
 
--- The same rows reached through min/max statistics: at correlation 1/16 one
--- qualifying unit spreads over all four.
-SELECT round((pg_temp.scan_cost('SELECT id FROM customscan_layout_cost_t WHERE id = 1500')
-              / pg_temp.scan_cost('SELECT id FROM customscan_layout_cost_t'))::numeric, 4)
+-- Min/max statistics at correlation 1/16 spread one qualifying unit over all 4.
+SELECT round((pg_temp.scan_cost('SELECT id FROM layout_cost_t WHERE id = 1500')
+              / pg_temp.scan_cost('SELECT id FROM layout_cost_t'))::numeric, 4)
        AS scanned_fraction;
 
--- Eight files: part 1 holds ids 1-4000 in four files, part 2 ids 4001-8000 in
--- four more, ids in insertion order (correlation 1).
-CREATE TABLE customscan_combined_cost_t (id integer, part integer)
+-- Eight files: part 1 holds ids 1-4000 in 4 files, part 2 holds 4001-8000 in
+-- 4 more, ids in insertion order (correlation 1).
+CREATE TABLE combined_cost_t (id integer, part integer)
 PARTITION BY LIST (part) USING iceberg;
-INSERT INTO customscan_combined_cost_t SELECT g, 1 FROM generate_series(1, 1000) AS g;
-INSERT INTO customscan_combined_cost_t SELECT g, 1 FROM generate_series(1001, 2000) AS g;
-INSERT INTO customscan_combined_cost_t SELECT g, 1 FROM generate_series(2001, 3000) AS g;
-INSERT INTO customscan_combined_cost_t SELECT g, 1 FROM generate_series(3001, 4000) AS g;
-INSERT INTO customscan_combined_cost_t SELECT g, 2 FROM generate_series(4001, 5000) AS g;
-INSERT INTO customscan_combined_cost_t SELECT g, 2 FROM generate_series(5001, 6000) AS g;
-INSERT INTO customscan_combined_cost_t SELECT g, 2 FROM generate_series(6001, 7000) AS g;
-INSERT INTO customscan_combined_cost_t SELECT g, 2 FROM generate_series(7001, 8000) AS g;
-ANALYZE customscan_combined_cost_t;
+INSERT INTO combined_cost_t SELECT g, 1 FROM generate_series(1, 1000) AS g;
+INSERT INTO combined_cost_t SELECT g, 1 FROM generate_series(1001, 2000) AS g;
+INSERT INTO combined_cost_t SELECT g, 1 FROM generate_series(2001, 3000) AS g;
+INSERT INTO combined_cost_t SELECT g, 1 FROM generate_series(3001, 4000) AS g;
+INSERT INTO combined_cost_t SELECT g, 2 FROM generate_series(4001, 5000) AS g;
+INSERT INTO combined_cost_t SELECT g, 2 FROM generate_series(5001, 6000) AS g;
+INSERT INTO combined_cost_t SELECT g, 2 FROM generate_series(6001, 7000) AS g;
+INSERT INTO combined_cost_t SELECT g, 2 FROM generate_series(7001, 8000) AS g;
+ANALYZE combined_cost_t;
 
--- Statistics prune only the units the layout keeps: part = 1 keeps half of the
--- eight units, and id <= 2400 (selectivity 0.3) fills ceil(4 * 0.3) = 2 of
--- those four, so 0.5 * 2 / 4. Pricing the statistics over all eight units
--- would give 0.5 * 3 / 8, statistics alone 3 / 8, and layout alone 0.5.
-SELECT round((pg_temp.scan_cost('SELECT id FROM customscan_combined_cost_t
+-- Statistics prune only the units layout keeps: part = 1 keeps 4 of 8 units,
+-- and id <= 2400 (selectivity 0.3) fills ceil(4 * 0.3) = 2 of those 4 -> 0.25.
+SELECT round((pg_temp.scan_cost('SELECT id FROM combined_cost_t
                                  WHERE part = 1 AND id <= 2400')
-              / pg_temp.scan_cost('SELECT id FROM customscan_combined_cost_t'))::numeric, 4)
+              / pg_temp.scan_cost('SELECT id FROM combined_cost_t'))::numeric, 4)
        AS scanned_fraction;
 
 RESET cpu_tuple_cost;
 RESET cpu_operator_cost;
-DROP TABLE customscan_combined_cost_t;
-DROP TABLE customscan_layout_cost_t;
-DROP TABLE customscan_pruning_cost_t;
 DROP FUNCTION pg_temp.scan_cost(text);
 
--- Conservative pruning retains the PostgreSQL residual.
+--
+-- Cleanup
+--
 
-DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
-CREATE EXTENSION IF NOT EXISTS lagodb_iceberg;
-
--- Use four files with disjoint date ranges. Conservative filters prune files while
--- PostgreSQL rechecks returned rows.
-CREATE TABLE customscan_conservative_pruning_t (
-    val date,
-    payload text
-) USING iceberg;
-
--- File 1: val ∈ [2001-01-01 + 1, 2001-01-01 + 100]
-INSERT INTO customscan_conservative_pruning_t
-SELECT DATE '2001-01-01' + g, 'file1_' || g
-FROM generate_series(1, 100) AS g;
-
--- File 2: val ∈ [2001-01-01 + 200, 2001-01-01 + 300]
-INSERT INTO customscan_conservative_pruning_t
-SELECT DATE '2001-01-01' + g, 'file2_' || g
-FROM generate_series(200, 300) AS g;
-
--- File 3: val ∈ [2001-01-01 + 500, 2001-01-01 + 600]
-INSERT INTO customscan_conservative_pruning_t
-SELECT DATE '2001-01-01' + g, 'file3_' || g
-FROM generate_series(500, 600) AS g;
-
--- File 4: val ∈ [2001-01-01 + 800, 2001-01-01 + 900]
-INSERT INTO customscan_conservative_pruning_t
-SELECT DATE '2001-01-01' + g, 'file4_' || g
-FROM generate_series(800, 900) AS g;
-
-SELECT COUNT(*) AS total_rows FROM customscan_conservative_pruning_t;
-
--- Equality selects a value in the second file.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT val, payload
-FROM customscan_conservative_pruning_t
-WHERE val = DATE '2001-01-01' + 250
-ORDER BY val, payload;
-
-SELECT val, payload
-FROM customscan_conservative_pruning_t
-WHERE val = DATE '2001-01-01' + 250
-ORDER BY val, payload;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT val, payload
-FROM customscan_conservative_pruning_t
-WHERE val = DATE '2001-01-01' + 250
-ORDER BY val, payload;
-
-SELECT val, payload
-FROM customscan_conservative_pruning_t
-WHERE val = DATE '2001-01-01' + 250
-ORDER BY val, payload;
-
--- Equality in a gap between files returns no rows.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT val, payload
-FROM customscan_conservative_pruning_t
-WHERE val = DATE '2001-01-01' + 150
-ORDER BY val, payload;
-
-SELECT val, payload
-FROM customscan_conservative_pruning_t
-WHERE val = DATE '2001-01-01' + 150
-ORDER BY val, payload;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT val, payload
-FROM customscan_conservative_pruning_t
-WHERE val = DATE '2001-01-01' + 150
-ORDER BY val, payload;
-
-SELECT val, payload
-FROM customscan_conservative_pruning_t
-WHERE val = DATE '2001-01-01' + 150
-ORDER BY val, payload;
-
--- The range covers file 1 and part of file 2: 150 rows.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS pushdown_count
-FROM customscan_conservative_pruning_t
-WHERE val < DATE '2001-01-01' + 250;
-
-SELECT COUNT(*) AS pushdown_count
-FROM customscan_conservative_pruning_t
-WHERE val < DATE '2001-01-01' + 250;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS baseline_count
-FROM customscan_conservative_pruning_t
-WHERE val < DATE '2001-01-01' + 250;
-
-SELECT COUNT(*) AS baseline_count
-FROM customscan_conservative_pruning_t
-WHERE val < DATE '2001-01-01' + 250;
-
--- The range crosses three files: 51 + 101 + 51 = 203 rows.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS pushdown_count
-FROM customscan_conservative_pruning_t
-WHERE val >= DATE '2001-01-01' + 50 AND val <= DATE '2001-01-01' + 550;
-
-SELECT COUNT(*) AS pushdown_count
-FROM customscan_conservative_pruning_t
-WHERE val >= DATE '2001-01-01' + 50 AND val <= DATE '2001-01-01' + 550;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) AS baseline_count
-FROM customscan_conservative_pruning_t
-WHERE val >= DATE '2001-01-01' + 50 AND val <= DATE '2001-01-01' + 550;
-
-SELECT COUNT(*) AS baseline_count
-FROM customscan_conservative_pruning_t
-WHERE val >= DATE '2001-01-01' + 50 AND val <= DATE '2001-01-01' + 550;
-
-RESET lagodb.customscan_mode;
-DROP TABLE customscan_conservative_pruning_t;
--- EXPLAIN separates exact filters from conservative pruning.
-
-
--- Integer comparisons and C-collation text comparisons are exact; date
--- comparisons remain conservative.
-CREATE TABLE customscan_explain_split_t (
-    id integer,
-    d date,
-    descr text COLLATE "C"
-) USING iceberg;
-
--- File 1: id in [1, 3], d in 2023 (before the 2024-01-01 boundary)
-INSERT INTO customscan_explain_split_t VALUES
-    (1, DATE '2023-01-15', 'apple'),
-    (2, DATE '2023-06-20', 'mango'),
-    (3, DATE '2023-12-31', 'cherry');
--- File 2: id in [4, 6], d in 2024+ (on/after the boundary)
-INSERT INTO customscan_explain_split_t VALUES
-    (4, DATE '2024-01-10', 'date'),
-    (5, DATE '2024-06-15', 'fig'),
-    (6, DATE '2024-12-31', 'grape');
-
-SELECT COUNT(*) AS total_rows FROM customscan_explain_split_t;
-
--- Only the date clause remains in the residual; both date and integer clauses appear in
--- the pushed filter.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, d FROM customscan_explain_split_t
-WHERE id = 2 AND d < DATE '2024-01-01';
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT id, d FROM customscan_explain_split_t
-WHERE id = 2 AND d < DATE '2024-01-01';
-
-SET lagodb.customscan_mode = 'force';
-SELECT id, d FROM customscan_explain_split_t
-WHERE id = 2 AND d < DATE '2024-01-01'
-ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, d FROM customscan_explain_split_t
-WHERE id = 2 AND d < DATE '2024-01-01'
-ORDER BY id;
-
--- Ordered text comparison under an explicit C collation is pushed exactly.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, descr FROM customscan_explain_split_t
-WHERE descr < 'mango';
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT id, descr FROM customscan_explain_split_t
-WHERE descr < 'mango';
-
-SET lagodb.customscan_mode = 'force';
-SELECT id, descr FROM customscan_explain_split_t
-WHERE descr < 'mango'
-ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, descr FROM customscan_explain_split_t
-WHERE descr < 'mango'
-ORDER BY id;
-
-RESET lagodb.customscan_mode;
-DROP TABLE customscan_explain_split_t;
--- Result parity across operand types.
-
--- Numeric comparisons stay residual, including NaN and out-of-range literals.
-CREATE TABLE rq_numeric (
-    id integer,
-    val numeric(10, 2)
-) USING iceberg;
-
--- File 1: val in [10.50, 99.99]
-INSERT INTO rq_numeric VALUES (1, 10.50), (2, 50.00), (3, 99.99);
--- File 2: val in [100.50, 999.99]
-INSERT INTO rq_numeric VALUES (4, 100.50), (5, 200.00), (6, 999.99);
-
-SELECT COUNT(*) AS rq_numeric_rows FROM rq_numeric;
-
--- Numeric ordered comparison remains residual.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, val FROM rq_numeric WHERE val < 100.5 ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT id, val FROM rq_numeric WHERE val < 100.5 ORDER BY id;
-
-SET lagodb.customscan_mode = 'force';
-SELECT id, val FROM rq_numeric WHERE val < 100.5 ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, val FROM rq_numeric WHERE val < 100.5 ORDER BY id;
-
--- NaN sorts above finite numeric values, so every stored value matches without error.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, val FROM rq_numeric WHERE val < 'NaN'::numeric ORDER BY id;
-
-SELECT id, val FROM rq_numeric WHERE val < 'NaN'::numeric ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, val FROM rq_numeric WHERE val < 'NaN'::numeric ORDER BY id;
-
--- An out-of-range numeric literal must be evaluated by PostgreSQL without a storage
--- conversion error.
-SET lagodb.customscan_mode = 'force';
-SELECT id, val FROM rq_numeric WHERE val < 1e40::numeric ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, val FROM rq_numeric WHERE val < 1e40::numeric ORDER BY id;
-
--- Temporal pruning must agree with PostgreSQL epoch conversion across the 2024
--- boundary.
-CREATE TABLE rq_temporal (
-    id integer,
-    d date,
-    ts timestamp,
-    tstz timestamptz
-) USING iceberg;
-
--- File 1: pre-2024
-INSERT INTO rq_temporal VALUES
-    (1, DATE '2020-03-15', TIMESTAMP '2020-03-15 08:00:00', TIMESTAMPTZ '2020-03-15 08:00:00+00'),
-    (2, DATE '2021-07-20', TIMESTAMP '2021-07-20 16:30:00', TIMESTAMPTZ '2021-07-20 16:30:00+00');
--- File 2: 2024 and later
-INSERT INTO rq_temporal VALUES
-    (3, DATE '2024-06-15', TIMESTAMP '2024-06-15 12:34:56', TIMESTAMPTZ '2024-06-15 12:34:56+00'),
-    (4, DATE '2025-01-10', TIMESTAMP '2025-01-10 23:59:59', TIMESTAMPTZ '2025-01-10 23:59:59+00');
-
-SELECT COUNT(*) AS rq_temporal_rows FROM rq_temporal;
-
--- Date comparison.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, d FROM rq_temporal WHERE d >= DATE '2024-01-01' ORDER BY id;
-
-SELECT id, d FROM rq_temporal WHERE d >= DATE '2024-01-01' ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, d FROM rq_temporal WHERE d >= DATE '2024-01-01' ORDER BY id;
-
--- Timestamp comparison.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, ts FROM rq_temporal WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' ORDER BY id;
-
-SELECT id, ts FROM rq_temporal WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, ts FROM rq_temporal WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' ORDER BY id;
-
--- Timestamptz comparison.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, tstz FROM rq_temporal WHERE tstz >= TIMESTAMPTZ '2024-01-01 00:00:00+00' ORDER BY id;
-
-SELECT id, tstz FROM rq_temporal WHERE tstz >= TIMESTAMPTZ '2024-01-01 00:00:00+00' ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, tstz FROM rq_temporal WHERE tstz >= TIMESTAMPTZ '2024-01-01 00:00:00+00' ORDER BY id;
-
--- A date column against a folded date + interval bound is pushed as the date
--- comparison PostgreSQL performs at the date's midnight.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, d FROM rq_temporal
-WHERE d >= DATE '2023-01-01' + INTERVAL '1 year' ORDER BY id;
-
-SELECT id, d FROM rq_temporal
-WHERE d >= DATE '2023-01-01' + INTERVAL '1 year' ORDER BY id;
-
--- A bound within a day rounds by operator, with the timestamp on either side.
-EXPLAIN (COSTS OFF)
-SELECT id, d FROM rq_temporal
-WHERE TIMESTAMP '2024-06-15 12:00:00' > d ORDER BY id;
-
-SELECT id, d FROM rq_temporal
-WHERE TIMESTAMP '2024-06-15 12:00:00' > d ORDER BY id;
-
--- date versus timestamptz depends on the session time zone and stays residual.
-EXPLAIN (COSTS OFF)
-SELECT id, d FROM rq_temporal
-WHERE d < TIMESTAMPTZ '2024-01-01 00:00:00+00' ORDER BY id;
-
--- Default deterministic-collation text equality and inequality.
-CREATE TABLE rq_text (
-    id integer,
-    label text
-) USING iceberg;
-
--- File 1
-INSERT INTO rq_text VALUES (1, 'alpha'), (2, 'bravo'), (3, 'charlie');
--- File 2
-INSERT INTO rq_text VALUES (4, 'delta'), (5, 'echo'), (6, 'foxtrot');
-
-SELECT COUNT(*) AS rq_text_rows FROM rq_text;
-
--- Text equality under the database default collation.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, label FROM rq_text WHERE label = 'bravo' ORDER BY id;
-
-SELECT id, label FROM rq_text WHERE label = 'bravo' ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, label FROM rq_text WHERE label = 'bravo' ORDER BY id;
-
--- Text inequality is exact under a deterministic default collation.
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, label FROM rq_text WHERE label <> 'bravo' ORDER BY id;
-
-SELECT id, label FROM rq_text WHERE label <> 'bravo' ORDER BY id;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, label FROM rq_text WHERE label <> 'bravo' ORDER BY id;
-
--- Float comparisons are exact: both zeros compare equal, and every NaN, a
--- negative-sign NaN included, sorts above every number.
--- The NaN rows get a data file of their own, which file statistics show to
--- hold only NaN, so `f8 > 0.1` must not prune it.
-CREATE TABLE rq_float (
-    id integer,
-    f4 real,
-    f8 double precision
-) USING iceberg;
-
-INSERT INTO rq_float VALUES
-    (1, 1, 1), (3, '-0', '-0'), (4, 0, 0), (6, 0.1, 0.1), (7, NULL, NULL);
-
-INSERT INTO rq_float VALUES
-    (2, -'NaN'::real, -'NaN'::float8), (5, 'NaN', 'NaN');
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id FROM rq_float WHERE f8 <= 0 ORDER BY id;
-
-SELECT id FROM rq_float WHERE f8 <= 0 ORDER BY id;
-
-SELECT id FROM rq_float WHERE f8 > 0.1 ORDER BY id;
-
-SELECT id FROM rq_float WHERE f8 <> 0 ORDER BY id;
-
--- A real column compared with a double constant compares in double precision.
-EXPLAIN (COSTS OFF)
-SELECT id FROM rq_float WHERE f4 <= 0.1::float8 ORDER BY id;
-
-SELECT id FROM rq_float WHERE f4 <= 0.1::float8 ORDER BY id;
-
-RESET lagodb.customscan_mode;
-DROP TABLE rq_numeric;
-DROP TABLE rq_temporal;
-DROP TABLE rq_text;
-DROP TABLE rq_float;
--- Exact text inequality under the default deterministic collation.
-
-
-CREATE TABLE customscan_unsupported_only_t (
-    id integer,
-    label text
-) USING iceberg;
-
-INSERT INTO customscan_unsupported_only_t VALUES (1, 'alpha');
-INSERT INTO customscan_unsupported_only_t VALUES (2, 'bravo');
-INSERT INTO customscan_unsupported_only_t VALUES (3, 'charlie');
-
-SELECT COUNT(*) AS total_rows FROM customscan_unsupported_only_t;
-
--- Text inequality is pushed without a local residual.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, label FROM customscan_unsupported_only_t
-WHERE label <> 'bravo'
-ORDER BY id, label;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT id, label FROM customscan_unsupported_only_t
-WHERE label <> 'bravo'
-ORDER BY id, label;
-
-SET lagodb.customscan_mode = 'force';
-SELECT id, label FROM customscan_unsupported_only_t
-WHERE label <> 'bravo'
-ORDER BY id, label;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, label FROM customscan_unsupported_only_t
-WHERE label <> 'bravo'
-ORDER BY id, label;
-
--- Use integer equality as the exact-pushdown control on the same table.
-
-SET lagodb.customscan_mode = 'force';
-EXPLAIN (COSTS OFF)
-SELECT id, label FROM customscan_unsupported_only_t
-WHERE id = 2
-ORDER BY id, label;
-
-SET lagodb.customscan_mode = 'off';
-EXPLAIN (COSTS OFF)
-SELECT id, label FROM customscan_unsupported_only_t
-WHERE id = 2
-ORDER BY id, label;
-
-SET lagodb.customscan_mode = 'force';
-SELECT id, label FROM customscan_unsupported_only_t
-WHERE id = 2
-ORDER BY id, label;
-
-SET lagodb.customscan_mode = 'off';
-SELECT id, label FROM customscan_unsupported_only_t
-WHERE id = 2
-ORDER BY id, label;
-
--- character(n) equality pads the comparison value to the column width, as
--- PostgreSQL pads stored values, so = and <> are pushed exactly. Blanks beyond
--- the width are clipped; a value with more non-blank characters matches no row
--- under = and every non-NULL row under <>, and is omitted from an IN set.
-CREATE TABLE customscan_bpchar_t (
-    id integer,
-    code character(4),
-    raw bpchar
-) USING iceberg;
-INSERT INTO customscan_bpchar_t VALUES
-    (1, 'ab', 'ab'), (2, 'ab  ', 'ab  '), (3, 'abc', 'abc'), (4, NULL, NULL);
-SET lagodb.customscan_mode = 'force';
-
-EXPLAIN (COSTS OFF)
-SELECT id FROM customscan_bpchar_t WHERE code = 'ab' ORDER BY id;
-SELECT id FROM customscan_bpchar_t WHERE code = 'ab' ORDER BY id;
-
-EXPLAIN (COSTS OFF)
-SELECT id FROM customscan_bpchar_t WHERE code <> 'ab' ORDER BY id;
-SELECT id FROM customscan_bpchar_t WHERE code <> 'ab' ORDER BY id;
-
-SELECT id FROM customscan_bpchar_t WHERE code = 'ab    ' ORDER BY id;
-
-SELECT id FROM customscan_bpchar_t WHERE code = 'abcdef' ORDER BY id;
-
-SELECT id FROM customscan_bpchar_t WHERE code <> 'abcdef' ORDER BY id;
-
-EXPLAIN (COSTS OFF)
-SELECT id FROM customscan_bpchar_t WHERE code IN ('ab', 'abcdef') ORDER BY id;
-SELECT id FROM customscan_bpchar_t WHERE code IN ('ab', 'abcdef') ORDER BY id;
-
-EXPLAIN (COSTS OFF)
-SELECT id FROM customscan_bpchar_t WHERE code IS NULL ORDER BY id;
-SELECT id FROM customscan_bpchar_t WHERE code IS NULL ORDER BY id;
-
--- Unconstrained bpchar keeps the blanks it was given and is not pushed.
-EXPLAIN (COSTS OFF)
-SELECT id FROM customscan_bpchar_t WHERE raw = 'ab' ORDER BY id;
-
-DROP TABLE customscan_bpchar_t;
-
-RESET lagodb.customscan_mode;
 RESET lagodb.query_offload_mode;
-DROP TABLE customscan_unsupported_only_t;
+RESET search_path;
+
+DROP SCHEMA customscan_pushdown_test CASCADE;
+DROP EXTENSION lagodb_iceberg CASCADE;

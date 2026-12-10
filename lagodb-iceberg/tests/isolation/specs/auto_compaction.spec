@@ -17,7 +17,11 @@ setup
     );
   END
   $$;
-  CREATE TABLE automatic_compaction_iso.t (id integer) USING iceberg;
+  CREATE TABLE automatic_compaction_iso.t (id integer)
+  USING iceberg WITH (
+    "history.expire.max-snapshot-age-ms" = '0',
+    "history.expire.min-snapshots-to-keep" = '1'
+  );
   INSERT INTO automatic_compaction_iso.t VALUES (1);
   INSERT INTO automatic_compaction_iso.t VALUES (2);
   INSERT INTO automatic_compaction_iso.t VALUES (3);
@@ -104,8 +108,9 @@ step s2_wait_maintained {
   BEGIN
     LOOP
       EXIT WHEN (
-        SELECT current_data_objects = 1
-        FROM lagodb.table_maintenance_stats('automatic_compaction_iso.t')
+        SELECT maintenance_due_at IS NULL
+        FROM iceberg.iceberg_metadata
+        WHERE relid = 'automatic_compaction_iso.t'::regclass
       );
       IF clock_timestamp() >= deadline THEN
         RAISE EXCEPTION 'automatic compaction did not compact unlocked relation';

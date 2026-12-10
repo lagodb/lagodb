@@ -39,7 +39,7 @@ BEGIN
 END;
 $$;
 
-\i include/explain_analyze_text.sql
+\i include/explain_text.sql
 
 -- Metadata COUNT produces its result without opening a data-file reader.
 SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
@@ -121,27 +121,27 @@ JOIN query_offload_explain_right AS "Right Side"
 
 -- Actual metrics survive COSTS OFF, are associated with their scan leaves,
 -- and exclude timing when PostgreSQL requests TIMING OFF.
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT l.key, count(*)
 FROM query_offload_explain_left AS l
 JOIN query_offload_explain_right AS r USING (key)
 GROUP BY l.key
 ORDER BY l.key
-$$);
+$$, analyze_plan => true);
 
 -- Engine physical diagnostics are restricted to ANALYZE VERBOSE.
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT l.key, count(*)
 FROM query_offload_explain_left AS l
 JOIN query_offload_explain_right AS r USING (key)
 GROUP BY l.key
 ORDER BY l.key
-$$, verbose_plan => true);
+$$, analyze_plan => true, verbose_plan => true);
 
 -- Like JIT timing, engine setup time appears only when EXPLAIN collects timing.
-SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT ln FROM pg_temp.explain_text($$
 SELECT key, count(*) FROM query_offload_explain_left GROUP BY key
-$$, timing => true) AS ln
+$$, analyze_plan => true, timing => true) AS ln
 WHERE ln ~ 'Setup Time';
 
 -- JSON protects real Plans nesting and native numeric property types without
@@ -338,13 +338,13 @@ ANALYZE query_offload_explain_fact;
 ANALYZE query_offload_explain_dim;
 ANALYZE query_offload_explain_tag;
 SELECT rtrim(ln) AS plan_line
-FROM pg_temp.explain_analyze_text($$
+FROM pg_temp.explain_text($$
 SELECT count(*)
 FROM query_offload_explain_fact f
 JOIN query_offload_explain_dim d ON f.dim_id = d.id
 JOIN query_offload_explain_tag t ON d.tag_id = t.id
 WHERE t.name = 'tag-3'
-$$, verbose_plan => true) AS ln
+$$, analyze_plan => true, verbose_plan => true) AS ln
 WHERE ln ~ 'Hash Join|Table Scan on|Details: (HashJoinExec|ExternalTableScanExec)';
 
 SELECT count(*) AS rows
@@ -357,7 +357,7 @@ DROP TABLE query_offload_explain_dim;
 DROP TABLE query_offload_explain_fact;
 
 DROP FUNCTION query_offload_explain_json(text, text);
-DROP FUNCTION pg_temp.explain_analyze_text(text, boolean, boolean, boolean);
+DROP FUNCTION pg_temp.explain_text(text, boolean, boolean, boolean, boolean, boolean);
 DROP TABLE query_offload_explain_right;
 DROP TABLE query_offload_explain_left;
 

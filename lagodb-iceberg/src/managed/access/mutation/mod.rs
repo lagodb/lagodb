@@ -13,7 +13,5 @@ mod validation;
 pub use row_identity::{
     IcebergFileSource, IcebergModifyQueryState, IcebergModifyScanContext,
 };
-pub(in crate::managed) use scan::{
-    ManagedMutationScan, PreparedManagedMutationScan,
-};
+pub(in crate::managed) use scan::{ManagedMutationScan, PreparedManagedMutationScan};
 pub use state::IcebergModifyState;

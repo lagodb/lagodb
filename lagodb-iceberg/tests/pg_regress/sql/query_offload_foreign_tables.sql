@@ -498,6 +498,40 @@ SELECT count(*) AS rows_after_error
 FROM query_offload_foreign.batches
 WHERE value IS NOT NULL;
 
+-- Representative multi-spec foreign partition pruning under query offload.
+-- QueryFilterPlanner::foreign shares Iceberg partition projection with native
+-- FDW (full transform coverage lives in iceberg_fdw_pruning.sql); verify here
+-- that offloaded Table Scans wire DATE ranges and IS NULL to physical pruning
+-- across both specs on the metrics=none fixture.
+\i include/explain_text.sql
+
+CREATE FOREIGN TABLE query_offload_foreign.partitioned ()
+SERVER query_offload_foreign_rest
+OPTIONS (table 'fdw_reads.partition_evolution_v2');
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT count(*), min(id), max(id) FROM query_offload_foreign.partitioned WHERE event_date >= DATE ''2024-01-02'' AND event_date < DATE ''2024-01-04''',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Table Scan on|Data Files (Selected|Pruned):|Pushed Filter:';
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM query_offload_foreign.partitioned
+WHERE event_date >= DATE '2024-01-02' AND event_date < DATE '2024-01-04';
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT count(*), min(id), max(id) FROM query_offload_foreign.partitioned WHERE event_date IS NULL',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Table Scan on|Data Files (Selected|Pruned):|Pushed Filter:';
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM query_offload_foreign.partitioned
+WHERE event_date IS NULL;
+
+DROP FOREIGN TABLE query_offload_foreign.partitioned;
+DROP FUNCTION pg_temp.explain_text(text, boolean, boolean, boolean, boolean, boolean);
+
 DROP FUNCTION pg_temp.foreign_analyze(text);
 RESET extra_float_digits;
 

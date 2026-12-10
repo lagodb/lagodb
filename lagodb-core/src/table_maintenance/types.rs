@@ -2,6 +2,7 @@ use std::ffi::CStr;
 
 use pgrx::pg_sys;
 
+use crate::datum::PG_EPOCH_USECS_DIFF;
 use crate::handles::VacuumParamsHandle;
 use crate::maintenance_config::MaintenanceSettings;
 
@@ -64,19 +65,29 @@ impl TableMaintenanceBudget {
 pub struct TableMaintenanceCommandTime(i64);
 
 impl TableMaintenanceCommandTime {
-    const POSTGRES_TO_UNIX_EPOCH_MS: i64 = 10_957 * 86_400_000;
+    const POSTGRES_TO_UNIX_EPOCH_MS: i64 = PG_EPOCH_USECS_DIFF / 1_000;
 
     pub fn now() -> Result<Self, super::TableMaintenanceError> {
         let pg_timestamp_us = unsafe { pg_sys::GetCurrentStatementStartTimestamp() };
-        let pg_timestamp_ms = pg_timestamp_us.div_euclid(1_000);
-        pg_timestamp_ms
-            .checked_add(Self::POSTGRES_TO_UNIX_EPOCH_MS)
-            .map(Self)
-            .ok_or_else(|| {
-                super::TableMaintenanceError::framework(
-                    "PostgreSQL command timestamp is outside Unix millisecond range",
-                )
-            })
+        Self::from_pg_timestamptz(pg_timestamp_us).ok_or_else(|| {
+            super::TableMaintenanceError::framework(
+                "PostgreSQL command timestamp is outside Unix millisecond range",
+            )
+        })
+    }
+
+    /// Convert a valid finite PostgreSQL `TimestampTz` to Unix-epoch
+    /// milliseconds, matching `IS_VALID_TIMESTAMP` in PostgreSQL's
+    /// `datatype/timestamp.h`.
+    pub const fn from_pg_timestamptz(pg_us: pg_sys::TimestampTz) -> Option<Self> {
+        if pg_us < pg_sys::MIN_TIMESTAMP || pg_us >= pg_sys::END_TIMESTAMP {
+            return None;
+        }
+        let pg_ms = pg_us.div_euclid(1_000);
+        let Some(unix_ms) = pg_ms.checked_add(Self::POSTGRES_TO_UNIX_EPOCH_MS) else {
+            return None;
+        };
+        Some(Self(unix_ms))
     }
 
     pub const fn from_unix_epoch_ms(value: i64) -> Self {
@@ -85,6 +96,21 @@ impl TableMaintenanceCommandTime {
 
     pub const fn unix_epoch_ms(self) -> i64 {
         self.0
+    }
+
+    /// Convert to a valid finite PostgreSQL `TimestampTz`, matching
+    /// `IS_VALID_TIMESTAMP` in PostgreSQL's `datatype/timestamp.h`.
+    pub const fn to_pg_timestamptz(self) -> Option<pg_sys::TimestampTz> {
+        let Some(pg_ms) = self.0.checked_sub(Self::POSTGRES_TO_UNIX_EPOCH_MS) else {
+            return None;
+        };
+        let Some(pg_us) = pg_ms.checked_mul(1_000) else {
+            return None;
+        };
+        if pg_us < pg_sys::MIN_TIMESTAMP || pg_us >= pg_sys::END_TIMESTAMP {
+            return None;
+        }
+        Some(pg_us)
     }
 }
 

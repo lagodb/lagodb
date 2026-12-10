@@ -15,10 +15,12 @@ use pgrx::pg_sys;
 
 use crate::error::IcebergError;
 use crate::managed::ManagedResult;
+use crate::managed::catalog::metadata_table::MaintenanceScheduleUpdate;
 
 use super::IcebergMaintenanceReportExt;
 use super::cleanup::VacuumCleanup;
 use super::error::IcebergVacuumError;
+use super::policy::MaintenanceFollowUpSchedule;
 use super::reachability::{CleanupCandidatePlanner, CleanupCandidates};
 use super::staged::PreparedVacuum;
 
@@ -27,9 +29,21 @@ pub(in crate::managed) struct VacuumAttemptResult<'v> {
     vacuum: &'v PreparedVacuum,
     report: TableMaintenanceReport,
     cleanup_candidates: HashSet<String>,
+    next_maintenance_due_at: Option<pg_sys::TimestampTz>,
 }
 
 impl VacuumAttemptResult<'_> {
+    /// Catalog schedule transition for this finished VACUUM attempt against the
+    /// metadata location it rebased on.
+    pub(in crate::managed) fn completion_schedule(
+        &self,
+        latest_location: &str,
+    ) -> MaintenanceScheduleUpdate {
+        self.vacuum
+            .completion_token
+            .completion_schedule(latest_location, self.next_maintenance_due_at)
+    }
+
     /// Register the attempt's cleanup candidates and report its success.
     pub(in crate::managed) fn complete(
         self,
@@ -41,6 +55,7 @@ impl VacuumAttemptResult<'_> {
             vacuum,
             mut report,
             cleanup_candidates,
+            ..
         } = self;
         report.objects_scheduled_for_deletion =
             u64::try_from(cleanup_candidates.len()).map_err(|_| {
@@ -176,11 +191,16 @@ impl<'v, 'a> VacuumCommitAttempt<'v, 'a> {
         )?;
         let mut cleanup_candidates = expiration_candidates.paths;
         cleanup_candidates.extend(orphan_candidates);
+        let next_maintenance_due_at = MaintenanceFollowUpSchedule::next_due_at(
+            updated_table.metadata(),
+            self.vacuum.has_more_compaction_work,
+        )?;
 
         Ok(VacuumAttemptResult {
             vacuum: self.vacuum,
             report,
             cleanup_candidates,
+            next_maintenance_due_at,
         })
     }
 

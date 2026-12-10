@@ -6,12 +6,10 @@ use crate::customscan::ScanPurpose;
 use crate::customscan::error::CustomScanError;
 use crate::customscan::planning::builder::EmitCustomPathContext;
 use crate::customscan::planning::candidate::CustomScanCandidate;
-use crate::customscan::planning::parameterized::{
-    ParameterizedPathPlanner, ParameterizedPathResolver,
-};
 use crate::customscan::provider::{
     ErasedFilterPlanner, ErasedProvider, PathVariantKind,
 };
+use crate::expr::planning::ParameterizedCandidates;
 use crate::expr::pushdown::{FilterPlanningContext, PathFilterSet, ScanClauseSource};
 
 /// Plans every CustomPath variant for one validated relation/provider pair.
@@ -66,7 +64,6 @@ impl CustomScanPathPlanner {
     }
 
     unsafe fn emit_plain_variant(&mut self) -> Result<bool, CustomScanError> {
-        let root = self.candidate.root();
         let rel = self.candidate.rel();
         let required_outer = unsafe { pg_sys::bms_copy((*rel).lateral_relids) };
 
@@ -80,10 +77,7 @@ impl CustomScanPathPlanner {
             };
         }
 
-        let lateral_filters = unsafe {
-            ParameterizedPathResolver::new(root, rel)
-                .resolve_and_plan(required_outer, self.filter_planner.as_mut())
-        }?;
+        let lateral_filters = unsafe { self.resolve_and_plan(required_outer)? };
         let filters = self.base_filters.merged(&lateral_filters);
         unsafe { self.emit_path(PathVariantKind::Plain, required_outer, &filters) }
     }
@@ -91,17 +85,10 @@ impl CustomScanPathPlanner {
     unsafe fn emit_parameterized_variants(&mut self) -> Result<(), CustomScanError> {
         let root = self.candidate.root();
         let rel = self.candidate.rel();
-        let groups = unsafe {
-            ParameterizedPathPlanner::new(root, rel).enumerate((*rel).joininfo)
-        };
+        let candidates = unsafe { ParameterizedCandidates::new(rel).enumerate(root) };
 
-        for group in groups {
-            let ppi_filters = unsafe {
-                ParameterizedPathResolver::new(root, rel).resolve_and_plan(
-                    group.outer_relids,
-                    self.filter_planner.as_mut(),
-                )
-            }?;
+        for outer_relids in candidates {
+            let ppi_filters = unsafe { self.resolve_and_plan(outer_relids)? };
             let Some(filters) = ParameterizedVariant::new(
                 self.candidate.purpose(),
                 &self.base_filters,
@@ -113,12 +100,30 @@ impl CustomScanPathPlanner {
             unsafe {
                 self.emit_path(
                     PathVariantKind::JoinParameterized,
-                    group.outer_relids,
+                    outer_relids,
                     &filters,
                 )?
             };
         }
         Ok(())
+    }
+
+    unsafe fn resolve_and_plan(
+        &mut self,
+        outer_relids: pg_sys::Relids,
+    ) -> Result<PathFilterSet, CustomScanError> {
+        let param_info = unsafe {
+            pg_sys::get_baserel_parampathinfo(
+                self.candidate.root(),
+                self.candidate.rel(),
+                outer_relids,
+            )
+        };
+        let ppi_clauses = unsafe { (*param_info).ppi_clauses };
+        unsafe {
+            self.filter_planner
+                .negotiate(ppi_clauses, ScanClauseSource::Movable)
+        }
     }
 
     unsafe fn emit_path(

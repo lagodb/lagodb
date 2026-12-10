@@ -62,38 +62,38 @@ FROM generate_series(1, 33) AS row_id;
 
 INSERT INTO query_offload_parallel_small VALUES (1, 1, 10);
 
-\i include/explain_analyze_text.sql
+\i include/explain_text.sql
 
 -- A one-file source has no distributable stage and negotiates serial execution
 -- before any worker starts.
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_small
 GROUP BY key
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 
 -- The planner-row threshold is an admission gate, not an execution fallback.
 SET lagodb.query_offload_parallel_min_scan_rows = 2147483647;
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_left
 GROUP BY key
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 SET lagodb.query_offload_parallel_min_scan_rows = 0;
 
 -- PostgreSQL worker budget below two producers also negotiates serial mode.
 SET max_parallel_workers_per_gather = 0;
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_left
 GROUP BY key
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 SET max_parallel_workers_per_gather = 2;
 
 -- A filtered grouped aggregate consumes every source work group exactly
 -- once. ANALYZE metrics prove that a parallel run was launched and completely
 -- reported, while the result is compared with PostgreSQL's native execution.
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT key,
        count(*) AS rows,
        count(value) AS nonnull_values,
@@ -102,12 +102,12 @@ FROM query_offload_parallel_left
 WHERE id >= 1
 GROUP BY key
 ORDER BY key
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 
 -- With timing, a launched parallel run also reports its startup time.
-SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT ln FROM pg_temp.explain_text($$
 SELECT key, count(*) FROM query_offload_parallel_left GROUP BY key
-$$, timing => true) AS ln
+$$, analyze_plan => true, timing => true) AS ln
 WHERE ln ~ 'Startup Time';
 
 SELECT key,
@@ -121,7 +121,7 @@ ORDER BY key;
 
 -- Two ordered STRING_AGGs with incompatible input orderings must retain the
 -- LagoDB wrapper after the partial aggregate is rebuilt inside each worker.
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT key,
        string_agg(label, ',' ORDER BY id) AS labels_by_id,
        string_agg(label, ',' ORDER BY value DESC NULLS LAST, id)
@@ -129,7 +129,7 @@ SELECT key,
 FROM query_offload_parallel_left
 GROUP BY key
 ORDER BY key
-$$);
+$$, analyze_plan => true);
 
 SELECT key,
        string_agg(label, ',' ORDER BY id) AS labels_by_id,
@@ -160,13 +160,13 @@ ORDER BY key;
 -- A limited ordered inner join exercises parallel join distribution and
 -- early output termination without routing through an aggregate.
 SET lagodb.query_offload_mode = 'force';
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT l.id AS left_id, r.id AS right_id, l.key
 FROM query_offload_parallel_left AS l
 JOIN query_offload_parallel_right AS r USING (key)
 ORDER BY left_id, right_id
 LIMIT 8
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 
 SELECT l.id AS left_id, r.id AS right_id, l.key
 FROM query_offload_parallel_left AS l
@@ -184,7 +184,7 @@ LIMIT 8;
 -- Aggregate-over-inner-join reuses the same parallel execution framework
 -- and preserves duplicate fanout, NULL aggregate inputs, FILTER, and HAVING.
 SET lagodb.query_offload_mode = 'force';
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT l.key,
        count(*) AS joined_rows,
        count(l.value) AS nonnull_left,
@@ -194,7 +194,7 @@ JOIN query_offload_parallel_right AS r USING (key)
 GROUP BY l.key
 HAVING count(*) > 60
 ORDER BY l.key
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 
 SELECT l.key,
        count(*) AS joined_rows,
@@ -223,11 +223,11 @@ ORDER BY l.key;
 -- its sum runs as LagoDB's checked SUM, which every worker decodes from the
 -- physical codec for the partial aggregates.
 SET lagodb.query_offload_mode = 'force';
-SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT ln FROM pg_temp.explain_text($$
 SELECT key, count(*), sum(amount * amount * amount) AS cubed
 FROM query_offload_parallel_left
 WHERE amount < 34 GROUP BY key ORDER BY key
-$$) AS ln
+$$, analyze_plan => true) AS ln
 WHERE ln ~ 'Execution Mode|Launched Workers';
 
 SELECT key, count(*), sum(amount * amount * amount) AS cubed
@@ -237,7 +237,7 @@ WHERE amount < 34 GROUP BY key ORDER BY key;
 -- The average of products capped at 38 digits is Decimal256, and doubling
 -- it computes in 76 digits, so the outer sum and avg run as LagoDB's checked
 -- Decimal256 aggregates, which every worker decodes from the physical codec.
-SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT ln FROM pg_temp.explain_text($$
 SELECT key, sum(average * 2) AS doubled, avg(average * 2) AS doubled_average
 FROM (
     SELECT key, id % 3 AS part,
@@ -246,7 +246,7 @@ FROM (
     GROUP BY key, part
 ) AS g
 GROUP BY key ORDER BY key
-$$) AS ln
+$$, analyze_plan => true) AS ln
 WHERE ln ~ 'Execution Mode|Launched Workers';
 
 SELECT key, sum(average * 2) AS doubled, avg(average * 2) AS doubled_average
@@ -260,11 +260,11 @@ GROUP BY key ORDER BY key;
 
 -- Integer arithmetic runs as LagoDB UDFs that every worker decodes from the
 -- physical codec, in the filter and in the partial aggregates.
-SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT ln FROM pg_temp.explain_text($$
 SELECT key, sum(value * 2 - id % 3) AS adjusted
 FROM query_offload_parallel_left
 WHERE id * 2 >= 2 GROUP BY key ORDER BY key
-$$) AS ln
+$$, analyze_plan => true) AS ln
 WHERE ln ~ 'Execution Mode|Launched Workers';
 
 SELECT key, sum(value * 2 - id % 3) AS adjusted
@@ -278,11 +278,11 @@ WHERE id * 2 >= 2 GROUP BY key ORDER BY key;
 
 -- Date arithmetic in days likewise: every worker decodes the date UDFs.
 SET lagodb.query_offload_mode = 'force';
-SELECT ln FROM pg_temp.explain_analyze_text($$
+SELECT ln FROM pg_temp.explain_text($$
 SELECT key, sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days
 FROM query_offload_parallel_left
 WHERE DATE '2000-01-01' + id > DATE '2000-01-05' GROUP BY key ORDER BY key
-$$) AS ln
+$$, analyze_plan => true) AS ln
 WHERE ln ~ 'Execution Mode|Launched Workers';
 
 SELECT key, sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days
@@ -300,11 +300,11 @@ ALTER TABLE query_offload_parallel_small SET (
     "read.split.target-size" = 512,
     "read.split.open-file-cost" = 0
 );
-SELECT pg_temp.explain_analyze_text($$
+SELECT pg_temp.explain_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_small
 GROUP BY key
-$$, mask_local_memory => true);
+$$, analyze_plan => true, mask_local_memory => true);
 
 SELECT key, count(*) AS rows, sum(value) AS total
 FROM query_offload_parallel_small
@@ -318,32 +318,32 @@ ANALYZE query_offload_parallel_small;
 
 SET max_parallel_workers_per_gather = 0;
 SELECT btrim(ln) AS plan_line
-FROM pg_temp.explain_analyze_text($$
+FROM pg_temp.explain_text($$
 SELECT count(*), sum(l.id)
 FROM query_offload_parallel_left AS l
 JOIN query_offload_parallel_small AS s USING (key)
-$$, verbose_plan => true, mask_local_memory => true) AS ln
+$$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
 WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ExternalTableScanExec:';
 
 SET max_parallel_workers_per_gather = 2;
 SELECT btrim(ln) AS plan_line
-FROM pg_temp.explain_analyze_text($$
+FROM pg_temp.explain_text($$
 SELECT count(*), sum(l.id)
 FROM query_offload_parallel_left AS l
 JOIN query_offload_parallel_small AS s USING (key)
-$$, verbose_plan => true, mask_local_memory => true) AS ln
+$$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
 WHERE ln ~ 'Execution Mode:|ParallelTableScanExec:|dynamic_filter_(input|output)_rows:';
 
 SELECT count(*) AS rows, sum(l.id) AS id_sum
 FROM query_offload_parallel_left AS l
 JOIN query_offload_parallel_small AS s USING (key);
 SELECT btrim(ln) AS plan_line
-FROM pg_temp.explain_analyze_text($$
+FROM pg_temp.explain_text($$
 SELECT count(*), sum(l.id)
 FROM query_offload_parallel_left AS l
 JOIN query_offload_parallel_small AS s ON l.key = s.key
 WHERE s.id % 2 = 0
-$$, mask_local_memory => true) AS ln
+$$, analyze_plan => true, mask_local_memory => true) AS ln
 WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input (Batches|Rows):|Scan Tasks:';
 
 SELECT count(*) AS rows
@@ -359,22 +359,22 @@ WHERE s.id % 2 = 0;
 -- both source work groups remain for the parallel run.
 SET max_parallel_workers_per_gather = 0;
 SELECT btrim(ln) AS plan_line
-FROM pg_temp.explain_analyze_text($$
+FROM pg_temp.explain_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_left
 WHERE id >= 1 AND ((key >= 1 AND label LIKE '%-12') OR key <= 0)
 GROUP BY key
-$$, verbose_plan => true, mask_local_memory => true) AS ln
+$$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
 WHERE ln ~ 'Execution Mode:|TableScanExec:';
 
 SET max_parallel_workers_per_gather = 2;
 SELECT btrim(ln) AS plan_line
-FROM pg_temp.explain_analyze_text($$
+FROM pg_temp.explain_text($$
 SELECT key, count(*)
 FROM query_offload_parallel_left
 WHERE id >= 1 AND ((key >= 1 AND label LIKE '%-12') OR key <= 0)
 GROUP BY key
-$$, verbose_plan => true, mask_local_memory => true) AS ln
+$$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
 WHERE ln ~ 'Execution Mode:|TableScanExec:';
 
 SELECT key, count(*) AS rows
@@ -386,7 +386,7 @@ ORDER BY key;
 DROP TABLE query_offload_parallel_small;
 DROP TABLE query_offload_parallel_right;
 DROP TABLE query_offload_parallel_left;
-DROP FUNCTION pg_temp.explain_analyze_text(text, boolean, boolean, boolean);
+DROP FUNCTION pg_temp.explain_text(text, boolean, boolean, boolean, boolean, boolean);
 
 RESET max_parallel_workers_per_gather;
 RESET lagodb.query_offload_parallel_min_scan_rows;

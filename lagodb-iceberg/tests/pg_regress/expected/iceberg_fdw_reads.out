@@ -1,4 +1,26 @@
--- Iceberg FDW read, pushdown, plan identity and no-vending routing coverage.
+--
+-- ICEBERG_FDW_READS
+--
+-- Native FDW read path, REST/storage credential routing, v3 deletion-vector
+-- reads, exact/conservative/residual plan identity, parameterized rescans,
+-- stale cached-plan invalidation, nested JSONB and V3 nanosecond decoding,
+-- multi-batch materialization, ANALYZE, and decode error recovery.
+--
+-- Scope vs. sibling regression suites:
+--   * iceberg_fdw_reads.sql covers foreign Iceberg table reads under native
+--     FDW with lagodb.query_offload_mode = 'off' (routing, v3 deletion
+--     vectors, basic pushdown/parameter plan identity, nested JSONB, and
+--     decode error boundaries).
+--   * iceberg_fdw_pruning.sql covers cross-spec physical partition pruning,
+--     layout costing, V3 nanosecond predicate pushdown, and foreign scalar
+--     predicate truth sets.
+--   * iceberg_fdw_schema.sql covers foreign DDL, schema evolution, and
+--     IMPORT FOREIGN SCHEMA (LIMIT TO / EXCEPT / strict).
+--   * iceberg_fdw_writes.sql covers writable foreign DML, COPY, and
+--     transactions.
+--   * query_offload_foreign_tables.sql covers DataFusion query offload over
+--     foreign Iceberg tables.
+--
 \setenv PGDATABASE :DBNAME
 SELECT rest_uri AS regress_rest_uri,
        fallback_rest_uri AS regress_fallback_rest_uri,
@@ -14,11 +36,16 @@ FROM lagodb_regress.object_storage_fixture
 \set regress_bucket_a_scope 's3://' :regress_fallback_bucket '/'
 \set regress_bucket_a_narrow_scope 's3://' :regress_fallback_bucket '/iceberg-fallback/fdw_reads/'
 \set regress_bucket_b_scope 's3://' :regress_fallback_second_bucket '/'
-SET client_min_messages = warning;
 DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
-RESET client_min_messages;
 CREATE EXTENSION lagodb_iceberg;
 CREATE SCHEMA iceberg_fdw_read;
+SET search_path = iceberg_fdw_read, public;
+SET lagodb.query_offload_mode = 'off';
+SET max_parallel_workers_per_gather = 0;
+--
+-- REST catalog servers, storage routing profiles, and auth validation
+--
+-- Unauthenticated REST catalogs require no empty user mappings.
 CREATE SERVER iceberg_read_rest
 TYPE 'rest'
 FOREIGN DATA WRAPPER lagodb_iceberg
@@ -31,7 +58,6 @@ OPTIONS (
     "rest.auth.type" 'none',
     request_vended_credentials 'false'
 );
--- Unauthenticated REST catalogs require no empty user mappings.
 -- Complete REST credentials must bypass a local mapping, including its role.
 CREATE SERVER iceberg_read_storage_vended
 TYPE 'storage'
@@ -91,32 +117,31 @@ OPTIONS (
     access_key_id :'regress_s3_access_key_id',
     secret_access_key :'regress_s3_secret_access_key'
 );
-CREATE FOREIGN TABLE iceberg_fdw_read.filters (
+CREATE FOREIGN TABLE filters (
     id integer,
     payload text,
     event_date date
 )
 SERVER iceberg_read_rest
-OPTIONS (
-    table 'fdw_reads.filter_rows_v2'
-);
+OPTIONS (table 'fdw_reads.filter_rows_v2');
 -- Unlike unauthenticated REST, OAuth2 requires catalog credentials.
 ALTER SERVER iceberg_read_rest OPTIONS (SET "rest.auth.type" 'oauth2');
-\set VERBOSITY terse
-CREATE FOREIGN TABLE iceberg_fdw_read.oauth_missing ()
+CREATE FOREIGN TABLE oauth_missing ()
 SERVER iceberg_read_rest OPTIONS (table 'fdw_reads.filter_rows_v2');
 ERROR:  invalid foreign option "rest.auth.type": oauth2 requires a token or credential in a user mapping
-\set VERBOSITY default
 ALTER SERVER iceberg_read_rest OPTIONS (SET "rest.auth.type" 'none');
+--
+-- Basic projection, v3 deletion vectors, and dropped partition source
+--
 -- Projection and zero-column aggregation use the remote schema contract.
-SELECT payload FROM iceberg_fdw_read.filters WHERE id IN (1, 4) ORDER BY id;
+SELECT payload FROM filters WHERE id IN (1, 4) ORDER BY id;
  payload 
 ---------
  one
  four
 (2 rows)
 
-SELECT count(*) AS all_rows FROM iceberg_fdw_read.filters;
+SELECT count(*) AS all_rows FROM filters;
  all_rows 
 ----------
         4
@@ -125,15 +150,13 @@ SELECT count(*) AS all_rows FROM iceberg_fdw_read.filters;
 -- Spark creates a format-v3 table, then DELETE and UPDATE produce deletion
 -- vectors. Reading it through the FDW verifies REST metadata and delete-aware
 -- scan wiring independently from the writable adapter.
-CREATE FOREIGN TABLE iceberg_fdw_read.v3_mutations (
+CREATE FOREIGN TABLE v3_mutations (
     id integer,
     payload text
 )
 SERVER iceberg_read_rest
-OPTIONS (
-    table 'fdw_reads.deletion_vectors_v3'
-);
-SELECT * FROM iceberg_fdw_read.v3_mutations ORDER BY id;
+OPTIONS (table 'fdw_reads.deletion_vectors_v3');
+SELECT * FROM v3_mutations ORDER BY id;
  id |   payload   
 ----+-------------
   1 | one
@@ -142,22 +165,23 @@ SELECT * FROM iceberg_fdw_read.v3_mutations ORDER BY id;
 (3 rows)
 
 -- Historical partition files remain readable after their source column is dropped.
-CREATE FOREIGN TABLE iceberg_fdw_read.dropped_partition_source_v2 ()
+CREATE FOREIGN TABLE dropped_partition_source_v2 ()
 SERVER iceberg_read_rest
-OPTIONS (
-    table 'fdw_reads.dropped_partition_source_v2'
-);
+OPTIONS (table 'fdw_reads.dropped_partition_source_v2');
 SELECT array_agg(id ORDER BY id) AS dropped_source_rows
-FROM iceberg_fdw_read.dropped_partition_source_v2;
+FROM dropped_partition_source_v2;
  dropped_source_rows 
 ---------------------
  {1,2}
 (1 row)
 
--- Exact, conservative and unsupported filters must remain distinguishable in
+--
+-- Exact, conservative, and residual pushdown plans and parameters
+--
+-- Exact, conservative, and unsupported filters must remain distinguishable in
 -- both the plan and result.
 EXPLAIN (VERBOSE, COSTS OFF)
-SELECT payload FROM iceberg_fdw_read.filters WHERE id = 2;
+SELECT payload FROM filters WHERE id = 2;
                 QUERY PLAN                
 ------------------------------------------
  Foreign Scan on iceberg_fdw_read.filters
@@ -168,15 +192,14 @@ SELECT payload FROM iceberg_fdw_read.filters WHERE id = 2;
 (5 rows)
 
 SELECT array_agg(id ORDER BY id) AS exact_rows
-FROM iceberg_fdw_read.filters WHERE id = 2;
+FROM filters WHERE id = 2;
  exact_rows 
 ------------
  {2}
 (1 row)
 
 EXPLAIN (VERBOSE, COSTS OFF)
-SELECT id FROM iceberg_fdw_read.filters
-WHERE event_date = DATE '2024-01-02';
+SELECT id FROM filters WHERE event_date = DATE '2024-01-02';
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Foreign Scan on iceberg_fdw_read.filters
@@ -187,15 +210,14 @@ WHERE event_date = DATE '2024-01-02';
 (5 rows)
 
 SELECT array_agg(id ORDER BY id) AS conservative_rows
-FROM iceberg_fdw_read.filters
-WHERE event_date = DATE '2024-01-02';
+FROM filters WHERE event_date = DATE '2024-01-02';
  conservative_rows 
 -------------------
  {2}
 (1 row)
 
 EXPLAIN (VERBOSE, COSTS OFF)
-SELECT id FROM iceberg_fdw_read.filters WHERE length(payload) = 3;
+SELECT id FROM filters WHERE length(payload) = 3;
                 QUERY PLAN                
 ------------------------------------------
  Foreign Scan on iceberg_fdw_read.filters
@@ -204,14 +226,14 @@ SELECT id FROM iceberg_fdw_read.filters WHERE length(payload) = 3;
 (3 rows)
 
 SELECT array_agg(id ORDER BY id) AS residual_rows
-FROM iceberg_fdw_read.filters WHERE length(payload) = 3;
+FROM filters WHERE length(payload) = 3;
  residual_rows 
 ---------------
  {1,2}
 (1 row)
 
 EXPLAIN (VERBOSE, COSTS OFF)
-SELECT id FROM iceberg_fdw_read.filters
+SELECT id FROM filters
 WHERE payload IS NULL OR (id >= 2 AND NOT id = 4);
                             QUERY PLAN                             
 -------------------------------------------------------------------
@@ -223,18 +245,18 @@ WHERE payload IS NULL OR (id >= 2 AND NOT id = 4);
 (5 rows)
 
 SELECT array_agg(id ORDER BY id) AS boolean_and_null_rows
-FROM iceberg_fdw_read.filters
+FROM filters
 WHERE payload IS NULL OR (id >= 2 AND NOT id = 4);
  boolean_and_null_rows 
 -----------------------
  {2,3}
 (1 row)
 
--- Generic parameters and a lateral parameterized path exercise runtime binding
--- and rescan without rebuilding the schema contract per row.
+-- Generic parameters (PARAM_EXTERN) and lateral rescans (PARAM_EXEC) exercise
+-- runtime binding without rebuilding the schema contract per row.
 SET plan_cache_mode = force_generic_plan;
 PREPARE iceberg_read_by_id(integer) AS
-SELECT payload FROM iceberg_fdw_read.filters WHERE id = $1;
+SELECT payload FROM filters WHERE id = $1;
 EXPLAIN (VERBOSE, COSTS OFF) EXECUTE iceberg_read_by_id(2);
                 QUERY PLAN                
 ------------------------------------------
@@ -264,7 +286,7 @@ SELECT wanted.id, matched.payload
 FROM (VALUES (1), (4)) AS wanted(id)
 CROSS JOIN LATERAL (
     SELECT payload
-    FROM iceberg_fdw_read.filters
+    FROM filters
     WHERE filters.id = wanted.id
     OFFSET 0
 ) AS matched;
@@ -285,7 +307,7 @@ SELECT wanted.id, matched.payload
 FROM (VALUES (1), (4)) AS wanted(id)
 CROSS JOIN LATERAL (
     SELECT payload
-    FROM iceberg_fdw_read.filters
+    FROM filters
     WHERE filters.id = wanted.id
     OFFSET 0
 ) AS matched
@@ -296,15 +318,16 @@ ORDER BY wanted.id;
   4 | four
 (2 rows)
 
+--
+-- Stale cached-plan invalidation and no-vending storage routing
+--
 -- Replace both the remote UUID and schema: the stale-plan error takes precedence
 -- over binding the now-absent payload column. Other read fixtures stay intact.
-CREATE FOREIGN TABLE iceberg_fdw_read.cached_plan ()
+CREATE FOREIGN TABLE cached_plan ()
 SERVER iceberg_read_rest
-OPTIONS (
-    table 'fdw_cached_plan.filter_rows_v2'
-);
+OPTIONS (table 'fdw_cached_plan.filter_rows_v2');
 PREPARE iceberg_stale_read AS
-SELECT payload FROM iceberg_fdw_read.cached_plan WHERE id = 2;
+SELECT payload FROM cached_plan WHERE id = 2;
 EXECUTE iceberg_stale_read;
  payload 
 ---------
@@ -333,59 +356,29 @@ DO $$ BEGIN RAISE EXCEPTION 'Regression fixture command failed'; END $$;
 \endif
 EXECUTE iceberg_stale_read;
 ERROR:  the Iceberg table generation or schema changed after planning
-DETAIL:  Foreign-data wrapper "lagodb_iceberg" failed while starting a scan.
 DEALLOCATE iceberg_stale_read;
--- IMPORT ALL/EXCEPT and inferred local columns exercise foreign DDL binding.
-CREATE SCHEMA iceberg_fdw_read_import;
-IMPORT FOREIGN SCHEMA fdw_reads
-EXCEPT (
-    deletion_vectors_v3,
-    partition_evolution_v2,
-    dropped_partition_source_v2
-)
-FROM SERVER iceberg_read_rest
-INTO iceberg_fdw_read_import;
-SELECT foreign_table_name
-FROM information_schema.foreign_tables
-WHERE foreign_table_schema = 'iceberg_fdw_read_import'
-ORDER BY foreign_table_name;
-     foreign_table_name      
------------------------------
- filter_rows_v2
- import_rows_v2
- partition_pruning_inventory
-(3 rows)
-
-SELECT * FROM iceberg_fdw_read_import.import_rows_v2 ORDER BY id;
- id | payload 
-----+---------
- 10 | ten
-(1 row)
-
 -- The no-vending path selects the longest normalized scope and supports a
 -- second bucket through an independent profile.
-CREATE FOREIGN TABLE iceberg_fdw_read.fallback_main ()
+CREATE FOREIGN TABLE fallback_main ()
 SERVER iceberg_read_fallback
-OPTIONS (
-    table 'fdw_reads.rows_v2'
-);
-CREATE FOREIGN TABLE iceberg_fdw_read.fallback_second_bucket ()
+OPTIONS (table 'fdw_reads.rows_v2');
+CREATE FOREIGN TABLE fallback_second_bucket ()
 SERVER iceberg_read_fallback
-OPTIONS (
-    table 'fdw_reads.second_bucket_v2'
-);
-SELECT * FROM iceberg_fdw_read.fallback_main ORDER BY id;
+OPTIONS (table 'fdw_reads.second_bucket_v2');
+SELECT * FROM fallback_main ORDER BY id;
  id  | payload  
 -----+----------
  100 | fallback
 (1 row)
 
-SELECT * FROM iceberg_fdw_read.fallback_second_bucket ORDER BY id;
+SELECT * FROM fallback_second_bucket ORDER BY id;
  id  |    payload    
 -----+---------------
  200 | second-bucket
 (1 row)
 
+-- Two storage profiles with the same normalized scope fail as ambiguous.
+-- Enable DETAIL only here to verify the conflicting profile names in the cause.
 CREATE SERVER iceberg_read_storage_ambiguous
 TYPE 'storage'
 FOREIGN DATA WRAPPER lagodb_iceberg
@@ -402,24 +395,23 @@ OPTIONS (
     access_key_id :'regress_s3_access_key_id',
     secret_access_key :'regress_s3_secret_access_key'
 );
-SELECT * FROM iceberg_fdw_read.fallback_main;
+\set VERBOSITY default
+SELECT * FROM fallback_main;
 ERROR:  Failed to load manifest list in cache
 DETAIL:  Unexpected => Failed to load manifest list in cache, source: DataInvalid => failed to resolve PostgreSQL storage server, source: storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
 DataInvalid => failed to resolve PostgreSQL storage server, source: storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
 storage profile "iceberg_read_storage_ambiguous" is ambiguous with "iceberg_read_storage_narrow" for scope "s3://lagodb-regress-iceberg-fallback-a/iceberg-fallback/fdw_reads/"
 Foreign-data wrapper "lagodb_iceberg" failed while reading a row.
--- Nested JSONB schema binding and direct FDW materialization.
-SET lagodb.customscan_mode = 'off';
-SET lagodb.query_offload_mode = 'off';
-SET max_parallel_workers_per_gather = 0;
--- JSON float output must retain precision even when SQL float output rounds.
-SET extra_float_digits = 0;
+\set VERBOSITY terse
+--
+-- Nested JSONB schema binding, direct materialization, and V3 nanoseconds
+--
 IMPORT FOREIGN SCHEMA fdw_nested LIMIT TO (rows_v2)
 FROM SERVER iceberg_read_rest INTO iceberg_fdw_read;
 -- Defaults preserve native basic arrays and use JSONB for complex columns.
 SELECT attname, format_type(atttypid, atttypmod) AS type
 FROM pg_attribute
-WHERE attrelid = 'iceberg_fdw_read.rows_v2'::regclass
+WHERE attrelid = 'rows_v2'::regclass
   AND attnum > 0 AND NOT attisdropped
 ORDER BY attnum;
   attname   |   type    
@@ -433,56 +425,56 @@ ORDER BY attnum;
  numbers    | integer[]
 (7 rows)
 
--- Recursive values retain null fields/elements and structured map keys.
-SELECT record ->> 'label' AS label,
-       record ? 'missing' AND record -> 'missing' = 'null'::jsonb AS field_null,
-       items = '[{"n":1,"tags":["x",null]},null,{"n":2,"tags":[]}]'::jsonb AS list_ok,
-       labels = '{"a":null,"b":"text"}'::jsonb AS map_ok,
-       indexed = '[{"key":7,"value":["x",null]},{"key":8,"value":null}]'::jsonb AS int_keys,
-       structured = '[{"key":{"code":9},"value":"nine"}]'::jsonb AS struct_keys,
-       numbers IS NOT DISTINCT FROM ARRAY[1,NULL,2] AS array_ok
-FROM iceberg_fdw_read.rows_v2 WHERE id = 1;
- label | field_null | list_ok | map_ok | int_keys | struct_keys | array_ok 
--------+------------+---------+--------+----------+-------------+----------
- hello | t          | t       | t      | t        | t           | t
-(1 row)
+-- Nested struct fields preserve numeric precision, hex binary, UTC/local ISO
+-- temporal formatting, JSON null fields, and full float precision even when
+-- SQL extra_float_digits rounds.
+SET extra_float_digits = 0;
+SELECT key, value
+FROM rows_v2, LATERAL jsonb_each(record) AS fields(key, value)
+WHERE id = 1
+ORDER BY key COLLATE "C";
+    key     |                              value                              
+------------+-----------------------------------------------------------------
+ amount     | 123456789012345678901234567890.12345678
+ bytes      | "00ff10"
+ event_date | "2024-01-02"
+ event_time | "1969-12-31T23:59:59.123456"
+ event_tz   | "2024-01-02T03:04:05.123456+00:00"
+ label      | "hello"
+ large      | 9223372036854775807
+ missing    | null
+ single     | [1.25, "-0.0", 0]
+ special    | [1.2345678901234567, "NaN", "Infinity", "-Infinity", "-0.0", 0]
+(10 rows)
 
--- Numeric precision, binary encoding and temporal output are independent
--- of the session's DateStyle and TimeZone.
-SELECT record -> 'amount' = '123456789012345678901234567890.12345678'::jsonb AS decimal_ok,
-       record -> 'large' = '9223372036854775807'::jsonb AS bigint_ok,
-       record ->> 'bytes' = '00ff10' AS binary_ok,
-       record ->> 'event_date' = '2024-01-02' AS date_ok,
-       record ->> 'event_time' = '1969-12-31T23:59:59.123456' AS timestamp_ok,
-       record ->> 'event_tz' = '2024-01-02T03:04:05.123456+00:00' AS utc_ok,
-       record -> 'special' = '[1.2345678901234567,"NaN","Infinity","-Infinity","-0.0",0]'::jsonb
-       AND record -> 'single' = '[1.25,"-0.0",0]'::jsonb AS floats_ok
-FROM iceberg_fdw_read.rows_v2 WHERE id = 1;
- decimal_ok | bigint_ok | binary_ok | date_ok | timestamp_ok | utc_ok | floats_ok 
-------------+-----------+-----------+---------+--------------+--------+-----------
- t          | t         | t         | t       | t            | t      | t
-(1 row)
+RESET extra_float_digits;
+-- Row 1 carries recursive values and structured map keys; row 2 has empty
+-- containers; row 3 has SQL NULLs across every nested and array column.
+SELECT id, record FROM rows_v2 WHERE id IN (2, 3) ORDER BY id;
+ id | record 
+----+--------
+  2 | 
+  3 | 
+(2 rows)
 
--- Empty containers and SQL NULL are distinct.
-SELECT items = '[]'::jsonb AND labels = '{}'::jsonb
-       AND indexed = '[]'::jsonb AND structured = '[]'::jsonb
-       AND numbers = '{}'::integer[] AS empty_ok
-FROM iceberg_fdw_read.rows_v2 WHERE id = 2;
- empty_ok 
-----------
- t
-(1 row)
+SELECT id, items, labels FROM rows_v2 ORDER BY id;
+ id |                            items                            |          labels          
+----+-------------------------------------------------------------+--------------------------
+  1 | [{"n": 1, "tags": ["x", null]}, null, {"n": 2, "tags": []}] | {"a": null, "b": "text"}
+  2 | []                                                          | {}
+  3 |                                                             | 
+(3 rows)
 
-SELECT record IS NULL AND items IS NULL AND labels IS NULL
-       AND indexed IS NULL AND structured IS NULL AND numbers IS NULL AS null_ok
-FROM iceberg_fdw_read.rows_v2 WHERE id = 3;
- null_ok 
----------
- t
-(1 row)
+SELECT id, indexed, structured, numbers FROM rows_v2 ORDER BY id;
+ id |                            indexed                            |               structured                |  numbers   
+----+---------------------------------------------------------------+-----------------------------------------+------------
+  1 | [{"key": 7, "value": ["x", null]}, {"key": 8, "value": null}] | [{"key": {"code": 9}, "value": "nine"}] | {1,NULL,2}
+  2 | []                                                            | []                                      | {}
+  3 |                                                               |                                         | 
+(3 rows)
 
 -- Explicit declarations use JSONB for nested values and native arrays for basic lists.
-CREATE FOREIGN TABLE iceberg_fdw_read.explicit_types (
+CREATE FOREIGN TABLE explicit_types (
     id integer,
     record jsonb,
     items jsonb,
@@ -492,10 +484,8 @@ CREATE FOREIGN TABLE iceberg_fdw_read.explicit_types (
     numbers integer[]
 )
 SERVER iceberg_read_rest
-OPTIONS (
-    table 'fdw_nested.rows_v2'
-);
-SELECT id, numbers FROM iceberg_fdw_read.explicit_types ORDER BY id;
+OPTIONS (table 'fdw_nested.rows_v2');
+SELECT id, numbers FROM explicit_types ORDER BY id;
  id |  numbers   
 ----+------------
   1 | {1,NULL,2}
@@ -503,93 +493,96 @@ SELECT id, numbers FROM iceberg_fdw_read.explicit_types ORDER BY id;
   3 | 
 (3 rows)
 
-CREATE FOREIGN TABLE iceberg_fdw_read.nanos ()
+CREATE FOREIGN TABLE nanos ()
 SERVER iceberg_read_rest
-OPTIONS (
-    table 'fdw_nanos.rows_v3'
-);
+OPTIONS (table 'fdw_nanos.rows_v3');
 -- Top-level timestamps floor to PG microseconds; nested values retain nanoseconds.
-SELECT array_agg((extract(epoch FROM ts) * 1000000)::bigint ORDER BY id)
-           IS NOT DISTINCT FROM ARRAY[-2,-1,-1,-1,0,0,0,1,NULL]::bigint[] AS timestamp_floor,
-       array_agg((extract(epoch FROM tz) * 1000000)::bigint ORDER BY id)
-           IS NOT DISTINCT FROM ARRAY[-2,-1,-1,-1,0,0,0,1,NULL]::bigint[] AS timestamptz_floor
-FROM iceberg_fdw_read.nanos;
- timestamp_floor | timestamptz_floor 
------------------+-------------------
- t               | t
-(1 row)
+SELECT id,
+       (extract(epoch FROM ts) * 1000000)::bigint AS ts_us,
+       (extract(epoch FROM tz) * 1000000)::bigint AS tz_us
+FROM nanos
+ORDER BY id;
+ id | ts_us | tz_us 
+----+-------+-------
+  1 |    -2 |    -2
+  2 |    -1 |    -1
+  3 |    -1 |    -1
+  4 |    -1 |    -1
+  5 |     0 |     0
+  6 |     0 |     0
+  7 |     0 |     0
+  8 |     1 |     1
+  9 |       |      
+(9 rows)
 
-SELECT s.id, detail->>'ts' = expected AS timestamp_ok,
-       detail->>'tz' = expected || '+00:00' AS timestamptz_ok
-FROM iceberg_fdw_read.nanos s
-JOIN (VALUES (4, '1969-12-31T23:59:59.999999999'),
-             (5, '1970-01-01T00:00:00.000000000'),
-             (6, '1970-01-01T00:00:00.000000001')) AS times(id, expected) USING (id)
-ORDER BY s.id;
- id | timestamp_ok | timestamptz_ok 
-----+--------------+----------------
-  4 | t            | t
-  5 | t            | t
-  6 | t            | t
+SELECT id,
+       detail ->> 'ts' AS nested_ts,
+       detail ->> 'tz' AS nested_tz
+FROM nanos
+WHERE id BETWEEN 4 AND 6
+ORDER BY id;
+ id |           nested_ts           |              nested_tz              
+----+-------------------------------+-------------------------------------
+  4 | 1969-12-31T23:59:59.999999999 | 1969-12-31T23:59:59.999999999+00:00
+  5 | 1970-01-01T00:00:00.000000000 | 1970-01-01T00:00:00.000000000+00:00
+  6 | 1970-01-01T00:00:00.000000001 | 1970-01-01T00:00:00.000000001+00:00
 (3 rows)
 
-CREATE FOREIGN TABLE iceberg_fdw_read.batches ()
+--
+-- Multi-batch decoding, ANALYZE, and decode error recovery
+--
+CREATE FOREIGN TABLE batches ()
 SERVER iceberg_read_rest
-OPTIONS (
-    table 'fdw_nested.batches_v2'
-);
--- Every nested output must belong to its own row, including batch transitions.
+OPTIONS (table 'fdw_nested.batches_v2');
+-- Every nested output must belong to its own row across batch transitions.
 SELECT count(*) AS rows,
-       bool_and(value = jsonb_build_object(
-           'id', id, 'values', jsonb_build_array(id, NULL))) AS values_ok
-FROM iceberg_fdw_read.batches;
- rows | values_ok 
-------+-----------
- 4097 | t
+       count(*) FILTER (
+           WHERE value IS DISTINCT FROM jsonb_build_object(
+               'id', id, 'values', jsonb_build_array(id, NULL))
+       ) AS mismatches
+FROM batches;
+ rows | mismatches 
+------+------------
+ 4097 |          0
 (1 row)
 
 -- ANALYZE uses its own row context and materializes the same nested columns.
-ANALYZE iceberg_fdw_read.batches;
-SELECT reltuples::integer AS sampled_rows
-FROM pg_class WHERE oid = 'iceberg_fdw_read.batches'::regclass;
- sampled_rows 
---------------
-         4097
+ANALYZE batches;
+SELECT reltuples FROM pg_class WHERE oid = 'batches'::regclass;
+ reltuples 
+-----------
+      4097
 (1 row)
 
--- Invalid Arrow strings must fail at the statement boundary, then permit another scan.
--- The UPDATE target scan decodes every column and reports the same provider
--- error and SQLSTATE.
-CREATE FOREIGN TABLE iceberg_fdw_read.invalid_string ()
+-- Invalid Arrow strings must fail at the statement boundary, then permit
+-- another scan. The UPDATE target scan decodes every column and reports the
+-- same provider error and SQLSTATE.
+CREATE FOREIGN TABLE invalid_string ()
 SERVER iceberg_read_rest
-OPTIONS (
-    table 'fdw_nested.invalid_string_v2'
-);
-\set VERBOSITY terse
-SELECT value FROM iceberg_fdw_read.invalid_string;
+OPTIONS (table 'fdw_nested.invalid_string_v2');
+SELECT value FROM invalid_string;
 ERROR:  JSONB strings cannot contain a NUL byte
 \echo :LAST_ERROR_SQLSTATE
 22P05
-UPDATE iceberg_fdw_read.invalid_string SET id = id;
+UPDATE invalid_string SET id = id;
 ERROR:  JSONB strings cannot contain a NUL byte
 \echo :LAST_ERROR_SQLSTATE
 22P05
-\set VERBOSITY default
-SELECT count(*) AS rows_after_error
-FROM iceberg_fdw_read.batches
-WHERE value ->> 'id' = id::text;
- rows_after_error 
-------------------
-             4097
-(1 row)
+SELECT id, numbers FROM rows_v2 ORDER BY id;
+ id |  numbers   
+----+------------
+  1 | {1,NULL,2}
+  2 | {}
+  3 | 
+(3 rows)
 
-RESET extra_float_digits;
+--
+-- Cleanup
+--
 RESET max_parallel_workers_per_gather;
 RESET lagodb.query_offload_mode;
-RESET lagodb.customscan_mode;
-SET client_min_messages = warning;
+RESET search_path;
 DROP SCHEMA iceberg_fdw_read CASCADE;
-DROP SCHEMA iceberg_fdw_read_import CASCADE;
 DROP SERVER iceberg_read_rest CASCADE;
 DROP SERVER iceberg_read_fallback CASCADE;
 DROP SERVER iceberg_read_storage_vended CASCADE;
@@ -597,4 +590,4 @@ DROP SERVER iceberg_read_storage_broad CASCADE;
 DROP SERVER iceberg_read_storage_narrow CASCADE;
 DROP SERVER iceberg_read_storage_b CASCADE;
 DROP SERVER iceberg_read_storage_ambiguous CASCADE;
-RESET client_min_messages;
+DROP EXTENSION lagodb_iceberg CASCADE;

@@ -293,8 +293,10 @@ impl IcebergTableMaintenance {
                 })?,
             )?;
         }
-        let manifest_rewrite = if request.mode == TableMaintenanceMode::Full {
-            let properties = table.metadata().table_properties();
+        let properties = table.metadata().table_properties();
+        let manifest_rewrite = if request.mode == TableMaintenanceMode::Full
+            || properties.manifest_merge_enabled()?
+        {
             Some(PreparedManifestRewrite {
                 min_count_to_merge: properties.manifest_min_count_to_merge()?,
                 target_size_bytes: properties.manifest_target_size_bytes()?,
@@ -302,12 +304,15 @@ impl IcebergTableMaintenance {
         } else {
             None
         };
+        let has_more_compaction_work =
+            planning_metrics.selected_groups < planning_metrics.eligible_groups;
         tracker.stage_vacuum(
             request.relation.oid(),
             PreparedVacuum {
                 completion_token,
                 owned_table_root,
                 rewrite,
+                has_more_compaction_work,
                 expiration: PreparedExpiration {
                     as_of_ms: policy.command_time.unix_epoch_ms(),
                 },

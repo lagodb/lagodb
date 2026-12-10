@@ -156,9 +156,10 @@ impl<'a> MaintenanceWorker<'a> {
             IcebergMetadata::finish_maintenance(
                 relid,
                 metadata_location,
-                MaintenanceScheduleUpdate::CompleteIfDueMatches(Some(
-                    candidate.due_at,
-                )),
+                MaintenanceScheduleUpdate::CompleteIfDueMatches {
+                    expected_due: Some(candidate.due_at),
+                    next_due: None,
+                },
             )
             .map_err(PgReportError::from_domain_error)?;
             return Ok(MaintenanceAttempt::Completed);

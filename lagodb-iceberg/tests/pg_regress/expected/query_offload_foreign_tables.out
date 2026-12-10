@@ -844,6 +844,104 @@ WHERE value IS NOT NULL;
              4097
 (1 row)
 
+-- Representative multi-spec foreign partition pruning under query offload.
+-- QueryFilterPlanner::foreign shares Iceberg partition projection with native
+-- FDW (full transform coverage lives in iceberg_fdw_pruning.sql); verify here
+-- that offloaded Table Scans wire DATE ranges and IS NULL to physical pruning
+-- across both specs on the metrics=none fixture.
+\i include/explain_text.sql
+-- Text EXPLAIN helper that preserves plan shape while masking unstable
+-- PostgreSQL and LagoDB metrics across PG15-PG18.
+CREATE FUNCTION pg_temp.explain_text(
+    query text,
+    analyze_plan boolean DEFAULT false,
+    verbose_plan boolean DEFAULT false,
+    costs boolean DEFAULT false,
+    timing boolean DEFAULT false,
+    mask_local_memory boolean DEFAULT false
+) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    ln text;
+BEGIN
+    SET LOCAL jit = off;
+    FOR ln IN
+        EXECUTE format(
+            'EXPLAIN (ANALYZE %s, VERBOSE %s, COSTS %s, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
+            analyze_plan::text, verbose_plan::text, costs::text, timing::text, query)
+    LOOP
+        IF costs THEN
+            ln := regexp_replace(ln, 'cost=\d+\.\d\d\.\.\d+\.\d\d', 'cost=N..N');
+            ln := regexp_replace(ln, 'width=\d+', 'width=N');
+            ln := regexp_replace(ln, '(Estimated Bytes Read): [1-9][0-9]* bytes', '\1: N bytes');
+            ln := regexp_replace(ln, '(Provider Startup Cost): \d+\.\d\d', '\1: N');
+        END IF;
+        IF analyze_plan THEN
+            ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
+                                 'actual rows=N loops=N');
+            ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            IF mask_local_memory THEN
+                ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
+                                     '\1: N');
+            END IF;
+            IF timing THEN
+                ln := regexp_replace(ln, '\d+\.\d+ ms', 'N ms', 'g');
+            END IF;
+        END IF;
+        RETURN NEXT ln;
+    END LOOP;
+END;
+$$;
+CREATE FOREIGN TABLE query_offload_foreign.partitioned ()
+SERVER query_offload_foreign_rest
+OPTIONS (table 'fdw_reads.partition_evolution_v2');
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT count(*), min(id), max(id) FROM query_offload_foreign.partitioned WHERE event_date >= DATE ''2024-01-02'' AND event_date < DATE ''2024-01-04''',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Table Scan on|Data Files (Selected|Pruned):|Pushed Filter:';
+                                         plan_line                                         
+-------------------------------------------------------------------------------------------
+ ->  Table Scan on partitioned
+ Pushed Filter: ((event_date >= '01-02-2024'::date) AND (event_date < '01-04-2024'::date))
+ Data Files Selected: 2
+ Data Files Pruned: 3
+(4 rows)
+
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM query_offload_foreign.partitioned
+WHERE event_date >= DATE '2024-01-02' AND event_date < DATE '2024-01-04';
+ rows | min_id | max_id 
+------+--------+--------
+    2 |      3 |      4
+(1 row)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text(
+    'SELECT count(*), min(id), max(id) FROM query_offload_foreign.partitioned WHERE event_date IS NULL',
+    analyze_plan => true
+) AS ln
+WHERE ln ~ 'Table Scan on|Data Files (Selected|Pruned):|Pushed Filter:';
+              plan_line              
+-------------------------------------
+ ->  Table Scan on partitioned
+ Pushed Filter: (event_date IS NULL)
+ Data Files Selected: 1
+ Data Files Pruned: 4
+(4 rows)
+
+SELECT count(*) AS rows, min(id) AS min_id, max(id) AS max_id
+FROM query_offload_foreign.partitioned
+WHERE event_date IS NULL;
+ rows | min_id | max_id 
+------+--------+--------
+    1 |      6 |      6
+(1 row)
+
+DROP FOREIGN TABLE query_offload_foreign.partitioned;
+DROP FUNCTION pg_temp.explain_text(text, boolean, boolean, boolean, boolean, boolean);
 DROP FUNCTION pg_temp.foreign_analyze(text);
 RESET extra_float_digits;
 DROP TABLE query_offload_foreign_managed;

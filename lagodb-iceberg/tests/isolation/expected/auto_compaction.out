@@ -53,8 +53,9 @@ step s2_wait_maintained:
   BEGIN
     LOOP
       EXIT WHEN (
-        SELECT current_data_objects = 1
-        FROM lagodb.table_maintenance_stats('automatic_compaction_iso.t')
+        SELECT maintenance_due_at IS NULL
+        FROM iceberg.iceberg_metadata
+        WHERE relid = 'automatic_compaction_iso.t'::regclass
       );
       IF clock_timestamp() >= deadline THEN
         RAISE EXCEPTION 'automatic compaction did not compact unlocked relation';

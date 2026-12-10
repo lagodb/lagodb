@@ -8,7 +8,6 @@ use pgrx::pg_sys;
 use super::error::MetadataCatalogError;
 use super::row::{MetadataTupleReader, MetadataTupleUpdate, column};
 use super::{CatalogOp, CatalogResultExt, IcebergMetadata};
-use crate::error::IcebergError;
 use crate::managed::ManagedResult;
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -16,7 +15,46 @@ pub(in crate::managed) enum MaintenanceScheduleUpdate {
     #[default]
     Preserve,
     ScheduleNoLaterThan(pg_sys::TimestampTz),
-    CompleteIfDueMatches(Option<pg_sys::TimestampTz>),
+    CompleteIfDueMatches {
+        expected_due: Option<pg_sys::TimestampTz>,
+        next_due: Option<pg_sys::TimestampTz>,
+    },
+}
+
+impl MaintenanceScheduleUpdate {
+    /// Apply this schedule transition to `replacement` given the catalog row's
+    /// current `maintenance_due_at`. Returns whether the deadline became
+    /// earlier (or newly scheduled from `None`), signaling that the maintenance
+    /// worker should be woken to arm or shorten its timer.
+    pub(super) fn apply(
+        self,
+        current_due: Option<pg_sys::TimestampTz>,
+        replacement: &mut MetadataTupleUpdate,
+    ) -> bool {
+        match self {
+            Self::Preserve => false,
+            Self::ScheduleNoLaterThan(proposed) => {
+                if current_due.is_none_or(|current| proposed < current) {
+                    replacement.set(column::MAINTENANCE_DUE_AT, Some(proposed));
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::CompleteIfDueMatches {
+                expected_due,
+                next_due,
+            } => {
+                if current_due != expected_due || current_due == next_due {
+                    return false;
+                }
+                replacement.set(column::MAINTENANCE_DUE_AT, next_due);
+                next_due.is_some_and(|next| {
+                    current_due.is_none_or(|current| next < current)
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -26,17 +64,27 @@ pub(in crate::managed) struct MaintenanceCompletionToken {
 }
 
 impl MaintenanceCompletionToken {
-    /// Schedule update for a commit rebased on `latest_location`. The due
-    /// deadline is completed only while the catalog still points at the
-    /// metadata this token was issued for.
+    /// Schedule update for a commit rebased on `latest_location`.
+    ///
+    /// While the catalog still points at the metadata this token was issued
+    /// for, replace the completed deadline with `next_due`. If a concurrent
+    /// commit moved the table forward, preserve its deadline unless follow-up
+    /// work needs an earlier wakeup.
     pub(in crate::managed) fn completion_schedule(
         &self,
         latest_location: &str,
+        next_due: Option<pg_sys::TimestampTz>,
     ) -> MaintenanceScheduleUpdate {
         if self.metadata_location == latest_location {
-            MaintenanceScheduleUpdate::CompleteIfDueMatches(self.maintenance_due_at)
+            MaintenanceScheduleUpdate::CompleteIfDueMatches {
+                expected_due: self.maintenance_due_at,
+                next_due,
+            }
         } else {
-            MaintenanceScheduleUpdate::Preserve
+            match next_due {
+                Some(due) => MaintenanceScheduleUpdate::ScheduleNoLaterThan(due),
+                None => MaintenanceScheduleUpdate::Preserve,
+            }
         }
     }
 }
@@ -166,7 +214,7 @@ impl IcebergMetadata {
         relid: pg_sys::Oid,
         expected_location: &str,
         schedule: MaintenanceScheduleUpdate,
-    ) -> ManagedResult<()> {
+    ) -> ManagedResult<bool> {
         let catalog =
             CatalogRelation::open(Self::table_oid()?, pg_sys::RowExclusiveLock as _)
                 .map_catalog_err(CatalogOp::Update)?;
@@ -185,25 +233,8 @@ impl IcebergMetadata {
                     return Err(MetadataCatalogError::Conflict.into());
                 }
                 let mut replacement = MetadataTupleUpdate::new();
-                match schedule {
-                    MaintenanceScheduleUpdate::CompleteIfDueMatches(expected_due) => {
-                        // A newer due value represents work this maintenance plan
-                        // did not authorize itself to complete.
-                        if reader.maintenance_due_at() == expected_due {
-                            replacement.set::<pg_sys::TimestampTz>(
-                                column::MAINTENANCE_DUE_AT,
-                                None,
-                            );
-                        }
-                    }
-                    MaintenanceScheduleUpdate::Preserve => {}
-                    MaintenanceScheduleUpdate::ScheduleNoLaterThan(_) => {
-                        return Err(IcebergError::InvariantViolated(
-                            "maintenance completion cannot schedule new maintenance work",
-                        )
-                        .into());
-                    }
-                }
+                let maintenance_deadline_advanced =
+                    schedule.apply(reader.maintenance_due_at(), &mut replacement);
                 // SAFETY: `catalog` owns both its `TupleDesc` and `old_tuple`.
                 let new_tuple = unsafe {
                     replacement
@@ -213,7 +244,7 @@ impl IcebergMetadata {
                     .catalog_update_optimistic(old_tuple, &new_tuple)
                     .map_catalog_err(CatalogOp::Update)?
                 {
-                    CatalogUpdateResult::Success => Ok(()),
+                    CatalogUpdateResult::Success => Ok(maintenance_deadline_advanced),
                     CatalogUpdateResult::Conflict => {
                         Err(MetadataCatalogError::Conflict.into())
                     }
