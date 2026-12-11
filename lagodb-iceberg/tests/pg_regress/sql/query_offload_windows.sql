@@ -1,0 +1,192 @@
+--
+-- QUERY_OFFLOAD_WINDOWS
+--
+-- Window aggregates, frames, window run conditions, bigint ranking functions
+-- (row_number, rank, dense_rank), and DISTINCT over windows for managed
+-- Iceberg query offload.
+-- PostgreSQL 15 has no zero-cost trivial SubqueryScan optimization, so its
+-- forced DerivedRelationCandidate absorbs the outer Sort/Projection on two
+-- derived windowed subqueries; _1.out is the PostgreSQL 15 variant. Known
+-- trade-off: pg_regress accepts any variant on any PG major version rather
+-- than gating by server_version_num, intentionally accepted here to keep plain
+-- EXPLAIN plan trees readable while confining PG 15 diffs to those two queries.
+--
+-- Scope vs. sibling regression suites:
+--   * query_offload_windows.sql covers window functions, frames, run
+--     conditions, and DISTINCT-over-window on managed Iceberg tables.
+--   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING and derived
+--     grouped subqueries.
+--   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
+--   * query_offload_ctes.sql covers CTEs, InitPlans, and mark joins.
+--
+
+DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
+CREATE EXTENSION lagodb_iceberg;
+CREATE SCHEMA query_offload_windows;
+SET search_path = query_offload_windows, public;
+
+CREATE TABLE inventory (
+    item_id integer,
+    warehouse text COLLATE "C",
+    stock_date date,
+    quantity integer
+) USING iceberg;
+
+INSERT INTO inventory VALUES
+    (1, 'east', DATE '2000-02-15', 10),
+    (1, 'east', DATE '2000-03-20', 20),
+    (2, 'east', DATE '2000-02-15', 10),
+    (2, 'east', DATE '2000-03-20', 12),
+    (1, 'west', DATE '2000-02-20', 8),
+    (1, 'west', DATE '2000-03-15', 8),
+    (2, 'west', DATE '2000-03-01', 0),
+    (2, 'west', DATE '2000-03-25', 5),
+    (3, 'east', DATE '2000-02-11', NULL);
+
+SET lagodb.query_offload_mode = 'force';
+
+-- ============================================================================
+-- Window run conditions over ranked grouped subqueries.
+-- ============================================================================
+
+-- PostgreSQL turns `rk <= 1` into the window's run condition and removes it
+-- above the subquery.
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk <= 1
+ORDER BY warehouse, item_id;
+
+SELECT *
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk <= 1
+ORDER BY warehouse, item_id;
+
+-- An equality on the rank stays above the subquery as well as becoming its
+-- run condition, and reads the rank the outer query does not select.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk = 1
+ORDER BY warehouse, item_id;
+
+SELECT warehouse, item_id
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk = 1
+ORDER BY warehouse, item_id;
+
+-- ============================================================================
+-- Top-level, ungrouped-subquery, and non-run-condition window queries.
+-- ============================================================================
+
+-- Window aggregates over grouped rows at the top level: a partition total
+-- of each group's sum and a row number over all groups.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS total,
+       sum(sum(quantity)) OVER (PARTITION BY warehouse) AS warehouse_total,
+       row_number() OVER (ORDER BY warehouse, item_id) AS position
+FROM inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, item_id;
+
+SELECT warehouse, item_id, sum(quantity) AS total,
+       sum(sum(quantity)) OVER (PARTITION BY warehouse) AS warehouse_total,
+       row_number() OVER (ORDER BY warehouse, item_id) AS position
+FROM inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, item_id;
+
+-- Windows over the rows of an ungrouped subquery: a running sum, a
+-- partition count and maximum, and a dense rank without partitions.
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT item_id, stock_date, quantity,
+           sum(quantity) OVER (PARTITION BY item_id ORDER BY stock_date
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+               AS running,
+           count(*) OVER (PARTITION BY item_id) AS n,
+           max(quantity) OVER (PARTITION BY item_id) AS top,
+           dense_rank() OVER (ORDER BY item_id) AS item_rank
+    FROM inventory
+    WHERE warehouse = 'east'
+) AS w
+ORDER BY item_id, stock_date;
+
+SELECT *
+FROM (
+    SELECT item_id, stock_date, quantity,
+           sum(quantity) OVER (PARTITION BY item_id ORDER BY stock_date
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+               AS running,
+           count(*) OVER (PARTITION BY item_id) AS n,
+           max(quantity) OVER (PARTITION BY item_id) AS top,
+           dense_rank() OVER (ORDER BY item_id) AS item_rank
+    FROM inventory
+    WHERE warehouse = 'east'
+) AS w
+ORDER BY item_id, stock_date;
+
+-- A window over a subquery read with a qual on a window output that is no
+-- run condition: it stays on the subquery relation.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, share
+FROM (
+    SELECT warehouse, item_id,
+           sum(quantity) AS total,
+           sum(sum(quantity)) OVER (PARTITION BY warehouse) AS share
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS s
+WHERE total * 2 > share
+ORDER BY warehouse, item_id;
+
+SELECT warehouse, item_id, share
+FROM (
+    SELECT warehouse, item_id,
+           sum(quantity) AS total,
+           sum(sum(quantity)) OVER (PARTITION BY warehouse) AS share
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS s
+WHERE total * 2 > share
+ORDER BY warehouse, item_id;
+
+-- DISTINCT over a window: one row per warehouse total.
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
+FROM inventory
+ORDER BY warehouse;
+
+SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
+FROM inventory
+ORDER BY warehouse;
+
+-- ============================================================================
+-- Cleanup
+-- ============================================================================
+
+RESET lagodb.query_offload_mode;
+RESET search_path;
+DROP SCHEMA query_offload_windows CASCADE;
+DROP EXTENSION lagodb_iceberg CASCADE;

@@ -1,5 +1,6 @@
 -- Text EXPLAIN helper that preserves plan shape while masking unstable
--- PostgreSQL and LagoDB metrics across PG15-PG18.
+-- PostgreSQL and LagoDB metrics and pure PG15-PG18 EXPLAIN wording
+-- differences (InitPlan returns/$N references and PG18 named WindowAgg lines).
 CREATE FUNCTION pg_temp.explain_text(
     query text,
     analyze_plan boolean DEFAULT false,
@@ -10,7 +11,14 @@ CREATE FUNCTION pg_temp.explain_text(
 ) RETURNS SETOF text
 LANGUAGE plpgsql AS $$
 DECLARE
+    lines text[] := ARRAY[]::text[];
     ln text;
+    m text[];
+    initplan_vars text[] := ARRAY[]::text[];
+    initplan_refs text[] := ARRAY[]::text[];
+    offload_indent int := NULL;
+    indent int;
+    i int;
 BEGIN
     SET LOCAL jit = off;
     FOR ln IN
@@ -18,6 +26,39 @@ BEGIN
             'EXPLAIN (ANALYZE %s, VERBOSE %s, COSTS %s, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
             analyze_plan::text, verbose_plan::text, costs::text, timing::text, query)
     LOOP
+        lines := array_append(lines, ln);
+        m := regexp_match(ln, 'InitPlan (\d+) \(returns (\$[0-9]+)\)');
+        IF m IS NOT NULL THEN
+            initplan_vars := array_append(initplan_vars, m[2]);
+            initplan_refs := array_append(initplan_refs, format('(InitPlan %s).col1', m[1]));
+        END IF;
+    END LOOP;
+
+    FOREACH ln IN ARRAY lines LOOP
+        IF ln ~ '^\s*Window: w\d+ AS \(' THEN
+            CONTINUE;
+        END IF;
+        ln := regexp_replace(ln, '\mOVER w\d+\M', 'OVER (?)', 'g');
+        ln := regexp_replace(ln, '(InitPlan \d+) \(returns [^)]+\)', '\1');
+
+        indent := length(ln) - length(ltrim(ln, ' '));
+        IF ln ~ '^\s*(->  )?Custom Scan \(LagoDB Query Offload\)' THEN
+            offload_indent := indent;
+        ELSIF offload_indent IS NOT NULL
+          AND (indent <= offload_indent OR ln ~ '^\s*(InitPlan|SubPlan|CTE) ') THEN
+            offload_indent := NULL;
+        END IF;
+
+        IF offload_indent IS NULL AND array_length(initplan_vars, 1) IS NOT NULL THEN
+            FOR i IN 1..array_length(initplan_vars, 1) LOOP
+                ln := regexp_replace(
+                    ln,
+                    '\' || initplan_vars[i] || '(?![0-9])',
+                    initplan_refs[i],
+                    'g');
+            END LOOP;
+        END IF;
+
         IF costs THEN
             ln := regexp_replace(ln, 'cost=\d+\.\d\d\.\.\d+\.\d\d', 'cost=N..N');
             ln := regexp_replace(ln, 'width=\d+', 'width=N');
@@ -28,7 +69,7 @@ BEGIN
             ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
                                  'actual rows=N loops=N');
             ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
-            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): [1-9][0-9]*', '\1: N');
             IF mask_local_memory THEN
                 ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
                                      '\1: N');

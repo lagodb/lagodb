@@ -1,0 +1,629 @@
+--
+-- QUERY_OFFLOAD_GROUPING_SETS
+--
+-- GROUPING SETS / ROLLUP / GROUPING(...) bitmasks, derived grouped subqueries,
+-- keyless joins with NUMERIC rounding and ASCII upper/lower under C collation,
+-- and DISTINCT composed with grouping for managed Iceberg query offload.
+-- PostgreSQL 15 has no zero-cost trivial SubqueryScan optimization, so its
+-- forced DerivedRelationCandidate absorbs the outer Sort/Limit on the single
+-- grouped subquery; _1.out is the PostgreSQL 15 output.
+--
+-- Scope vs. sibling regression suites:
+--   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, derived grouped
+--     subqueries, and DISTINCT-over-grouping on managed Iceberg tables.
+--   * query_offload_windows.sql covers window aggregates, frames, and run
+--     conditions.
+--   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
+--   * query_offload_ctes.sql covers CTEs, InitPlan handoff, mark joins, and
+--     parallel CTE pre-stages.
+--
+DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
+CREATE EXTENSION lagodb_iceberg;
+CREATE SCHEMA query_offload_grouping_sets;
+SET search_path = query_offload_grouping_sets, public;
+\i include/explain_text.sql
+-- Text EXPLAIN helper that preserves plan shape while masking unstable
+-- PostgreSQL and LagoDB metrics and pure PG15-PG18 EXPLAIN wording
+-- differences (InitPlan returns/$N references and PG18 named WindowAgg lines).
+CREATE FUNCTION pg_temp.explain_text(
+    query text,
+    analyze_plan boolean DEFAULT false,
+    verbose_plan boolean DEFAULT false,
+    costs boolean DEFAULT false,
+    timing boolean DEFAULT false,
+    mask_local_memory boolean DEFAULT false
+) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    lines text[] := ARRAY[]::text[];
+    ln text;
+    m text[];
+    initplan_vars text[] := ARRAY[]::text[];
+    initplan_refs text[] := ARRAY[]::text[];
+    offload_indent int := NULL;
+    indent int;
+    i int;
+BEGIN
+    SET LOCAL jit = off;
+    FOR ln IN
+        EXECUTE format(
+            'EXPLAIN (ANALYZE %s, VERBOSE %s, COSTS %s, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
+            analyze_plan::text, verbose_plan::text, costs::text, timing::text, query)
+    LOOP
+        lines := array_append(lines, ln);
+        m := regexp_match(ln, 'InitPlan (\d+) \(returns (\$[0-9]+)\)');
+        IF m IS NOT NULL THEN
+            initplan_vars := array_append(initplan_vars, m[2]);
+            initplan_refs := array_append(initplan_refs, format('(InitPlan %s).col1', m[1]));
+        END IF;
+    END LOOP;
+
+    FOREACH ln IN ARRAY lines LOOP
+        IF ln ~ '^\s*Window: w\d+ AS \(' THEN
+            CONTINUE;
+        END IF;
+        ln := regexp_replace(ln, '\mOVER w\d+\M', 'OVER (?)', 'g');
+        ln := regexp_replace(ln, '(InitPlan \d+) \(returns [^)]+\)', '\1');
+
+        indent := length(ln) - length(ltrim(ln, ' '));
+        IF ln ~ '^\s*(->  )?Custom Scan \(LagoDB Query Offload\)' THEN
+            offload_indent := indent;
+        ELSIF offload_indent IS NOT NULL
+          AND (indent <= offload_indent OR ln ~ '^\s*(InitPlan|SubPlan|CTE) ') THEN
+            offload_indent := NULL;
+        END IF;
+
+        IF offload_indent IS NULL AND array_length(initplan_vars, 1) IS NOT NULL THEN
+            FOR i IN 1..array_length(initplan_vars, 1) LOOP
+                ln := regexp_replace(
+                    ln,
+                    '\' || initplan_vars[i] || '(?![0-9])',
+                    initplan_refs[i],
+                    'g');
+            END LOOP;
+        END IF;
+
+        IF costs THEN
+            ln := regexp_replace(ln, 'cost=\d+\.\d\d\.\.\d+\.\d\d', 'cost=N..N');
+            ln := regexp_replace(ln, 'width=\d+', 'width=N');
+            ln := regexp_replace(ln, '(Estimated Bytes Read): [1-9][0-9]* bytes', '\1: N bytes');
+            ln := regexp_replace(ln, '(Provider Startup Cost): \d+\.\d\d', '\1: N');
+        END IF;
+        IF analyze_plan THEN
+            ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
+                                 'actual rows=N loops=N');
+            ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            IF mask_local_memory THEN
+                ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
+                                     '\1: N');
+            END IF;
+            IF timing THEN
+                ln := regexp_replace(ln, '\d+\.\d+ ms', 'N ms', 'g');
+            END IF;
+        END IF;
+        RETURN NEXT ln;
+    END LOOP;
+END;
+$$;
+CREATE TABLE item (
+    item_id integer,
+    price numeric(7, 2)
+) USING iceberg;
+CREATE TABLE inventory (
+    item_id integer,
+    warehouse text COLLATE "C",
+    stock_date date,
+    quantity integer
+) USING iceberg;
+INSERT INTO item VALUES
+    (1, 10.00),
+    (2, 20.00),
+    (3, 30.00),
+    (4, 40.00);
+INSERT INTO inventory VALUES
+    (1, 'east', DATE '2000-02-15', 10),
+    (1, 'east', DATE '2000-03-20', 20),
+    (2, 'east', DATE '2000-02-15', 10),
+    (2, 'east', DATE '2000-03-20', 12),
+    (1, 'west', DATE '2000-02-20', 8),
+    (1, 'west', DATE '2000-03-15', 8),
+    (2, 'west', DATE '2000-03-01', 0),
+    (2, 'west', DATE '2000-03-25', 5),
+    (3, 'east', DATE '2000-02-11', NULL);
+SET lagodb.query_offload_mode = 'force';
+-- ============================================================================
+-- Derived grouped subqueries, keyless cross joins, and text/date expressions.
+-- ============================================================================
+-- A query reading one grouped subquery: PostgreSQL pushes the outer WHERE
+-- into the subquery's HAVING, and nothing joins or groups above it.
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT warehouse, item_id,
+           sum(CASE WHEN stock_date < DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS before_qty,
+           sum(CASE WHEN stock_date >= DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS after_qty
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS x
+WHERE CASE WHEN before_qty > 0 THEN (after_qty * 1.000) / before_qty
+           ELSE NULL END BETWEEN 2.000 / 3.000 AND 3.000 / 2.000
+ORDER BY warehouse, item_id
+LIMIT 100;
+                                                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                                                           
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   PostgreSQL Expression Fallbacks: 1
+   ->  Limit
+         ->  Sort
+               Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+               ->  Filter
+                     Filter: (PostgreSQL expression AND (CASE WHEN (SUM(CASE WHEN (stock_date < runtime value) THEN quantity ELSE runtime value END) > runtime value) THEN (((SUM(CASE WHEN (stock_date >= runtime value) THEN quantity ELSE runtime value END))::decimal(19, 0) * runtime value::decimal(4, 3)) / (SUM(CASE WHEN (stock_date < runtime value) THEN quantity ELSE runtime value END))::decimal(19, 0)) ELSE runtime value::decimal(1, 0) END <= runtime value::decimal(28, 7)))
+                     ->  Aggregate
+                           Group Key: warehouse, item_id
+                           Aggregates: SUM(CASE WHEN (stock_date < runtime value) THEN quantity ELSE runtime value END), SUM(CASE WHEN (stock_date >= runtime value) THEN quantity ELSE runtime value END)
+                           ->  Table Scan on inventory
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT *
+FROM (
+    SELECT warehouse, item_id,
+           sum(CASE WHEN stock_date < DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS before_qty,
+           sum(CASE WHEN stock_date >= DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS after_qty
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS x
+WHERE CASE WHEN before_qty > 0 THEN (after_qty * 1.000) / before_qty
+           ELSE NULL END BETWEEN 2.000 / 3.000 AND 3.000 / 2.000
+ORDER BY warehouse, item_id
+LIMIT 100;
+ warehouse | item_id | before_qty | after_qty 
+-----------+---------+------------+-----------
+ east      |       2 |         10 |        12
+ west      |       1 |          8 |         8
+(2 rows)
+
+-- A grouped subquery's computed column is evaluated at the subquery's exit,
+-- below the outer join: item 4 has no inventory and reads NULL, not the 0
+-- that COALESCE gives item 3, whose quantities are all NULL.
+EXPLAIN (COSTS OFF)
+SELECT i.item_id, s.top
+FROM item AS i
+LEFT JOIN (
+    SELECT item_id, coalesce(max(quantity), 0) AS top
+    FROM inventory
+    GROUP BY item_id
+) AS s ON s.item_id = i.item_id
+ORDER BY i.item_id;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: i.item_id ASC NULLS LAST
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Left
+                     Hash Cond: i.item_id = inventory.item_id
+                     ->  Table Scan on item i
+                           Access Method: iceberg
+                     ->  Projection
+                           ->  Aggregate
+                                 Group Key: inventory.item_id
+                                 Aggregates: MAX(inventory.quantity)
+                                 ->  Table Scan on inventory
+                                       Access Method: iceberg
+(16 rows)
+
+SELECT i.item_id, s.top
+FROM item AS i
+LEFT JOIN (
+    SELECT item_id, coalesce(max(quantity), 0) AS top
+    FROM inventory
+    GROUP BY item_id
+) AS s ON s.item_id = i.item_id
+ORDER BY i.item_id;
+ item_id | top 
+---------+-----
+       1 |  20
+       2 |  12
+       3 |   0
+       4 |    
+(4 rows)
+
+-- Keyless joins, NUMERIC rounding and casts, and text functions: the cross
+-- join keeps every pair, round and the numeric typmod cast round half away
+-- from zero, upper/lower map ASCII letters under a C collation, and
+-- substring counts characters from 1.
+EXPLAIN (COSTS OFF)
+SELECT i.item_id, v.warehouse,
+       round(i.price * 1.15, 1) AS rounded,
+       (i.price / 3)::numeric(9, 3) AS typed,
+       abs(i.price - 25.00) AS distance,
+       round(i.price)::integer AS whole,
+       concat(upper(v.warehouse), '/', lower(upper(v.warehouse))) AS label,
+       substring(v.warehouse, 1, 2) AS prefix
+FROM item AS i
+CROSS JOIN inventory AS v
+WHERE v.stock_date = DATE '2000-02-15' AND v.item_id = 1
+ORDER BY i.item_id, v.warehouse;
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: i.item_id, v.warehouse COLLATE "C"
+   ->  Result
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Nested Loop
+                           Join Type: Inner
+                           ->  Table Scan on item i
+                                 Access Method: iceberg
+                           ->  Table Scan on inventory v
+                                 Access Method: iceberg
+                                 Filter: (stock_date = '02-15-2000'::date) AND (item_id = 1)
+                                 Pushed Filter: ((stock_date = '02-15-2000'::date) AND (item_id = 1))
+(14 rows)
+
+SELECT i.item_id, v.warehouse,
+       round(i.price * 1.15, 1) AS rounded,
+       (i.price / 3)::numeric(9, 3) AS typed,
+       abs(i.price - 25.00) AS distance,
+       round(i.price)::integer AS whole,
+       concat(upper(v.warehouse), '/', lower(upper(v.warehouse))) AS label,
+       substring(v.warehouse, 1, 2) AS prefix
+FROM item AS i
+CROSS JOIN inventory AS v
+WHERE v.stock_date = DATE '2000-02-15' AND v.item_id = 1
+ORDER BY i.item_id, v.warehouse;
+ item_id | warehouse | rounded | typed  | distance | whole |   label   | prefix 
+---------+-----------+---------+--------+----------+-------+-----------+--------
+       1 | east      |    11.5 |  3.333 |    15.00 |    10 | EAST/east | ea
+       2 | east      |    23.0 |  6.667 |     5.00 |    20 | EAST/east | ea
+       3 | east      |    34.5 | 10.000 |     5.00 |    30 | EAST/east | ea
+       4 | east      |    46.0 | 13.333 |    15.00 |    40 | EAST/east | ea
+(4 rows)
+
+-- A join filter comparing one relation's date with another's date plus a
+-- number of days: only the first east stock of items 1 and 2 has a west
+-- stock more than 20 days later.
+EXPLAIN (COSTS OFF)
+SELECT e.item_id, e.stock_date AS east_date, w.stock_date AS west_date
+FROM inventory AS e
+JOIN inventory AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+  AND w.stock_date > e.stock_date + 20
+ORDER BY 1, 2, 3;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Sort
+   Sort Key: e.item_id, e.stock_date, w.stock_date
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: e.item_id = w.item_id
+                     Join Filter: (w.stock_date > (e.stock_date + runtime value))
+                     ->  Table Scan on inventory e
+                           Access Method: iceberg
+                           Filter: (warehouse = 'east'::text)
+                           Pushed Filter: (warehouse = 'east'::text)
+                     ->  Table Scan on inventory w
+                           Access Method: iceberg
+                           Filter: (warehouse = 'west'::text)
+                           Pushed Filter: (warehouse = 'west'::text)
+(17 rows)
+
+SELECT e.item_id, e.stock_date AS east_date, w.stock_date AS west_date
+FROM inventory AS e
+JOIN inventory AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+  AND w.stock_date > e.stock_date + 20
+ORDER BY 1, 2, 3;
+ item_id | east_date  | west_date  
+---------+------------+------------
+       1 | 02-15-2000 | 03-15-2000
+       2 | 02-15-2000 | 03-25-2000
+(2 rows)
+
+-- text || text as grouping keys: a NULL operand gives NULL, as the CASE
+-- without ELSE does for the rows of quantity 9 or less.
+EXPLAIN (COSTS OFF)
+SELECT i.warehouse || '/' || i.item_id::text AS place,
+       i.warehouse || CASE WHEN i.quantity > 9 THEN ':high' END AS level,
+       count(*) AS n
+FROM inventory AS i
+WHERE i.stock_date < DATE '2000-03-01'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+                                                                                               QUERY PLAN                                                                                               
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   PostgreSQL Expression Fallbacks: 1
+   ->  Sort
+         Sort Key: ((warehouse || runtime value) || PostgreSQL expression) ASC NULLS LAST, (warehouse || CASE WHEN (quantity > runtime value) THEN runtime value ELSE runtime value END) ASC NULLS LAST
+         ->  Aggregate
+               Group Key: ((warehouse || runtime value) || PostgreSQL expression), (warehouse || CASE WHEN (quantity > runtime value) THEN runtime value ELSE runtime value END)
+               Aggregates: COUNT(*)
+               ->  Table Scan on inventory i
+                     Access Method: iceberg
+                     Filter: (stock_date < '03-01-2000'::date)
+                     Pushed Filter: (stock_date < '03-01-2000'::date)
+(12 rows)
+
+SELECT i.warehouse || '/' || i.item_id::text AS place,
+       i.warehouse || CASE WHEN i.quantity > 9 THEN ':high' END AS level,
+       count(*) AS n
+FROM inventory AS i
+WHERE i.stock_date < DATE '2000-03-01'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+ place  |   level   | n 
+--------+-----------+---
+ east/1 | east:high | 1
+ east/2 | east:high | 1
+ east/3 |           | 1
+ west/1 |           | 1
+(4 rows)
+
+-- ============================================================================
+-- ROLLUP, GROUPING bitmasks, HAVING, and WindowAgg over ROLLUP.
+-- ============================================================================
+-- ROLLUP with GROUPING: each grouping set's rows, the keys outside the set
+-- NULL, and GROUPING's bit set for each argument the set lacks.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level,
+       GROUPING(item_id) AS item_level
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level, warehouse, item_id;
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: GROUPING(warehouse, item_id) ASC NULLS LAST, warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Aggregate
+               Grouping Sets: (), (warehouse), (warehouse, item_id)
+               Aggregates: SUM(quantity)
+               ->  Table Scan on inventory
+                     Access Method: iceberg
+(9 rows)
+
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level,
+       GROUPING(item_id) AS item_level
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level, warehouse, item_id;
+ warehouse | item_id | quantity | level | item_level 
+-----------+---------+----------+-------+------------
+ east      |       1 |       30 |     0 |          0
+ east      |       2 |       22 |     0 |          0
+ east      |       3 |          |     0 |          0
+ west      |       1 |       16 |     0 |          0
+ west      |       2 |        5 |     0 |          0
+ east      |         |       52 |     1 |          1
+ west      |         |       21 |     1 |          1
+           |         |       73 |     3 |          1
+(8 rows)
+
+-- A ROLLUP in a subquery in FROM, read with a value computed over GROUPING.
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT CASE WHEN GROUPING(warehouse) = 0 THEN warehouse END AS place,
+           count(*) AS n,
+           max(quantity) AS top
+    FROM inventory
+    GROUP BY ROLLUP (warehouse)
+) AS r
+ORDER BY place;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: r.place COLLATE "C"
+   ->  Subquery Scan on r
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Aggregate
+                           Grouping Sets: (), (warehouse)
+                           Aggregates: COUNT(*), MAX(quantity)
+                           ->  Table Scan on inventory
+                                 Access Method: iceberg
+(11 rows)
+
+SELECT *
+FROM (
+    SELECT CASE WHEN GROUPING(warehouse) = 0 THEN warehouse END AS place,
+           count(*) AS n,
+           max(quantity) AS top
+    FROM inventory
+    GROUP BY ROLLUP (warehouse)
+) AS r
+ORDER BY place;
+ place | n | top 
+-------+---+-----
+ east  | 5 |  20
+ west  | 4 |   8
+       | 9 |  20
+(3 rows)
+
+-- HAVING above ROLLUP reads the keys each grouping set nulls: the grand
+-- total passes by its NULL warehouse, the item groups by their sum.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS quantity
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+HAVING warehouse IS NULL OR sum(quantity) > 15
+ORDER BY warehouse, item_id;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Filter
+               Filter: (((warehouse IS NULL) OR (SUM(quantity) > runtime value)))
+               ->  Aggregate
+                     Grouping Sets: (), (warehouse), (warehouse, item_id)
+                     Aggregates: SUM(quantity)
+                     ->  Table Scan on inventory
+                           Access Method: iceberg
+(11 rows)
+
+SELECT warehouse, item_id, sum(quantity) AS quantity
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+HAVING warehouse IS NULL OR sum(quantity) > 15
+ORDER BY warehouse, item_id;
+ warehouse | item_id | quantity 
+-----------+---------+----------
+ east      |       1 |       30
+ east      |       2 |       22
+ east      |         |       52
+ west      |       1 |       16
+ west      |         |       21
+           |         |       73
+(6 rows)
+
+-- A window over ROLLUP partitioned by the grouping level and by a key each
+-- grouping set nulls: each level ranks its own rows, the NULL sum of item 3
+-- first. Uses explain_text to normalize PG18's named WindowAgg wording.
+SELECT pg_temp.explain_text($$
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse) + GROUPING(item_id) AS level,
+       rank() OVER (PARTITION BY GROUPING(warehouse) + GROUPING(item_id),
+                    CASE WHEN GROUPING(item_id) = 0 THEN warehouse END
+                    ORDER BY sum(quantity) DESC) AS rk
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level DESC, warehouse, rk, item_id
+$$);
+                                                                                    explain_text                                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: (((GROUPING(warehouse)) + (GROUPING(item_id)))) DESC, warehouse COLLATE "C", (rank() OVER (?)), item_id
+   ->  WindowAgg
+         ->  Sort
+               Sort Key: (((GROUPING(warehouse)) + (GROUPING(item_id)))), (CASE WHEN ((GROUPING(item_id)) = 0) THEN warehouse ELSE NULL::text END) COLLATE "C", (sum(quantity)) DESC
+               ->  Custom Scan (LagoDB Query Offload)
+                     Engine: DataFusion
+                     ->  Aggregate
+                           Grouping Sets: (), (warehouse), (warehouse, item_id)
+                           Aggregates: SUM(quantity)
+                           ->  Table Scan on inventory
+                                 Access Method: iceberg
+(12 rows)
+
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse) + GROUPING(item_id) AS level,
+       rank() OVER (PARTITION BY GROUPING(warehouse) + GROUPING(item_id),
+                    CASE WHEN GROUPING(item_id) = 0 THEN warehouse END
+                    ORDER BY sum(quantity) DESC) AS rk
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level DESC, warehouse, rk, item_id;
+ warehouse | item_id | quantity | level | rk 
+-----------+---------+----------+-------+----
+           |         |       73 |     2 |  1
+ east      |         |       52 |     1 |  1
+ west      |         |       21 |     1 |  2
+ east      |       3 |          |     0 |  1
+ east      |       1 |       30 |     0 |  2
+ east      |       2 |       22 |     0 |  3
+ west      |       1 |       16 |     0 |  1
+ west      |       2 |        5 |     0 |  2
+(8 rows)
+
+-- ============================================================================
+-- DISTINCT composed with grouping and nested DISTINCT in FROM.
+-- ============================================================================
+-- DISTINCT over grouped rows: the warehouses by their distinct per-item counts.
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT warehouse, count(*) AS stocked
+FROM inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, stocked;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: warehouse COLLATE "C", (count(*))
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Aggregate
+                           Group Key: warehouse, item_id
+                           Aggregates: COUNT(*)
+                           ->  Table Scan on inventory
+                                 Access Method: iceberg
+(11 rows)
+
+SELECT DISTINCT warehouse, count(*) AS stocked
+FROM inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, stocked;
+ warehouse | stocked 
+-----------+---------
+ east      |       1
+ east      |       2
+ west      |       2
+(3 rows)
+
+-- Nested DISTINCT in FROM: the distinct warehouses of the distinct
+-- warehouse-item pairs.
+EXPLAIN (COSTS OFF)
+SELECT d.warehouse, count(*) AS pairs
+FROM (SELECT DISTINCT p.warehouse, p.item_id
+      FROM (SELECT DISTINCT warehouse, item_id, stock_date
+            FROM inventory) AS p) AS d
+GROUP BY d.warehouse
+ORDER BY d.warehouse;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST
+         ->  Aggregate
+               Group Key: warehouse
+               Aggregates: COUNT(*)
+               ->  Aggregate
+                     Group Key: warehouse, item_id
+                     ->  Aggregate
+                           Group Key: warehouse, item_id, stock_date
+                           ->  Table Scan on inventory
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT d.warehouse, count(*) AS pairs
+FROM (SELECT DISTINCT p.warehouse, p.item_id
+      FROM (SELECT DISTINCT warehouse, item_id, stock_date
+            FROM inventory) AS p) AS d
+GROUP BY d.warehouse
+ORDER BY d.warehouse;
+ warehouse | pairs 
+-----------+-------
+ east      |     3
+ west      |     2
+(2 rows)
+
+-- ============================================================================
+-- Cleanup
+-- ============================================================================
+RESET lagodb.query_offload_mode;
+RESET search_path;
+DROP FUNCTION pg_temp.explain_text(text, boolean, boolean, boolean, boolean, boolean);
+DROP SCHEMA query_offload_grouping_sets CASCADE;
+DROP EXTENSION lagodb_iceberg CASCADE;

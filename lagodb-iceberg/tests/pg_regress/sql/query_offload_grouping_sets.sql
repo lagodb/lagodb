@@ -1,0 +1,308 @@
+--
+-- QUERY_OFFLOAD_GROUPING_SETS
+--
+-- GROUPING SETS / ROLLUP / GROUPING(...) bitmasks, derived grouped subqueries,
+-- keyless joins with NUMERIC rounding and ASCII upper/lower under C collation,
+-- and DISTINCT composed with grouping for managed Iceberg query offload.
+-- PostgreSQL 15 has no zero-cost trivial SubqueryScan optimization, so its
+-- forced DerivedRelationCandidate absorbs the outer Sort/Limit on the single
+-- grouped subquery; _1.out is the PostgreSQL 15 variant. Known trade-off:
+-- pg_regress accepts any variant on any PG major version rather than gating
+-- by server_version_num, intentionally accepted here to keep plain EXPLAIN
+-- plan trees readable while confining PG 15 absorption diffs to that one query.
+--
+-- Scope vs. sibling regression suites:
+--   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, derived grouped
+--     subqueries, and DISTINCT-over-grouping on managed Iceberg tables.
+--   * query_offload_windows.sql covers window aggregates, frames, and run
+--     conditions.
+--   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
+--   * query_offload_ctes.sql covers CTEs, InitPlan handoff, mark joins, and
+--     parallel CTE pre-stages.
+--
+
+DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
+CREATE EXTENSION lagodb_iceberg;
+CREATE SCHEMA query_offload_grouping_sets;
+SET search_path = query_offload_grouping_sets, public;
+\i include/explain_text.sql
+
+CREATE TABLE item (
+    item_id integer,
+    price numeric(7, 2)
+) USING iceberg;
+
+CREATE TABLE inventory (
+    item_id integer,
+    warehouse text COLLATE "C",
+    stock_date date,
+    quantity integer
+) USING iceberg;
+
+INSERT INTO item VALUES
+    (1, 10.00),
+    (2, 20.00),
+    (3, 30.00),
+    (4, 40.00);
+
+INSERT INTO inventory VALUES
+    (1, 'east', DATE '2000-02-15', 10),
+    (1, 'east', DATE '2000-03-20', 20),
+    (2, 'east', DATE '2000-02-15', 10),
+    (2, 'east', DATE '2000-03-20', 12),
+    (1, 'west', DATE '2000-02-20', 8),
+    (1, 'west', DATE '2000-03-15', 8),
+    (2, 'west', DATE '2000-03-01', 0),
+    (2, 'west', DATE '2000-03-25', 5),
+    (3, 'east', DATE '2000-02-11', NULL);
+
+SET lagodb.query_offload_mode = 'force';
+
+-- ============================================================================
+-- Derived grouped subqueries, keyless cross joins, and text/date expressions.
+-- ============================================================================
+
+-- A query reading one grouped subquery: PostgreSQL pushes the outer WHERE
+-- into the subquery's HAVING, and nothing joins or groups above it.
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT warehouse, item_id,
+           sum(CASE WHEN stock_date < DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS before_qty,
+           sum(CASE WHEN stock_date >= DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS after_qty
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS x
+WHERE CASE WHEN before_qty > 0 THEN (after_qty * 1.000) / before_qty
+           ELSE NULL END BETWEEN 2.000 / 3.000 AND 3.000 / 2.000
+ORDER BY warehouse, item_id
+LIMIT 100;
+
+SELECT *
+FROM (
+    SELECT warehouse, item_id,
+           sum(CASE WHEN stock_date < DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS before_qty,
+           sum(CASE WHEN stock_date >= DATE '2000-03-11'
+                    THEN quantity ELSE 0 END) AS after_qty
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS x
+WHERE CASE WHEN before_qty > 0 THEN (after_qty * 1.000) / before_qty
+           ELSE NULL END BETWEEN 2.000 / 3.000 AND 3.000 / 2.000
+ORDER BY warehouse, item_id
+LIMIT 100;
+
+-- A grouped subquery's computed column is evaluated at the subquery's exit,
+-- below the outer join: item 4 has no inventory and reads NULL, not the 0
+-- that COALESCE gives item 3, whose quantities are all NULL.
+EXPLAIN (COSTS OFF)
+SELECT i.item_id, s.top
+FROM item AS i
+LEFT JOIN (
+    SELECT item_id, coalesce(max(quantity), 0) AS top
+    FROM inventory
+    GROUP BY item_id
+) AS s ON s.item_id = i.item_id
+ORDER BY i.item_id;
+
+SELECT i.item_id, s.top
+FROM item AS i
+LEFT JOIN (
+    SELECT item_id, coalesce(max(quantity), 0) AS top
+    FROM inventory
+    GROUP BY item_id
+) AS s ON s.item_id = i.item_id
+ORDER BY i.item_id;
+
+-- Keyless joins, NUMERIC rounding and casts, and text functions: the cross
+-- join keeps every pair, round and the numeric typmod cast round half away
+-- from zero, upper/lower map ASCII letters under a C collation, and
+-- substring counts characters from 1.
+EXPLAIN (COSTS OFF)
+SELECT i.item_id, v.warehouse,
+       round(i.price * 1.15, 1) AS rounded,
+       (i.price / 3)::numeric(9, 3) AS typed,
+       abs(i.price - 25.00) AS distance,
+       round(i.price)::integer AS whole,
+       concat(upper(v.warehouse), '/', lower(upper(v.warehouse))) AS label,
+       substring(v.warehouse, 1, 2) AS prefix
+FROM item AS i
+CROSS JOIN inventory AS v
+WHERE v.stock_date = DATE '2000-02-15' AND v.item_id = 1
+ORDER BY i.item_id, v.warehouse;
+
+SELECT i.item_id, v.warehouse,
+       round(i.price * 1.15, 1) AS rounded,
+       (i.price / 3)::numeric(9, 3) AS typed,
+       abs(i.price - 25.00) AS distance,
+       round(i.price)::integer AS whole,
+       concat(upper(v.warehouse), '/', lower(upper(v.warehouse))) AS label,
+       substring(v.warehouse, 1, 2) AS prefix
+FROM item AS i
+CROSS JOIN inventory AS v
+WHERE v.stock_date = DATE '2000-02-15' AND v.item_id = 1
+ORDER BY i.item_id, v.warehouse;
+
+-- A join filter comparing one relation's date with another's date plus a
+-- number of days: only the first east stock of items 1 and 2 has a west
+-- stock more than 20 days later.
+EXPLAIN (COSTS OFF)
+SELECT e.item_id, e.stock_date AS east_date, w.stock_date AS west_date
+FROM inventory AS e
+JOIN inventory AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+  AND w.stock_date > e.stock_date + 20
+ORDER BY 1, 2, 3;
+
+SELECT e.item_id, e.stock_date AS east_date, w.stock_date AS west_date
+FROM inventory AS e
+JOIN inventory AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+  AND w.stock_date > e.stock_date + 20
+ORDER BY 1, 2, 3;
+
+-- text || text as grouping keys: a NULL operand gives NULL, as the CASE
+-- without ELSE does for the rows of quantity 9 or less.
+EXPLAIN (COSTS OFF)
+SELECT i.warehouse || '/' || i.item_id::text AS place,
+       i.warehouse || CASE WHEN i.quantity > 9 THEN ':high' END AS level,
+       count(*) AS n
+FROM inventory AS i
+WHERE i.stock_date < DATE '2000-03-01'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+SELECT i.warehouse || '/' || i.item_id::text AS place,
+       i.warehouse || CASE WHEN i.quantity > 9 THEN ':high' END AS level,
+       count(*) AS n
+FROM inventory AS i
+WHERE i.stock_date < DATE '2000-03-01'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+-- ============================================================================
+-- ROLLUP, GROUPING bitmasks, HAVING, and WindowAgg over ROLLUP.
+-- ============================================================================
+
+-- ROLLUP with GROUPING: each grouping set's rows, the keys outside the set
+-- NULL, and GROUPING's bit set for each argument the set lacks.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level,
+       GROUPING(item_id) AS item_level
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level, warehouse, item_id;
+
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level,
+       GROUPING(item_id) AS item_level
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level, warehouse, item_id;
+
+-- A ROLLUP in a subquery in FROM, read with a value computed over GROUPING.
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT CASE WHEN GROUPING(warehouse) = 0 THEN warehouse END AS place,
+           count(*) AS n,
+           max(quantity) AS top
+    FROM inventory
+    GROUP BY ROLLUP (warehouse)
+) AS r
+ORDER BY place;
+
+SELECT *
+FROM (
+    SELECT CASE WHEN GROUPING(warehouse) = 0 THEN warehouse END AS place,
+           count(*) AS n,
+           max(quantity) AS top
+    FROM inventory
+    GROUP BY ROLLUP (warehouse)
+) AS r
+ORDER BY place;
+
+-- HAVING above ROLLUP reads the keys each grouping set nulls: the grand
+-- total passes by its NULL warehouse, the item groups by their sum.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS quantity
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+HAVING warehouse IS NULL OR sum(quantity) > 15
+ORDER BY warehouse, item_id;
+
+SELECT warehouse, item_id, sum(quantity) AS quantity
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+HAVING warehouse IS NULL OR sum(quantity) > 15
+ORDER BY warehouse, item_id;
+
+-- A window over ROLLUP partitioned by the grouping level and by a key each
+-- grouping set nulls: each level ranks its own rows, the NULL sum of item 3
+-- first. Uses explain_text to normalize PG18's named WindowAgg wording.
+SELECT pg_temp.explain_text($$
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse) + GROUPING(item_id) AS level,
+       rank() OVER (PARTITION BY GROUPING(warehouse) + GROUPING(item_id),
+                    CASE WHEN GROUPING(item_id) = 0 THEN warehouse END
+                    ORDER BY sum(quantity) DESC) AS rk
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level DESC, warehouse, rk, item_id
+$$);
+
+SELECT warehouse, item_id, sum(quantity) AS quantity,
+       GROUPING(warehouse) + GROUPING(item_id) AS level,
+       rank() OVER (PARTITION BY GROUPING(warehouse) + GROUPING(item_id),
+                    CASE WHEN GROUPING(item_id) = 0 THEN warehouse END
+                    ORDER BY sum(quantity) DESC) AS rk
+FROM inventory
+GROUP BY ROLLUP (warehouse, item_id)
+ORDER BY level DESC, warehouse, rk, item_id;
+
+-- ============================================================================
+-- DISTINCT composed with grouping and nested DISTINCT in FROM.
+-- ============================================================================
+
+-- DISTINCT over grouped rows: the warehouses by their distinct per-item counts.
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT warehouse, count(*) AS stocked
+FROM inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, stocked;
+
+SELECT DISTINCT warehouse, count(*) AS stocked
+FROM inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, stocked;
+
+-- Nested DISTINCT in FROM: the distinct warehouses of the distinct
+-- warehouse-item pairs.
+EXPLAIN (COSTS OFF)
+SELECT d.warehouse, count(*) AS pairs
+FROM (SELECT DISTINCT p.warehouse, p.item_id
+      FROM (SELECT DISTINCT warehouse, item_id, stock_date
+            FROM inventory) AS p) AS d
+GROUP BY d.warehouse
+ORDER BY d.warehouse;
+
+SELECT d.warehouse, count(*) AS pairs
+FROM (SELECT DISTINCT p.warehouse, p.item_id
+      FROM (SELECT DISTINCT warehouse, item_id, stock_date
+            FROM inventory) AS p) AS d
+GROUP BY d.warehouse
+ORDER BY d.warehouse;
+
+-- ============================================================================
+-- Cleanup
+-- ============================================================================
+
+RESET lagodb.query_offload_mode;
+RESET search_path;
+DROP FUNCTION pg_temp.explain_text(text, boolean, boolean, boolean, boolean, boolean);
+DROP SCHEMA query_offload_grouping_sets CASCADE;
+DROP EXTENSION lagodb_iceberg CASCADE;

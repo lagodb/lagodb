@@ -1,0 +1,309 @@
+--
+-- QUERY_OFFLOAD_WINDOWS
+--
+-- Window aggregates, frames, window run conditions, bigint ranking functions
+-- (row_number, rank, dense_rank), and DISTINCT over windows for managed
+-- Iceberg query offload.
+-- PostgreSQL 15 has no zero-cost trivial SubqueryScan optimization, so its
+-- forced DerivedRelationCandidate absorbs the outer Sort/Projection on two
+-- derived windowed subqueries; _1.out is the PostgreSQL 15 output.
+--
+-- Scope vs. sibling regression suites:
+--   * query_offload_windows.sql covers window functions, frames, run
+--     conditions, and DISTINCT-over-window on managed Iceberg tables.
+--   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING and derived
+--     grouped subqueries.
+--   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
+--   * query_offload_ctes.sql covers CTEs, InitPlans, and mark joins.
+--
+DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
+CREATE EXTENSION lagodb_iceberg;
+CREATE SCHEMA query_offload_windows;
+SET search_path = query_offload_windows, public;
+CREATE TABLE inventory (
+    item_id integer,
+    warehouse text COLLATE "C",
+    stock_date date,
+    quantity integer
+) USING iceberg;
+INSERT INTO inventory VALUES
+    (1, 'east', DATE '2000-02-15', 10),
+    (1, 'east', DATE '2000-03-20', 20),
+    (2, 'east', DATE '2000-02-15', 10),
+    (2, 'east', DATE '2000-03-20', 12),
+    (1, 'west', DATE '2000-02-20', 8),
+    (1, 'west', DATE '2000-03-15', 8),
+    (2, 'west', DATE '2000-03-01', 0),
+    (2, 'west', DATE '2000-03-25', 5),
+    (3, 'east', DATE '2000-02-11', NULL);
+SET lagodb.query_offload_mode = 'force';
+-- ============================================================================
+-- Window run conditions over ranked grouped subqueries.
+-- ============================================================================
+-- PostgreSQL turns `rk <= 1` into the window's run condition and removes it
+-- above the subquery.
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk <= 1
+ORDER BY warehouse, item_id;
+                                                      QUERY PLAN                                                       
+-----------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: inventory.warehouse COLLATE "C", inventory.item_id
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Filter
+               Filter: (rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST) <= runtime value)
+               ->  WindowAgg
+                     Window: rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST)
+                     ->  Aggregate
+                           Group Key: warehouse, item_id
+                           Aggregates: SUM(quantity)
+                           ->  Table Scan on inventory
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT *
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk <= 1
+ORDER BY warehouse, item_id;
+ warehouse | item_id | total | rk 
+-----------+---------+-------+----
+ east      |       3 |       |  1
+ west      |       1 |    16 |  1
+(2 rows)
+
+-- An equality on the rank stays above the subquery as well as becoming its
+-- run condition, and reads the rank the outer query does not select.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk = 1
+ORDER BY warehouse, item_id;
+                                                         QUERY PLAN                                                          
+-----------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Filter
+               Filter: (rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST) = runtime value)
+               ->  Filter
+                     Filter: (rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST) <= runtime value)
+                     ->  WindowAgg
+                           Window: rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST)
+                           ->  Aggregate
+                                 Group Key: warehouse, item_id
+                                 Aggregates: SUM(quantity)
+                                 ->  Table Scan on inventory
+                                       Access Method: iceberg
+(15 rows)
+
+SELECT warehouse, item_id
+FROM (
+    SELECT warehouse, item_id, sum(quantity) AS total,
+           rank() OVER (PARTITION BY warehouse ORDER BY sum(quantity) DESC) AS rk
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS ranked
+WHERE rk = 1
+ORDER BY warehouse, item_id;
+ warehouse | item_id 
+-----------+---------
+ east      |       3
+ west      |       1
+(2 rows)
+
+-- ============================================================================
+-- Top-level, ungrouped-subquery, and non-run-condition window queries.
+-- ============================================================================
+-- Window aggregates over grouped rows at the top level: a partition total
+-- of each group's sum and a row number over all groups.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(quantity) AS total,
+       sum(sum(quantity)) OVER (PARTITION BY warehouse) AS warehouse_total,
+       row_number() OVER (ORDER BY warehouse, item_id) AS position
+FROM inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, item_id;
+                                                                      QUERY PLAN                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  WindowAgg
+               Window: SUM(SUM(quantity)) OVER (PARTITION BY warehouse), row_number() OVER (ORDER BY warehouse ASC NULLS LAST, item_id ASC NULLS LAST)
+               ->  Aggregate
+                     Group Key: warehouse, item_id
+                     Aggregates: SUM(quantity)
+                     ->  Table Scan on inventory
+                           Access Method: iceberg
+(11 rows)
+
+SELECT warehouse, item_id, sum(quantity) AS total,
+       sum(sum(quantity)) OVER (PARTITION BY warehouse) AS warehouse_total,
+       row_number() OVER (ORDER BY warehouse, item_id) AS position
+FROM inventory
+GROUP BY warehouse, item_id
+ORDER BY warehouse, item_id;
+ warehouse | item_id | total | warehouse_total | position 
+-----------+---------+-------+-----------------+----------
+ east      |       1 |    30 |              52 |        1
+ east      |       2 |    22 |              52 |        2
+ east      |       3 |       |              52 |        3
+ west      |       1 |    16 |              21 |        4
+ west      |       2 |     5 |              21 |        5
+(5 rows)
+
+-- Windows over the rows of an ungrouped subquery: a running sum, a
+-- partition count and maximum, and a dense rank without partitions.
+EXPLAIN (COSTS OFF)
+SELECT *
+FROM (
+    SELECT item_id, stock_date, quantity,
+           sum(quantity) OVER (PARTITION BY item_id ORDER BY stock_date
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+               AS running,
+           count(*) OVER (PARTITION BY item_id) AS n,
+           max(quantity) OVER (PARTITION BY item_id) AS top,
+           dense_rank() OVER (ORDER BY item_id) AS item_rank
+    FROM inventory
+    WHERE warehouse = 'east'
+) AS w
+ORDER BY item_id, stock_date;
+                                                                                                                               QUERY PLAN                                                                                                                                
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: inventory.item_id, inventory.stock_date
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Projection
+               ->  WindowAgg
+                     Window: SUM(quantity) OVER (PARTITION BY item_id ORDER BY stock_date ASC NULLS LAST ROWS UNBOUNDED PRECEDING), COUNT(*) OVER (PARTITION BY item_id), MAX(quantity) OVER (PARTITION BY item_id), dense_rank() OVER (ORDER BY item_id ASC NULLS LAST)
+                     ->  Table Scan on inventory
+                           Access Method: iceberg
+                           Filter: (warehouse = 'east'::text)
+                           Pushed Filter: (warehouse = 'east'::text)
+(11 rows)
+
+SELECT *
+FROM (
+    SELECT item_id, stock_date, quantity,
+           sum(quantity) OVER (PARTITION BY item_id ORDER BY stock_date
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+               AS running,
+           count(*) OVER (PARTITION BY item_id) AS n,
+           max(quantity) OVER (PARTITION BY item_id) AS top,
+           dense_rank() OVER (ORDER BY item_id) AS item_rank
+    FROM inventory
+    WHERE warehouse = 'east'
+) AS w
+ORDER BY item_id, stock_date;
+ item_id | stock_date | quantity | running | n | top | item_rank 
+---------+------------+----------+---------+---+-----+-----------
+       1 | 02-15-2000 |       10 |      10 | 2 |  20 |         1
+       1 | 03-20-2000 |       20 |      30 | 2 |  20 |         1
+       2 | 02-15-2000 |       10 |      10 | 2 |  12 |         2
+       2 | 03-20-2000 |       12 |      22 | 2 |  12 |         2
+       3 | 02-11-2000 |          |         | 1 |     |         3
+(5 rows)
+
+-- A window over a subquery read with a qual on a window output that is no
+-- run condition: it stays on the subquery relation.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, share
+FROM (
+    SELECT warehouse, item_id,
+           sum(quantity) AS total,
+           sum(sum(quantity)) OVER (PARTITION BY warehouse) AS share
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS s
+WHERE total * 2 > share
+ORDER BY warehouse, item_id;
+                                                             QUERY PLAN                                                             
+------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Projection
+               ->  Filter
+                     Filter: (((SUM(quantity) * runtime value))::decimal(19, 0) > SUM(SUM(quantity)) OVER (PARTITION BY warehouse))
+                     ->  WindowAgg
+                           Window: SUM(SUM(quantity)) OVER (PARTITION BY warehouse)
+                           ->  Aggregate
+                                 Group Key: warehouse, item_id
+                                 Aggregates: SUM(quantity)
+                                 ->  Table Scan on inventory
+                                       Access Method: iceberg
+(14 rows)
+
+SELECT warehouse, item_id, share
+FROM (
+    SELECT warehouse, item_id,
+           sum(quantity) AS total,
+           sum(sum(quantity)) OVER (PARTITION BY warehouse) AS share
+    FROM inventory
+    GROUP BY warehouse, item_id
+) AS s
+WHERE total * 2 > share
+ORDER BY warehouse, item_id;
+ warehouse | item_id | share 
+-----------+---------+-------
+ east      |       1 |    52
+ west      |       1 |    21
+(2 rows)
+
+-- DISTINCT over a window: one row per warehouse total.
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
+FROM inventory
+ORDER BY warehouse;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST
+         ->  Aggregate
+               Group Key: warehouse, SUM(quantity) OVER (PARTITION BY warehouse)
+               ->  WindowAgg
+                     Window: SUM(quantity) OVER (PARTITION BY warehouse)
+                     ->  Table Scan on inventory
+                           Access Method: iceberg
+(10 rows)
+
+SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
+FROM inventory
+ORDER BY warehouse;
+ warehouse | total 
+-----------+-------
+ east      |    52
+ west      |    21
+(2 rows)
+
+-- ============================================================================
+-- Cleanup
+-- ============================================================================
+RESET lagodb.query_offload_mode;
+RESET search_path;
+DROP SCHEMA query_offload_windows CASCADE;
+DROP EXTENSION lagodb_iceberg CASCADE;
