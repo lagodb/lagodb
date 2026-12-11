@@ -4,6 +4,7 @@ use std::ffi::c_void;
 
 mod aggregate_stage;
 mod candidate;
+mod custom_path;
 mod derived_relation_candidate;
 mod expression;
 mod join_candidate;

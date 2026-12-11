@@ -85,6 +85,20 @@ impl CteNode {
     pub fn input(&self) -> &QueryNode {
         &self.input
     }
+
+    pub(super) fn into_parts(self) -> (Box<[CteDefinition]>, QueryNode) {
+        (self.definitions, *self.input)
+    }
+
+    pub(super) fn from_parts(
+        definitions: Box<[CteDefinition]>,
+        input: QueryNode,
+    ) -> Self {
+        Self {
+            definitions,
+            input: Box::new(input),
+        }
+    }
 }
 
 /// One reference to a CTE: its rows, with one new output per CTE column in

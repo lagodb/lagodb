@@ -26,6 +26,87 @@ use super::DerivedRows;
 use crate::query_host::planning::expression::OutputValue;
 use crate::query_host::planning::relation_tree::{RelationNode, RelationTreePlanner};
 
+/// Proven type conversion for one column of a set-operation input.
+#[derive(Clone, Copy)]
+enum CoercionPlan {
+    Numeric {
+        from_numeric: bool,
+        source: FixedDecimalType,
+        target: FixedDecimalType,
+        value_type: ExprType,
+    },
+    WidenInteger {
+        value_type: ExprType,
+    },
+    Relabel {
+        value_type: ExprType,
+    },
+}
+
+impl CoercionPlan {
+    /// Whether this conversion can be applied directly to a leaf `ProjectExpr`'s
+    /// expression without an intermediate `Project` boundary.
+    fn can_apply_to_leaf(self, leaf: &ExecutionExpr) -> bool {
+        match self {
+            Self::Numeric {
+                from_numeric: true,
+                source,
+                ..
+            } => leaf.matches_fixed_decimal(source),
+            Self::Numeric {
+                from_numeric: false,
+                ..
+            }
+            | Self::WidenInteger { .. }
+            | Self::Relabel { .. } => true,
+        }
+    }
+
+    fn apply(self, value: ExecutionExpr) -> ExecutionExpr {
+        match self {
+            Self::Numeric {
+                from_numeric,
+                source,
+                target,
+                value_type,
+            } => {
+                let mut value = if from_numeric {
+                    value.into_fixed_decimal(source).expect(
+                        "NUMERIC coercion input has proven fixed decimal type",
+                    )
+                } else {
+                    ExecutionExpr::IntegerToDecimal {
+                        value: Box::new(value),
+                        result_type: source,
+                    }
+                };
+                if source != target {
+                    // The target holds the source's integer digits and
+                    // scale, so the typmod coercion neither rounds nor
+                    // overflows.
+                    value = ExecutionExpr::DecimalRound {
+                        value: Box::new(value),
+                        rounding: DecimalRounding::Typmod,
+                        result_type: target,
+                    };
+                }
+                ExecutionExpr::Relabel {
+                    value: Box::new(value),
+                    result_type: value_type,
+                }
+            }
+            Self::WidenInteger { value_type } => ExecutionExpr::WidenInteger {
+                value: Box::new(value),
+                result_type: value_type,
+            },
+            Self::Relabel { value_type } => ExecutionExpr::Relabel {
+                value: Box::new(value),
+                result_type: value_type,
+            },
+        }
+    }
+}
+
 impl RelationTreePlanner {
     /// `inputs` with every column of `types` and one engine type per
     /// column, each input that needs a conversion ending in a projection
@@ -63,26 +144,68 @@ impl RelationTreePlanner {
         types: &[ExprType],
         execution_types: &[ExprType],
     ) -> Option<DerivedRows> {
-        let converted = input
+        let plans = input
             .columns
             .iter()
             .zip(types.iter().zip(execution_types))
             .map(|(column, (&value_type, &execution_type))| {
-                Self::convert_column(column, value_type, execution_type)
+                Self::plan_column_conversion(column, value_type, execution_type)
             })
             .collect::<Option<Vec<_>>>()?;
-        if converted.iter().all(Option::is_none) {
+        if plans.iter().all(Option::is_none) {
             return Some(input);
         }
-        let mut expressions = Vec::with_capacity(converted.len());
-        let mut columns = Vec::with_capacity(converted.len());
-        for ((value, column), (&value_type, &execution_type)) in converted
+        if Self::can_fuse_project(&input.node, &input.columns, &plans) {
+            let RelationNode::Project {
+                input: leaf_input,
+                expressions: leaf_expressions,
+                estimated_width,
+            } = input.node
+            else {
+                unreachable!("can_fuse_project verified RelationNode::Project")
+            };
+            let mut expressions = Vec::with_capacity(plans.len());
+            let mut columns = Vec::with_capacity(plans.len());
+            for ((leaf, plan), (&value_type, &execution_type)) in leaf_expressions
+                .into_iter()
+                .zip(plans)
+                .zip(types.iter().zip(execution_types))
+            {
+                let output = leaf.output();
+                let projected = match plan {
+                    Some(plan) => ProjectExpr::new(
+                        plan.apply(leaf.into_expression()),
+                        value_type,
+                        output,
+                        true,
+                    ),
+                    None => leaf,
+                };
+                expressions.push(projected);
+                columns.push(OutputValue::new(output, value_type, execution_type));
+            }
+            return Some(DerivedRows {
+                node: RelationNode::Project {
+                    input: leaf_input,
+                    expressions: expressions.into_boxed_slice(),
+                    estimated_width,
+                },
+                columns,
+                estimate: input.estimate,
+            });
+        }
+        let mut expressions = Vec::with_capacity(plans.len());
+        let mut columns = Vec::with_capacity(plans.len());
+        for ((plan, column), (&value_type, &execution_type)) in plans
             .into_iter()
             .zip(&input.columns)
             .zip(types.iter().zip(execution_types))
         {
             let output = self.allocate_output();
-            let value = value.unwrap_or_else(|| column.value().clone());
+            let value = match plan {
+                Some(plan) => plan.apply(column.value().clone()),
+                None => column.value().clone(),
+            };
             expressions.push(ProjectExpr::new(value, value_type, output, true));
             columns.push(OutputValue::new(output, value_type, execution_type));
         }
@@ -95,6 +218,25 @@ impl RelationTreePlanner {
             columns,
             estimate: input.estimate,
         })
+    }
+
+    fn can_fuse_project(
+        node: &RelationNode,
+        columns: &[OutputValue],
+        plans: &[Option<CoercionPlan>],
+    ) -> bool {
+        let RelationNode::Project { expressions, .. } = node else {
+            return false;
+        };
+        expressions.len() == columns.len()
+            && expressions.iter().zip(columns).zip(plans).all(
+                |((leaf, column), &plan)| {
+                    leaf.output() == column.output()
+                        && plan.is_none_or(|plan| {
+                            plan.can_apply_to_leaf(leaf.expression())
+                        })
+                },
+            )
     }
 
     /// The engine type of a column of PostgreSQL type `value_type` across
@@ -140,62 +282,42 @@ impl RelationTreePlanner {
         }
     }
 
-    /// The value converting `column` to `value_type` executed as
+    /// The conversion needed to bring `column` to `value_type` executed as
     /// `execution_type`, or `None` when the column has both already. A
     /// conversion that could change a value declines.
-    fn convert_column(
+    fn plan_column_conversion(
         column: &OutputValue,
         value_type: ExprType,
         execution_type: ExprType,
-    ) -> Option<Option<ExecutionExpr>> {
+    ) -> Option<Option<CoercionPlan>> {
         if column.value_type() == value_type
             && column.execution_type() == execution_type
         {
             return Some(None);
         }
         let (from, from_execution) = (column.value_type(), column.execution_type());
-        let value = column.value().clone();
-        let converted = match value_type.type_oid {
+        let plan = match value_type.type_oid {
             pg_sys::NUMERICOID => {
                 let target = FixedDecimalType::for_type(execution_type)?;
                 let source = Self::decimal_image(column)?;
-                let mut value = if from.type_oid == pg_sys::NUMERICOID {
-                    value
-                } else {
-                    ExecutionExpr::IntegerToDecimal {
-                        value: Box::new(value),
-                        result_type: source,
-                    }
-                };
-                if source != target {
-                    // The target holds the source's integer digits and
-                    // scale, so the typmod coercion neither rounds nor
-                    // overflows.
-                    value = ExecutionExpr::DecimalRound {
-                        value: Box::new(value),
-                        rounding: DecimalRounding::Typmod,
-                        result_type: target,
-                    };
-                }
                 // A typmod the inputs share is the common type itself.
                 if value_type.typmod != -1
                     && FixedDecimalType::for_type(value_type)? != target
                 {
                     return None;
                 }
-                ExecutionExpr::Relabel {
-                    value: Box::new(value),
-                    result_type: value_type,
+                CoercionPlan::Numeric {
+                    from_numeric: from.type_oid == pg_sys::NUMERICOID,
+                    source,
+                    target,
+                    value_type,
                 }
             }
             pg_sys::INT2OID | pg_sys::INT4OID | pg_sys::INT8OID => {
                 if from_execution != from || execution_type != value_type {
                     return None;
                 }
-                ExecutionExpr::WidenInteger {
-                    value: Box::new(value),
-                    result_type: value_type,
-                }
+                CoercionPlan::WidenInteger { value_type }
             }
             _ => {
                 // Another type converts only by relabeling a value whose
@@ -210,12 +332,9 @@ impl RelationTreePlanner {
                 {
                     return None;
                 }
-                ExecutionExpr::Relabel {
-                    value: Box::new(value),
-                    result_type: value_type,
-                }
+                CoercionPlan::Relabel { value_type }
             }
         };
-        Some(Some(converted))
+        Some(Some(plan))
     }
 }

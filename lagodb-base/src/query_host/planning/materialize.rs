@@ -1,135 +1,16 @@
-//! Construction of PostgreSQL CustomPath and CustomScan nodes.
+//! Materialization of selected query-offload CustomPaths into CustomScan plans.
 
-#[cfg(feature = "pg18")]
-use std::ffi::c_int;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 
 use lagodb_core::expr::pg::expr_list;
-use lagodb_query::plan::PlanCost;
 use pgrx::{pg_guard, pg_sys};
 
 use super::super::error::QueryHostError;
 use super::super::methods;
 use super::path_private::QueryPathPrivate;
 use super::planner_info::PlannerInfoExt;
-
-/// PostgreSQL path-ranking fields that changed together in PG18.
-#[derive(Clone, Copy)]
-pub(super) struct PathRankingCost {
-    plan: PlanCost,
-    #[cfg(feature = "pg18")]
-    disabled_nodes: c_int,
-}
-
-impl PathRankingCost {
-    pub(super) fn new(plan: PlanCost) -> Self {
-        Self {
-            plan,
-            #[cfg(feature = "pg18")]
-            disabled_nodes: 0,
-        }
-    }
-
-    #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
-    fn replacing(plan: PlanCost, _old_path: &pg_sys::Path) -> Self {
-        Self { plan }
-    }
-
-    #[cfg(feature = "pg18")]
-    fn replacing(plan: PlanCost, old_path: &pg_sys::Path) -> Self {
-        Self {
-            plan,
-            disabled_nodes: old_path.disabled_nodes,
-        }
-    }
-
-    fn apply(self, path: &mut pg_sys::Path) {
-        path.startup_cost = self.plan.startup();
-        path.total_cost = self.plan.total();
-        #[cfg(feature = "pg18")]
-        {
-            path.disabled_nodes = self.disabled_nodes;
-        }
-    }
-}
-
-pub(super) unsafe fn add_path(
-    output_rel: *mut pg_sys::RelOptInfo,
-    path_target: *mut pg_sys::PathTarget,
-    path_private: *mut pg_sys::List,
-    ranking_cost: PathRankingCost,
-    rows: f64,
-    parameter_info: *mut pg_sys::ParamPathInfo,
-    pathkeys: *mut pg_sys::List,
-) {
-    let custom_path = unsafe {
-        pg_sys::palloc0(size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>()
-    };
-    unsafe {
-        let path = &mut (*custom_path).path;
-        path.type_ = pg_sys::NodeTag::T_CustomPath;
-        path.pathtype = pg_sys::NodeTag::T_CustomScan;
-        path.parent = output_rel;
-        path.pathtarget = path_target;
-        path.param_info = parameter_info;
-        path.parallel_aware = false;
-        // This is part of the expression-safety contract: parallel-unsafe PG
-        // fallback expressions execute only in the leader's serial plan.
-        path.parallel_safe = false;
-        path.parallel_workers = 0;
-        path.rows = rows;
-        ranking_cost.apply(path);
-        path.pathkeys = pathkeys;
-
-        // The encoded query fixes both its tuple layout and the corresponding
-        // PostgreSQL scan expressions.  PostgreSQL must therefore place a
-        // ProjectionPath above this path when it needs a different target,
-        // rather than mutating the CustomPath target in place.
-        (*custom_path).flags = 0;
-        (*custom_path).custom_paths = ptr::null_mut();
-        #[cfg(any(feature = "pg17", feature = "pg18"))]
-        {
-            (*custom_path).custom_restrictinfo = ptr::null_mut();
-        }
-        (*custom_path).custom_private = path_private;
-        (*custom_path).methods = methods::tables().path();
-        pg_sys::add_path(output_rel, path);
-    }
-}
-
-/// Replace one PostgreSQL wrapper path whose semantics have been absorbed by
-/// the query IR. Other competing paths remain untouched and `add_path` still
-/// performs PostgreSQL's normal dominance tournament.
-pub(super) unsafe fn replace_path(
-    output_rel: *mut pg_sys::RelOptInfo,
-    old_index: i32,
-    path_private: *mut pg_sys::List,
-    cost: PlanCost,
-) {
-    let old_path = unsafe { pg_sys::list_nth((*output_rel).pathlist, old_index) };
-    let old_path_fields = unsafe { &*old_path.cast::<pg_sys::Path>() };
-    let path_target = old_path_fields.pathtarget;
-    let rows = old_path_fields.rows;
-    let parameter_info = old_path_fields.param_info;
-    let pathkeys = old_path_fields.pathkeys;
-    let ranking_cost = PathRankingCost::replacing(cost, old_path_fields);
-    unsafe {
-        (*output_rel).pathlist =
-            pg_sys::list_delete_nth_cell((*output_rel).pathlist, old_index);
-        pg_sys::pfree(old_path);
-        add_path(
-            output_rel,
-            path_target,
-            path_private,
-            ranking_cost,
-            rows,
-            parameter_info,
-            pathkeys,
-        );
-    }
-}
 
 #[pg_guard]
 pub(in crate::query_host) unsafe extern "C-unwind" fn plan_custom_path(

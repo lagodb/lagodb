@@ -12,55 +12,14 @@ use lagodb_query::plan::{
 };
 use pgrx::pg_sys;
 
-use super::materialize;
+use super::custom_path::{RelPathList, TransparentPath};
 use super::path_private::QueryPathPrivate;
-use crate::query_host::{error::QueryHostError, methods};
+use crate::query_host::error::QueryHostError;
 
 /// Absorb only a PostgreSQL wrapper whose direct child is the already selected
 /// LagoDB query path. PostgreSQL remains the authority for pathkeys, rows and
 /// wrapper cost; this adapter only translates the proven operator semantics.
 pub(super) struct UpperPlanCandidate;
-
-/// A PostgreSQL path viewed through a projection that PostgreSQL has already
-/// proven does not require a Result node.  Semantic wrappers such as Sort and
-/// Limit are never skipped by this view.
-#[derive(Clone, Copy)]
-struct TransparentPath {
-    path: *mut pg_sys::Path,
-}
-
-impl TransparentPath {
-    unsafe fn inspect(path: *mut pg_sys::Path) -> Option<Self> {
-        if unsafe { (*path).type_ } != pg_sys::NodeTag::T_ProjectionPath {
-            return Some(Self { path });
-        }
-        let projection = path.cast::<pg_sys::ProjectionPath>();
-        if !unsafe { (*projection).dummypp } {
-            return None;
-        }
-        Some(Self {
-            path: unsafe { (*projection).subpath },
-        })
-    }
-
-    unsafe fn sort(self) -> Option<*mut pg_sys::SortPath> {
-        (unsafe { (*self.path).type_ } == pg_sys::NodeTag::T_SortPath)
-            .then_some(self.path.cast())
-    }
-
-    unsafe fn limit(self) -> Option<*mut pg_sys::LimitPath> {
-        (unsafe { (*self.path).type_ } == pg_sys::NodeTag::T_LimitPath)
-            .then_some(self.path.cast())
-    }
-
-    unsafe fn query_custom(self) -> Option<*mut pg_sys::CustomPath> {
-        if unsafe { (*self.path).type_ } != pg_sys::NodeTag::T_CustomPath {
-            return None;
-        }
-        let custom = self.path.cast::<pg_sys::CustomPath>();
-        (unsafe { (*custom).methods } == methods::tables().path()).then_some(custom)
-    }
-}
 
 struct LimitBindings {
     specs: Vec<RuntimeValueSpec>,
@@ -134,7 +93,9 @@ impl UpperPlanCandidate {
                     (*exposed).total_cost
                 })
                 .map_err(QueryHostError::invalid_plan)?;
-            unsafe { materialize::replace_path(output_rel, index, encoded, cost) };
+            unsafe {
+                RelPathList::new(output_rel).replace_at(index, encoded, cost);
+            }
             return Ok(true);
         }
         Ok(false)
@@ -216,7 +177,9 @@ impl UpperPlanCandidate {
                     (*exposed).total_cost
                 })
                 .map_err(QueryHostError::invalid_plan)?;
-            unsafe { materialize::replace_path(output_rel, index, encoded, cost) };
+            unsafe {
+                RelPathList::new(output_rel).replace_at(index, encoded, cost);
+            }
             return Ok(true);
         }
         Ok(false)

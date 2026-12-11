@@ -12,6 +12,7 @@
 use pgrx::pg_sys;
 
 use super::candidate::SingleRelationCandidate;
+use super::custom_path::RelPathList;
 use super::path_installation::QueryPathInstallation;
 use super::planner_info::PlannerInfoExt;
 use super::query_shape::QueryShape;
@@ -23,6 +24,7 @@ use crate::query_host::gucs::QueryOffloadMode;
 pub(super) struct DerivedRelationCandidate {
     root: *mut pg_sys::PlannerInfo,
     relation: *mut pg_sys::RelOptInfo,
+    is_plain_subquery: bool,
 }
 
 impl DerivedRelationCandidate {
@@ -36,11 +38,12 @@ impl DerivedRelationCandidate {
         }
         let planner = unsafe { &*root };
         let relation_ref = unsafe { &*relation };
+        let rte_ref = unsafe { &*rte };
         // A nested scope is imported into the outer relation tree, which
         // reconstructs it from its standard paths.
         if !planner.parent_root.is_null()
             || !matches!(
-                unsafe { (*rte).rtekind },
+                rte_ref.rtekind,
                 pg_sys::RTEKind::RTE_SUBQUERY | pg_sys::RTEKind::RTE_CTE
             )
             || relation_ref.reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
@@ -56,7 +59,12 @@ impl DerivedRelationCandidate {
         {
             return None;
         }
-        Some(Self { root, relation })
+        Some(Self {
+            root,
+            relation,
+            is_plain_subquery: rte_ref.rtekind == pg_sys::RTEKind::RTE_SUBQUERY
+                && !rte_ref.inh,
+        })
     }
 
     pub(super) unsafe fn plan(self) -> Result<(), QueryHostError> {
@@ -79,12 +87,22 @@ impl DerivedRelationCandidate {
         let Some(planned) = (unsafe { builder.build() }) else {
             return Ok(());
         };
-        QueryPathInstallation::new(
+        let mut installation = QueryPathInstallation::new(
             self.relation,
             relation.reltarget,
             planned,
             relation.rows,
-        )
-        .install()
+        );
+        if let Some(old_index) = unsafe { self.absorbed_wrapper_index() } {
+            installation = installation.replacing_if_not_worse(old_index);
+        }
+        installation.install()
+    }
+
+    unsafe fn absorbed_wrapper_index(&self) -> Option<i32> {
+        if !self.is_plain_subquery {
+            return None;
+        }
+        unsafe { RelPathList::new(self.relation).find_unordered_subquery_wrapper() }
     }
 }

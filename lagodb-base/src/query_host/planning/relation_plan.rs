@@ -113,11 +113,9 @@ impl RelationPlanBuilder {
             postgres_init_plans,
             computed_plans,
         } = input.materialize(&expressions)?;
-        let fragment = QueryFragment::new(QueryNode::Project(ProjectNode::new(
-            node,
-            project.into_boxed_slice(),
-            width,
-        )));
+        let fragment = QueryFragment::new(QueryNode::Project(
+            ProjectNode::compose_forwarding(node, project.into_boxed_slice(), width),
+        ));
         let query = QueryPlanData::new(
             fragment,
             QueryTupleLayout::from_slots(tuple_slots.into_boxed_slice()),

@@ -16,7 +16,7 @@ use pgrx::pg_sys;
 use crate::query_host::error::QueryHostError;
 use crate::query_host::gucs::{QueryOffloadMode, QueryPlanSettings, WorkMemBudget};
 
-use super::materialize;
+use super::custom_path::{QueryPathSpec, RelPathList};
 use super::parallel_safety::ParallelSafety;
 use super::path_private::{InitPlanHandoff, QueryPathPrivate};
 use super::planned_query::{PlannedQuery, PlannedScanInput};
@@ -27,6 +27,11 @@ struct ProviderScanPlan {
     provider: PlannedScanRecord,
 }
 
+enum PathPlacement {
+    Add,
+    ReplaceIfNotWorse(i32),
+}
+
 /// Every scan follows the same registry protocol, so execution does not
 /// depend on all participants being implemented by the same provider.
 pub(super) struct QueryPathInstallation {
@@ -35,6 +40,7 @@ pub(super) struct QueryPathInstallation {
     planned: PlannedQuery,
     output_rows: f64,
     parameter_info: *mut pg_sys::ParamPathInfo,
+    placement: PathPlacement,
 }
 
 impl QueryPathInstallation {
@@ -50,6 +56,7 @@ impl QueryPathInstallation {
             planned,
             output_rows,
             parameter_info: ptr::null_mut(),
+            placement: PathPlacement::Add,
         }
     }
 
@@ -59,6 +66,12 @@ impl QueryPathInstallation {
         parameter_info: *mut pg_sys::ParamPathInfo,
     ) -> Self {
         self.parameter_info = parameter_info;
+        self
+    }
+
+    #[must_use]
+    pub(super) fn replacing_if_not_worse(mut self, old_index: i32) -> Self {
+        self.placement = PathPlacement::ReplaceIfNotWorse(old_index);
         self
     }
 
@@ -261,17 +274,22 @@ impl QueryPathInstallation {
                 },
             )
         }?;
-        unsafe {
-            materialize::add_path(
-                self.output_rel,
-                self.path_target,
-                path_private,
-                materialize::PathRankingCost::new(cost),
-                self.output_rows,
-                self.parameter_info,
-                ptr::null_mut(),
-            )
+        let spec = QueryPathSpec {
+            target: self.path_target,
+            private: path_private,
+            cost,
+            rows: self.output_rows,
+            parameter_info: self.parameter_info,
         };
+        let paths = RelPathList::new(self.output_rel);
+        unsafe {
+            match self.placement {
+                PathPlacement::Add => paths.add(spec),
+                PathPlacement::ReplaceIfNotWorse(old_index) => {
+                    paths.add_or_replace_if_not_worse(old_index, spec);
+                }
+            }
+        }
         Ok(())
     }
 }

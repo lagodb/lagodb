@@ -538,7 +538,7 @@ impl RelationNode {
                 input,
                 expressions: projected,
                 estimated_width,
-            } => Some(QueryNode::Project(ProjectNode::new(
+            } => Some(QueryNode::Project(ProjectNode::compose_forwarding(
                 input.materialize(expressions, scans)?,
                 projected,
                 estimated_width,

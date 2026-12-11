@@ -158,6 +158,44 @@ pub enum ExecutionExpr {
 }
 
 impl ExecutionExpr {
+    /// Whether evaluating this expression is a side-effect-free read of an
+    /// already materialized column or output that can safely be duplicated or
+    /// dropped when composing projections.
+    #[inline]
+    pub const fn is_simple_reference(&self) -> bool {
+        matches!(
+            self,
+            Self::Column(_) | Self::Output(_) | Self::DecimalOutput { .. }
+        )
+    }
+
+    /// Whether this expression can be proven to execute in `expected`'s fixed
+    /// decimal type, either directly or by typing a bare `Output`.
+    #[inline]
+    pub fn matches_fixed_decimal(&self, expected: FixedDecimalType) -> bool {
+        matches!(self, Self::Output(_)) || self.decimal_type() == Some(expected)
+    }
+
+    /// Prove this expression executes in `expected`'s fixed decimal type,
+    /// upgrading a bare `Output` to `DecimalOutput { decimal_type: expected }`.
+    /// Returns `Err(self)` unchanged when the expression cannot locally prove
+    /// that fixed decimal type.
+    pub fn into_fixed_decimal(
+        self,
+        expected: FixedDecimalType,
+    ) -> Result<Self, Self> {
+        match self {
+            Self::Output(output) => Ok(Self::DecimalOutput {
+                output,
+                decimal_type: expected,
+            }),
+            expression if expression.decimal_type() == Some(expected) => {
+                Ok(expression)
+            }
+            expression => Err(expression),
+        }
+    }
+
     /// Fixed decimal execution type carried by this expression's structure.
     /// Storage columns are Decimal128; a DecimalOutput's type is checked
     /// against its plan-node fact by validation. CASE and COALESCE take
