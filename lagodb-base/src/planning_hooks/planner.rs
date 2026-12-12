@@ -1,16 +1,18 @@
-//! Provider ModifyTable planner routing.
+//! Planner routing for provider ModifyTable and query offload.
 //!
-//! Query offload does not use this hook. It contributes an upper CustomPath
-//! through `set_join_pathlist_hook`/`create_upper_paths_hook` and then uses
-//! PostgreSQL CustomScan method tables. The planner hook prepares provider
-//! Modify inputs in one query-tree walk. Modify post callbacks fix the
-//! resulting plan afterward.
+//! The planner hook prepares provider Modify inputs in one query-tree walk.
+//! Modify post callbacks fix the resulting plan afterward. Query offload
+//! contributes its CustomPaths through `set_join_pathlist_hook`/
+//! `create_upper_paths_hook` and PostgreSQL CustomScan method tables; it only
+//! finishes its CustomScans in the planned statement, last.
 
 use std::ffi::c_char;
 
 use lagodb_core::diag::{PgReportError, ReportableError};
 use lagodb_core::runtime_api::CallbackErrorReport;
 use pgrx::{pg_guard, pg_sys};
+
+use crate::query_host;
 
 use super::query_tree_preparation::QueryTreePreparation;
 use super::{PREV_PLANNER, registry};
@@ -66,5 +68,7 @@ unsafe fn route(
         // active PostgreSQL context for this synchronous call.
         unsafe { error.into_result(status, "modify planner post callback") }
     })?;
+    // SAFETY: `planned` is this planner call's live result, not yet returned.
+    unsafe { query_host::finish_planned_statement(planned) };
     Ok(planned)
 }

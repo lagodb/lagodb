@@ -6,6 +6,7 @@ use pgrx::prelude::PgSqlErrorCode;
 use pgrx::{pg_guard, pg_sys};
 
 use crate::catalog::find_all_inheritors;
+use crate::customscan::PlannedStatement;
 use crate::customscan::modify::LagodbCustomModifyProvider;
 use crate::customscan::provider::RelationContext;
 use crate::diag::{PgError, PgReportError, ReportableError};
@@ -364,7 +365,8 @@ pub(super) unsafe extern "C-unwind" fn plan_modify_table<
     // Copying its expressions into custom_scan_tlist would let fix_upper_expr
     // replace matching custom_exprs Params with INDEX_VARs. Those filter values
     // bind before any row exists. Actual expressions belong to the child;
-    // fixup_plan installs its finalized RETURNING layout after setrefs.
+    // fixup_planned_statement installs its finalized RETURNING layout after
+    // setrefs.
     let targetlist = unsafe { make_var_targetlist((*root).processed_tlist) };
     // Native Result/Append children keep PostgreSQL's ROWID_VAR namespace
     // until setrefs resolves their outputs. Only this wrapper uses INDEX_VAR;
@@ -445,37 +447,19 @@ unsafe fn make_var_targetlist(source: *mut pg_sys::List) -> *mut pg_sys::List {
     output
 }
 
-unsafe fn fixup_plan(plan: *mut pg_sys::Plan) {
-    if plan.is_null() {
-        return;
-    }
-    if unsafe { (*plan).type_ } == pg_sys::NodeTag::T_CustomScan {
-        let scan = plan.cast::<pg_sys::CustomScan>();
-        if registry::is_modify_scan_methods(unsafe { (*scan).methods }) {
-            let mt = unsafe {
-                list_ptr((*scan).custom_plans, 0).cast::<pg_sys::ModifyTable>()
-            };
-            unsafe {
-                (*scan).custom_scan_tlist = (*mt).plan.targetlist;
-                (*scan).scan.plan.targetlist =
-                    make_var_targetlist((*mt).plan.targetlist);
-            }
-        }
-        let children = unsafe { (*scan).custom_plans };
-        for index in 0..unsafe { pg_sys::list_length(children) } {
-            unsafe { fixup_plan(list_ptr(children, index).cast()) };
-        }
-    }
-    unsafe {
-        fixup_plan((*plan).lefttree);
-        fixup_plan((*plan).righttree);
-    }
-}
-
 pub(super) unsafe fn fixup_planned_statement(planned: *mut pg_sys::PlannedStmt) {
-    unsafe { fixup_plan((*planned).planTree) };
-    let subplans = unsafe { (*planned).subplans };
-    for index in 0..unsafe { pg_sys::list_length(subplans) } {
-        unsafe { fixup_plan(list_ptr(subplans, index).cast()) };
-    }
+    // SAFETY: the planner hook forwards its live result before returning it,
+    // and nothing else modifies it during this callback.
+    let mut statement = unsafe { PlannedStatement::new(&mut *planned) };
+    statement.for_each_custom_scan(|scan| {
+        if !registry::is_modify_scan_methods(unsafe { (*scan).methods }) {
+            return;
+        }
+        let mt = unsafe { list_ptr((*scan).custom_plans, 0) }
+            .cast::<pg_sys::ModifyTable>();
+        unsafe {
+            (*scan).custom_scan_tlist = (*mt).plan.targetlist;
+            (*scan).scan.plan.targetlist = make_var_targetlist((*mt).plan.targetlist);
+        }
+    });
 }

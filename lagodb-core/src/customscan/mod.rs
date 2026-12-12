@@ -11,6 +11,7 @@ mod filter;
 mod gucs;
 mod methods;
 mod plan_data;
+mod planned_statement;
 mod planning;
 pub mod provider;
 
@@ -22,6 +23,7 @@ pub use methods::{
     ReScanCustomScan, SerialCustomScanCallbacks,
 };
 pub use plan_data::ScanPurpose;
+pub use planned_statement::PlannedStatement;
 
 pub mod modify;
 

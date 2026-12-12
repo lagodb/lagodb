@@ -23,6 +23,7 @@ mod table_scan_filter;
 mod upper_candidate;
 mod upper_catalog;
 mod upper_plan;
+mod window_slot_labels;
 mod window_stage;
 
 use pgrx::pg_sys;
@@ -30,6 +31,7 @@ use pgrx::pg_sys;
 use super::error::QueryHostError;
 
 pub(super) use materialize::plan_custom_path;
+pub(super) use window_slot_labels::WindowSlotLabels;
 
 pub(super) unsafe fn set_rel_pathlist(
     root: *mut pg_sys::PlannerInfo,

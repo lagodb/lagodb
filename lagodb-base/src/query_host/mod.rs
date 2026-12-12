@@ -26,6 +26,12 @@ pub(crate) fn init() {
     methods::register();
 }
 
+/// Finish the query-offload CustomScans of a planned statement, after
+/// `standard_planner` returns it to the planner hook.
+pub(crate) unsafe fn finish_planned_statement(planned: *mut pg_sys::PlannedStmt) {
+    unsafe { planning::WindowSlotLabels::install(planned) }
+}
+
 pub(crate) unsafe fn create_upper_paths(
     root: *mut pg_sys::PlannerInfo,
     stage: pg_sys::UpperRelationKind::Type,
