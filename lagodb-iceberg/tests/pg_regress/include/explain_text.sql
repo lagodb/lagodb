@@ -1,6 +1,7 @@
 -- Text EXPLAIN helper that preserves plan shape while masking unstable
 -- PostgreSQL and LagoDB metrics and pure PG15-PG18 EXPLAIN wording
--- differences (InitPlan returns/$N references and PG18 named WindowAgg lines).
+-- differences (InitPlan returns/$N references, EXISTS(SubPlan N) vs.
+-- (SubPlan N), and PG18 named WindowAgg lines).
 CREATE FUNCTION pg_temp.explain_text(
     query text,
     analyze_plan boolean DEFAULT false,
@@ -40,6 +41,7 @@ BEGIN
         END IF;
         ln := regexp_replace(ln, '\mOVER w\d+\M', 'OVER (?)', 'g');
         ln := regexp_replace(ln, '(InitPlan \d+) \(returns [^)]+\)', '\1');
+        ln := regexp_replace(ln, 'EXISTS\(SubPlan (\d+)\)', '(SubPlan \1)', 'g');
 
         indent := length(ln) - length(ltrim(ln, ' '));
         IF ln ~ '^\s*(->  )?Custom Scan \(LagoDB Query Offload\)' THEN

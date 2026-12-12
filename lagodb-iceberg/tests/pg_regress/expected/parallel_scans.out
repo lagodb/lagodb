@@ -34,7 +34,8 @@ SET parallel_leader_participation = off;
 \i include/explain_text.sql
 -- Text EXPLAIN helper that preserves plan shape while masking unstable
 -- PostgreSQL and LagoDB metrics and pure PG15-PG18 EXPLAIN wording
--- differences (InitPlan returns/$N references and PG18 named WindowAgg lines).
+-- differences (InitPlan returns/$N references, EXISTS(SubPlan N) vs.
+-- (SubPlan N), and PG18 named WindowAgg lines).
 CREATE FUNCTION pg_temp.explain_text(
     query text,
     analyze_plan boolean DEFAULT false,
@@ -74,6 +75,7 @@ BEGIN
         END IF;
         ln := regexp_replace(ln, '\mOVER w\d+\M', 'OVER (?)', 'g');
         ln := regexp_replace(ln, '(InitPlan \d+) \(returns [^)]+\)', '\1');
+        ln := regexp_replace(ln, 'EXISTS\(SubPlan (\d+)\)', '(SubPlan \1)', 'g');
 
         indent := length(ln) - length(ltrim(ln, ' '));
         IF ln ~ '^\s*(->  )?Custom Scan \(LagoDB Query Offload\)' THEN
@@ -103,7 +105,7 @@ BEGIN
             ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
                                  'actual rows=N loops=N');
             ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
-            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): [1-9][0-9]*', '\1: N');
             IF mask_local_memory THEN
                 ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
                                      '\1: N');
@@ -425,8 +427,9 @@ SET max_parallel_workers_per_gather = 2;
 --
 -- Schema 1 and the current schema share id/body names; this local subset
 -- reverses the definition order and keeps an unused removed column unbound.
+-- C collation keeps the text range filter pushable into the worker scans.
 CREATE FOREIGN TABLE fdw_historical (
-    body text,
+    body text COLLATE "C",
     id integer,
     removed integer
 )

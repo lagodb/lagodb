@@ -4,9 +4,6 @@
 -- Window aggregates, frames, window run conditions, bigint ranking functions
 -- (row_number, rank, dense_rank), and DISTINCT over windows for managed
 -- Iceberg query offload.
--- PostgreSQL 15 has no zero-cost trivial SubqueryScan optimization, so its
--- forced DerivedRelationCandidate absorbs the outer Sort/Projection on two
--- derived windowed subqueries; _1.out is the PostgreSQL 15 output.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_windows.sql covers window functions, frames, run
@@ -54,10 +51,10 @@ WHERE rk <= 1
 ORDER BY warehouse, item_id;
                                                       QUERY PLAN                                                       
 -----------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: inventory.warehouse COLLATE "C", inventory.item_id
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
          ->  Filter
                Filter: (rank() OVER (PARTITION BY warehouse ORDER BY SUM(quantity) DESC NULLS FIRST) <= runtime value)
                ->  WindowAgg
@@ -191,7 +188,7 @@ ORDER BY item_id, stock_date;
                                                                                                                                QUERY PLAN                                                                                                                                
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Sort
-   Sort Key: inventory.item_id, inventory.stock_date
+   Sort Key: w.item_id, w.stock_date
    ->  Custom Scan (LagoDB Query Offload)
          Engine: DataFusion
          ->  Projection

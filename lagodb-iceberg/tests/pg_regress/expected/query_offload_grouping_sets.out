@@ -4,9 +4,6 @@
 -- GROUPING SETS / ROLLUP / GROUPING(...) bitmasks, derived grouped subqueries,
 -- keyless joins with NUMERIC rounding and ASCII upper/lower under C collation,
 -- and DISTINCT composed with grouping for managed Iceberg query offload.
--- PostgreSQL 15 has no zero-cost trivial SubqueryScan optimization, so its
--- forced DerivedRelationCandidate absorbs the outer Sort/Limit on the single
--- grouped subquery; _1.out is the PostgreSQL 15 output.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, derived grouped
@@ -24,7 +21,8 @@ SET search_path = query_offload_grouping_sets, public;
 \i include/explain_text.sql
 -- Text EXPLAIN helper that preserves plan shape while masking unstable
 -- PostgreSQL and LagoDB metrics and pure PG15-PG18 EXPLAIN wording
--- differences (InitPlan returns/$N references and PG18 named WindowAgg lines).
+-- differences (InitPlan returns/$N references, EXISTS(SubPlan N) vs.
+-- (SubPlan N), and PG18 named WindowAgg lines).
 CREATE FUNCTION pg_temp.explain_text(
     query text,
     analyze_plan boolean DEFAULT false,
@@ -64,6 +62,7 @@ BEGIN
         END IF;
         ln := regexp_replace(ln, '\mOVER w\d+\M', 'OVER (?)', 'g');
         ln := regexp_replace(ln, '(InitPlan \d+) \(returns [^)]+\)', '\1');
+        ln := regexp_replace(ln, 'EXISTS\(SubPlan (\d+)\)', '(SubPlan \1)', 'g');
 
         indent := length(ln) - length(ltrim(ln, ' '));
         IF ln ~ '^\s*(->  )?Custom Scan \(LagoDB Query Offload\)' THEN
@@ -93,7 +92,7 @@ BEGIN
             ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
                                  'actual rows=N loops=N');
             ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
-            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): [1-9][0-9]*', '\1: N');
             IF mask_local_memory THEN
                 ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
                                      '\1: N');
@@ -154,12 +153,12 @@ ORDER BY warehouse, item_id
 LIMIT 100;
                                                                                                                                                                                                                                            QUERY PLAN                                                                                                                                                                                                                                           
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Limit
-   ->  Sort
-         Sort Key: inventory.warehouse COLLATE "C", inventory.item_id
-         ->  Custom Scan (LagoDB Query Offload)
-               Engine: DataFusion
-               PostgreSQL Expression Fallbacks: 1
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   PostgreSQL Expression Fallbacks: 1
+   ->  Limit
+         ->  Sort
+               Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
                ->  Filter
                      Filter: (PostgreSQL expression AND (CASE WHEN (SUM(CASE WHEN (stock_date < runtime value) THEN quantity ELSE runtime value END) > runtime value) THEN (((SUM(CASE WHEN (stock_date >= runtime value) THEN quantity ELSE runtime value END))::decimal(19, 0) * runtime value::decimal(4, 3)) / (SUM(CASE WHEN (stock_date < runtime value) THEN quantity ELSE runtime value END))::decimal(19, 0)) ELSE runtime value::decimal(1, 0) END <= runtime value::decimal(28, 7)))
                      ->  Aggregate

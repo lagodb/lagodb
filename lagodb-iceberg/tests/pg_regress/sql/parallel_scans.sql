@@ -221,8 +221,9 @@ SET max_parallel_workers_per_gather = 2;
 
 -- Schema 1 and the current schema share id/body names; this local subset
 -- reverses the definition order and keeps an unused removed column unbound.
+-- C collation keeps the text range filter pushable into the worker scans.
 CREATE FOREIGN TABLE fdw_historical (
-    body text,
+    body text COLLATE "C",
     id integer,
     removed integer
 )

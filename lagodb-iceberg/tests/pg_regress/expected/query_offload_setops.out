@@ -324,14 +324,12 @@ ORDER BY u.id;
                Aggregates: COUNT(*), SUM(((i.price)::numeric(12, 2))::numeric)
                ->  UNION
                      ->  Projection
-                           ->  Projection
-                                 ->  Table Scan on item i
-                                       Access Method: iceberg
+                           ->  Table Scan on item i
+                                 Access Method: iceberg
                      ->  Projection
-                           ->  Projection
-                                 ->  Table Scan on inventory v
-                                       Access Method: iceberg
-(16 rows)
+                           ->  Table Scan on inventory v
+                                 Access Method: iceberg
+(14 rows)
 
 SELECT u.id, count(*) AS sources, sum(u.measure) AS measure
 FROM (SELECT i.item_id::bigint AS id, i.price AS measure

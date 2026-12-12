@@ -46,7 +46,8 @@ SET search_path = query_offload_foreign, public;
 \i include/explain_text.sql
 -- Text EXPLAIN helper that preserves plan shape while masking unstable
 -- PostgreSQL and LagoDB metrics and pure PG15-PG18 EXPLAIN wording
--- differences (InitPlan returns/$N references and PG18 named WindowAgg lines).
+-- differences (InitPlan returns/$N references, EXISTS(SubPlan N) vs.
+-- (SubPlan N), and PG18 named WindowAgg lines).
 CREATE FUNCTION pg_temp.explain_text(
     query text,
     analyze_plan boolean DEFAULT false,
@@ -86,6 +87,7 @@ BEGIN
         END IF;
         ln := regexp_replace(ln, '\mOVER w\d+\M', 'OVER (?)', 'g');
         ln := regexp_replace(ln, '(InitPlan \d+) \(returns [^)]+\)', '\1');
+        ln := regexp_replace(ln, 'EXISTS\(SubPlan (\d+)\)', '(SubPlan \1)', 'g');
 
         indent := length(ln) - length(ltrim(ln, ' '));
         IF ln ~ '^\s*(->  )?Custom Scan \(LagoDB Query Offload\)' THEN
@@ -115,7 +117,7 @@ BEGIN
             ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
                                  'actual rows=N loops=N');
             ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
-            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): \d+', '\1: N');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): [1-9][0-9]*', '\1: N');
             IF mask_local_memory THEN
                 ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
                                      '\1: N');
@@ -451,7 +453,11 @@ WHERE ln ~ 'Execution Mode:';
 (1 row)
 
 ROLLBACK;
-SELECT btrim(ln) AS plan_line
+SELECT regexp_replace(
+           btrim(ln),
+           '^(Selected File Bytes): [1-9][0-9]*$',
+           '\1: N'
+       ) AS plan_line
 FROM pg_temp.explain_text($$
 SELECT group_key, count(*) AS rows, sum(measure) AS total
 FROM parallel_source
@@ -459,7 +465,7 @@ WHERE id >= 1
 GROUP BY group_key
 ORDER BY group_key
 $$, analyze_plan => true, mask_local_memory => true) AS ln
-WHERE ln ~ 'Execution Mode:|Maximum Launched Workers:|Parallel Runs:|Peak Memory Bytes:|Actual Input Rows:|Scan Tasks:|Data Files Selected:|Pushed Filter:';
+WHERE ln ~ 'Execution Mode:|Maximum Launched Workers:|Parallel Runs:|Peak Memory Bytes:|Actual Input Rows:|Scan Tasks:|Data Files Selected:|Selected File Bytes:|Pushed Filter:';
                     plan_line                    
 -------------------------------------------------
  Execution Mode: Parallel
@@ -472,7 +478,8 @@ WHERE ln ~ 'Execution Mode:|Maximum Launched Workers:|Parallel Runs:|Peak Memory
  Actual Input Rows: 33
  Scan Tasks: 33
  Data Files Selected: 33
-(10 rows)
+ Selected File Bytes: N
+(11 rows)
 
 SELECT group_key, count(*) AS rows, sum(measure) AS total
 FROM parallel_source
@@ -556,12 +563,12 @@ SELECT a.id, a.record, a.items, a.labels, a.indexed, a.structured, b.numbers,
        a.numbers AS imported_numbers
 FROM rows_v2 a
 JOIN explicit_jsonb b ON a.id = b.id;
-SELECT count(*) AS matched_rows
-FROM nested_fdw_rows a FULL JOIN nested_join_rows b USING (id)
-WHERE a IS NOT DISTINCT FROM b;
- matched_rows 
---------------
-            3
+SELECT count(*) AS total_rows,
+       count(*) FILTER (WHERE a IS NOT DISTINCT FROM b) AS matched_rows
+FROM nested_fdw_rows a FULL JOIN nested_join_rows b USING (id);
+ total_rows | matched_rows 
+------------+--------------
+          3 |            3
 (1 row)
 
 -- Write nested values, then read the committed Parquet output through offload.
@@ -599,14 +606,17 @@ CREATE TEMP TABLE nested_written_rows AS
 SELECT a.id, a.record, a.items, a.labels, a.indexed, a.structured, b.numbers
 FROM nested_writable a
 JOIN nested_writable b ON a.id = b.id WHERE a.id > 10;
-SELECT count(*) AS matched_rows
-FROM nested_written_rows a JOIN nested_fdw_rows b ON a.id = b.id + 10
-WHERE ROW(a.record, a.items, a.labels, a.indexed, a.structured, a.numbers)
-      IS NOT DISTINCT FROM
-      ROW(b.record, b.items, b.labels, b.indexed, b.structured, b.numbers);
- matched_rows 
---------------
-            3
+SELECT count(*) AS total_rows,
+       count(*) FILTER (
+           WHERE a.id = b.id + 10
+             AND ROW(a.record, a.items, a.labels, a.indexed, a.structured, a.numbers)
+                 IS NOT DISTINCT FROM
+                 ROW(b.record, b.items, b.labels, b.indexed, b.structured, b.numbers)
+       ) AS matched_rows
+FROM nested_written_rows a FULL JOIN nested_fdw_rows b ON a.id = b.id + 10;
+ total_rows | matched_rows 
+------------+--------------
+          3 |            3
 (1 row)
 
 DROP TABLE nested_written_rows;
@@ -762,12 +772,12 @@ WHERE ln ~ 'Execution Mode:|Maximum Launched Workers:';
 CREATE TEMP TABLE nested_parallel_rows AS
 SELECT a.id, b.value FROM batches a
 JOIN batches b ON a.id = b.id;
-SELECT count(*) AS matched_rows
-FROM nested_serial_rows a FULL JOIN nested_parallel_rows b USING (id)
-WHERE a IS NOT DISTINCT FROM b;
- matched_rows 
---------------
-         4097
+SELECT count(*) AS total_rows,
+       count(*) FILTER (WHERE a IS NOT DISTINCT FROM b) AS matched_rows
+FROM nested_serial_rows a FULL JOIN nested_parallel_rows b USING (id);
+ total_rows | matched_rows 
+------------+--------------
+       4097 |         4097
 (1 row)
 
 DROP TABLE nested_parallel_rows;
@@ -820,12 +830,12 @@ CREATE TEMP TABLE nanos_offload AS
 SELECT a.id, a.detail, a.ts, a.tz FROM nanos a
 JOIN nanos b ON a.id = b.id;
 -- Whole-row equality includes id, including the all-NULL payload at id=9.
-SELECT count(*) AS matched_rows
-FROM nanos_pg a FULL JOIN nanos_offload b USING (id)
-WHERE a IS NOT DISTINCT FROM b;
- matched_rows 
---------------
-            9
+SELECT count(*) AS total_rows,
+       count(*) FILTER (WHERE a IS NOT DISTINCT FROM b) AS matched_rows
+FROM nanos_pg a FULL JOIN nanos_offload b USING (id);
+ total_rows | matched_rows 
+------------+--------------
+          9 |            9
 (1 row)
 
 -- Nanosecond equality stays in PG even when some source values are aligned.
