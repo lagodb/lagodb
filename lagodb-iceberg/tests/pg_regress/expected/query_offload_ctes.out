@@ -405,9 +405,10 @@ ORDER BY 1;
 (1 row)
 
 -- A CTE read by the query and by a correlated scalar subquery the restriction
--- of a CTE reference compares with: the restriction stays with PostgreSQL, so
--- PostgreSQL's plan of the CTE stays and only the CTE's body offloads.
--- Customer 2 alone exceeds 1.2 times its channel's average.
+-- of a CTE reference compares with: the restriction is joined above the CTE
+-- reference as above a table, the SubPlan's plan is dropped with
+-- PostgreSQL's plan of the CTE, and the engine computes the CTE once for both
+-- readers. Customer 2 alone exceeds 1.2 times its channel's average.
 EXPLAIN (COSTS OFF)
 WITH customer_total AS (
     SELECT customer_id, channel, sum(amount) AS total
@@ -421,29 +422,40 @@ WHERE t.total > (SELECT avg(t2.total) * 1.2
                  FROM customer_total AS t2
                  WHERE t2.channel = t.channel)
 ORDER BY 1;
-                           QUERY PLAN                            
------------------------------------------------------------------
+                                                        QUERY PLAN                                                         
+---------------------------------------------------------------------------------------------------------------------------
  Sort
    Sort Key: t.customer_id
-   CTE customer_total
-     ->  Custom Scan (LagoDB Query Offload)
-           Engine: DataFusion
-           ->  Aggregate
-                 Group Key: customer_id, channel
-                 Aggregates: SUM(amount)
-                 ->  Table Scan on sale
-                       Access Method: iceberg
-   ->  Hash Join
-         Hash Cond: (c.customer_id = t.customer_id)
-         ->  Custom Scan (lagodb-iceberg) on customer c
-         ->  Hash
-               ->  CTE Scan on customer_total t
-                     Filter: (total > (SubPlan 2))
-                     SubPlan 2
-                       ->  Aggregate
-                             ->  CTE Scan on customer_total t2
-                                   Filter: (channel = t.channel)
-(20 rows)
+   ->  Result
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Materialize CTEs
+                           ->  CTE
+                                 CTE Name: cte1
+                                 ->  Aggregate
+                                       Group Key: sale.customer_id, sale.channel
+                                       Aggregates: SUM(sale.amount)
+                                       ->  Table Scan on sale
+                                             Access Method: iceberg
+                           ->  Hash Join
+                                 Join Type: Inner
+                                 Hash Cond: sale.customer_id = c.customer_id
+                                 ->  Filter
+                                       Filter: (SUM(sale.amount) > (AVG(SUM(sale.amount)) * runtime value::decimal(2, 1)))
+                                       ->  Hash Join
+                                             Join Type: Left
+                                             Hash Cond: sale.channel = sale.channel
+                                             ->  CTE Scan
+                                                   CTE Name: cte1
+                                             ->  Aggregate
+                                                   Group Key: sale.channel
+                                                   Aggregates: AVG(SUM(sale.amount))
+                                                   ->  CTE Scan
+                                                         CTE Name: cte1
+                                 ->  Table Scan on customer c
+                                       Access Method: iceberg
+(31 rows)
 
 WITH customer_total AS (
     SELECT customer_id, channel, sum(amount) AS total
@@ -463,9 +475,9 @@ ORDER BY 1;
 (1 row)
 
 -- A CTE read by the query and by a correlated scalar subquery on a table:
--- PostgreSQL may also evaluate the SubPlan the engine joins, so its
--- reference is not the engine's, and the query does not offload rather than
--- compute the CTE twice. Customer 1 alone sells over 10 times its id.
+-- the engine joins the subquery and PostgreSQL's plan of the SubPlan is
+-- dropped, so every reference of the CTE is the engine's and it is computed
+-- once. Customer 1 alone sells over 10 times its id.
 EXPLAIN (COSTS OFF)
 WITH customer_total AS (
     SELECT customer_id, channel, sum(amount) AS total
@@ -479,29 +491,40 @@ WHERE c.customer_id < (SELECT sum(t2.total) / 10
                        FROM customer_total AS t2
                        WHERE t2.customer_id = c.customer_id)
 ORDER BY 1, 3;
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                                                                QUERY PLAN                                                                
+------------------------------------------------------------------------------------------------------------------------------------------
  Sort
    Sort Key: t.customer_id, t.total
-   CTE customer_total
-     ->  Custom Scan (LagoDB Query Offload)
-           Engine: DataFusion
-           ->  Aggregate
-                 Group Key: customer_id, channel
-                 Aggregates: SUM(amount)
-                 ->  Table Scan on sale
-                       Access Method: iceberg
-   ->  Hash Join
-         Hash Cond: (t.customer_id = c.customer_id)
-         ->  CTE Scan on customer_total t
-         ->  Hash
-               ->  Custom Scan (lagodb-iceberg) on customer c
-                     Filter: ((customer_id)::numeric < (SubPlan 2))
-                     SubPlan 2
-                       ->  Aggregate
-                             ->  CTE Scan on customer_total t2
-                                   Filter: (customer_id = c.customer_id)
-(20 rows)
+   ->  Result
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Projection
+                     ->  Materialize CTEs
+                           ->  CTE
+                                 CTE Name: cte1
+                                 ->  Aggregate
+                                       Group Key: sale.customer_id, sale.channel
+                                       Aggregates: SUM(sale.amount)
+                                       ->  Table Scan on sale
+                                             Access Method: iceberg
+                           ->  Hash Join
+                                 Join Type: Inner
+                                 Hash Cond: sale.customer_id = c.customer_id
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                                 ->  Filter
+                                       Filter: ((c.customer_id)::decimal(10, 0) < (SUM(SUM(sale.amount)) / runtime value::decimal(2, 0)))
+                                       ->  Hash Join
+                                             Join Type: Left
+                                             Hash Cond: c.customer_id = sale.customer_id
+                                             ->  Table Scan on customer c
+                                                   Access Method: iceberg
+                                             ->  Aggregate
+                                                   Group Key: sale.customer_id
+                                                   Aggregates: SUM(SUM(sale.amount))
+                                                   ->  CTE Scan
+                                                         CTE Name: cte1
+(31 rows)
 
 WITH customer_total AS (
     SELECT customer_id, channel, sum(amount) AS total

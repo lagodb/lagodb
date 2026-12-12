@@ -391,9 +391,8 @@ impl RelationTreePlanner {
         let mut node = RelationNode::aggregate(input.node, parts, groups);
         if let Some(predicate) = having {
             let estimated_rows = unsafe { UpperStage::GroupAgg.rows(root) }?;
-            let role = self.role;
             self.init_plans
-                .extend(joined.iter().map(|&(plan_id, _)| (plan_id, role)));
+                .extend(joined.iter().map(|&(plan_id, _)| plan_id));
             node = RelationNode::Having {
                 input: Box::new(Self::join_init_plans(
                     node,

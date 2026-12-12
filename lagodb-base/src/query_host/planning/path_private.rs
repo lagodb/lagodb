@@ -17,14 +17,15 @@ use pgrx::pg_sys;
 
 use crate::query_host::error::QueryHostError;
 
-/// What happens to PostgreSQL's InitPlans when `PlanCustomPath` turns the
-/// path into its CustomScan: the plans the CustomScan computes for every
-/// reader are dropped (`AbsorbedInitPlans`), and those PostgreSQL still
-/// computes for the levels it omits join its level's (`PostgresInitPlans`).
+/// What happens to PostgreSQL's plans when `PlanCustomPath` turns the path
+/// into its CustomScan: the plans it consumes are dropped (`DroppedPlans`),
+/// and the InitPlans PostgreSQL still computes for the levels it omits join
+/// its level's (`PostgresInitPlans`).
 #[derive(Clone, Copy)]
-pub(super) struct InitPlanHandoff<'a> {
-    /// PostgreSQL's plan ids of the InitPlans the CustomScan replaces.
-    pub(super) absorbed: &'a [i32],
+pub(super) struct PlanHandoff<'a> {
+    /// PostgreSQL's plan ids of the CTEs, InitPlans and SubPlans the
+    /// CustomScan consumes.
+    pub(super) consumed: &'a [i32],
     /// The InitPlans of omitted levels that move to the CustomScan's level.
     pub(super) adopted: &'a [*mut pg_sys::SubPlan],
 }
@@ -34,8 +35,8 @@ pub(super) struct QueryPathPrivate<'plan> {
     selected_plan: &'plan pg_sys::List,
     runtime_exprs: Box<[*mut pg_sys::Expr]>,
     scan_target_exprs: Box<[*mut pg_sys::Expr]>,
-    /// PostgreSQL's plan ids of the InitPlans the CustomScan replaces.
-    absorbed_init_plans: Box<[i32]>,
+    /// PostgreSQL's plan ids of the plans the CustomScan consumes.
+    consumed_plans: Box<[i32]>,
     /// The InitPlans of omitted levels that move to the CustomScan's level
     /// (`PostgresInitPlans`).
     postgres_init_plans: Box<[*mut pg_sys::SubPlan]>,
@@ -56,7 +57,7 @@ impl<'plan> QueryPathPrivate<'plan> {
         scans: &[PlannedTableScan<'_>],
         runtime_exprs: &[*mut pg_sys::Expr],
         scan_target_exprs: &[*mut pg_sys::Expr],
-        init_plans: InitPlanHandoff<'_>,
+        plans: PlanHandoff<'_>,
     ) -> Result<*mut pg_sys::List, QueryHostError> {
         if runtime_exprs.len() != query.runtime_values().len() {
             return Err(QueryHostError::invalid_plan(
@@ -80,14 +81,14 @@ impl<'plan> QueryPathPrivate<'plan> {
                 writer.append_list(expr_list(runtime_exprs.iter().copied()));
                 writer.append_list(expr_list(scan_target_exprs.iter().copied()));
             }
-            writer.append_count(init_plans.absorbed.len());
-            for &plan_id in init_plans.absorbed {
+            writer.append_count(plans.consumed.len());
+            for &plan_id in plans.consumed {
                 writer.append_i32(plan_id);
             }
             // SAFETY: the planner owns the SubPlans for the whole statement.
             unsafe {
                 writer.append_list(expr_list(
-                    init_plans.adopted.iter().map(|&subplan| subplan.cast()),
+                    plans.adopted.iter().map(|&subplan| subplan.cast()),
                 ));
             }
             Ok::<_, PlanDataError>(())
@@ -107,8 +108,8 @@ impl<'plan> QueryPathPrivate<'plan> {
             let selected_plan: &'plan pg_sys::List = unsafe { &*selected_plan };
             let runtime_exprs = Self::read_expressions(reader)?;
             let scan_target_exprs = Self::read_expressions(reader)?;
-            let absorbed_count = reader.read_count()?;
-            let absorbed_init_plans = (0..absorbed_count)
+            let consumed_count = reader.read_count()?;
+            let consumed_plans = (0..consumed_count)
                 .map(|_| reader.read_i32())
                 .collect::<Result<_, _>>()?;
             let postgres_init_plans = Self::read_expressions(reader)?
@@ -119,7 +120,7 @@ impl<'plan> QueryPathPrivate<'plan> {
                 selected_plan,
                 runtime_exprs,
                 scan_target_exprs,
-                absorbed_init_plans,
+                consumed_plans,
                 postgres_init_plans,
             })
         };
@@ -155,9 +156,9 @@ impl<'plan> QueryPathPrivate<'plan> {
     }
 
     #[inline]
-    pub(super) fn init_plans(&self) -> InitPlanHandoff<'_> {
-        InitPlanHandoff {
-            absorbed: &self.absorbed_init_plans,
+    pub(super) fn plan_handoff(&self) -> PlanHandoff<'_> {
+        PlanHandoff {
+            consumed: &self.consumed_plans,
             adopted: &self.postgres_init_plans,
         }
     }
@@ -198,7 +199,7 @@ impl<'plan> QueryPathPrivate<'plan> {
                 selected.scans(),
                 &runtime_exprs,
                 &self.scan_target_exprs,
-                self.init_plans(),
+                self.plan_handoff(),
             )
         }
     }

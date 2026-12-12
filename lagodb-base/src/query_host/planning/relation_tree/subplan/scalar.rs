@@ -17,8 +17,17 @@
 //! ([`ScopeCorrelation`]); a correlated Param anywhere else declines. Its
 //! joins must be inner joins: an equality on a relation an outer join
 //! NULL-extends does not commute with grouping above that join.
+//!
+//! Each outer row matches at most one group, so the joins give every outer
+//! row the value its SubPlan would, wherever the SubPlan sits in the
+//! restriction, and a restriction reading several is joined to each
+//! subquery in turn, as DataFusion's `ScalarSubqueryToJoin` does. The value
+//! is computed for every outer row, which is no difference where PostgreSQL
+//! leaves the order of evaluation open, as in AND and OR; under a CASE or a
+//! COALESCE, whose branches PostgreSQL evaluates only for the rows reaching
+//! them, the restriction declines.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::ptr;
 
 use lagodb_core::expr::ExprType;
@@ -34,27 +43,32 @@ use crate::query_host::planning::expression::{
 };
 use crate::query_host::planning::query_shape::QueryShape;
 
-/// A restriction comparing a value with a correlated scalar subquery.
-#[derive(Clone, Copy)]
-pub(in crate::query_host::planning::relation_tree) struct LiftedScalarSubPlan {
+/// A restriction reading correlated scalar subqueries.
+pub(in crate::query_host::planning::relation_tree) struct LiftedScalarSubPlans {
     restriction: *mut pg_sys::RestrictInfo,
-    subplan: *mut pg_sys::SubPlan,
-    inner_root: *mut pg_sys::PlannerInfo,
+    subplans: Vec<ScalarSubPlan>,
 }
 
-impl LiftedScalarSubPlan {
+impl LiftedScalarSubPlans {
     pub(in crate::query_host::planning::relation_tree) const fn restriction(
-        self,
+        &self,
     ) -> *mut pg_sys::RestrictInfo {
         self.restriction
     }
 }
 
-/// The SubPlan of the lowered restriction, read as the subquery's value over
-/// the joined aggregate's outputs.
-struct ScalarSubqueryCatalog {
+/// One EXPR_SUBLINK SubPlan of a restriction, with the planner its subquery
+/// was planned in.
+#[derive(Clone, Copy)]
+struct ScalarSubPlan {
     subplan: *mut pg_sys::SubPlan,
-    value: ExecutionExpr,
+    inner_root: *mut pg_sys::PlannerInfo,
+}
+
+/// The SubPlans of the lowered restriction, each read as its subquery's
+/// value over the joined aggregate's outputs.
+struct ScalarSubqueryCatalog {
+    values: Vec<(*mut pg_sys::SubPlan, ExecutionExpr)>,
 }
 
 impl OutputCatalog for ScalarSubqueryCatalog {
@@ -62,10 +76,14 @@ impl OutputCatalog for ScalarSubqueryCatalog {
         &self,
         expression: *mut pg_sys::Expr,
     ) -> Option<&ExecutionExpr> {
-        // Lowering walks the restriction's own tree, so the SubPlan is this
-        // exact node.
-        ptr::eq(expression.cast::<pg_sys::SubPlan>(), self.subplan)
-            .then_some(&self.value)
+        // Lowering walks the restriction's own tree, so a SubPlan is one of
+        // these exact nodes.
+        self.values
+            .iter()
+            .find(|(subplan, _)| {
+                ptr::eq(expression.cast::<pg_sys::SubPlan>(), *subplan)
+            })
+            .map(|(_, value)| value)
     }
 
     /// The value is compared in the exact domain, where a NUMERIC aggregate
@@ -77,64 +95,127 @@ impl OutputCatalog for ScalarSubqueryCatalog {
 }
 
 impl RelationTreePlanner {
-    /// An operator clause one of whose two arguments is an EXPR_SUBLINK
-    /// SubPlan, the other containing no SubPlan.
-    pub(in crate::query_host::planning::relation_tree) unsafe fn extract_scalar_subplan(
+    /// A restriction whose SubPlans are all EXPR_SUBLINK SubPlans, none under
+    /// a CASE or COALESCE (see the module).
+    pub(in crate::query_host::planning::relation_tree) unsafe fn extract_scalar_subplans(
         root: *mut pg_sys::PlannerInfo,
         restriction: *mut pg_sys::RestrictInfo,
-    ) -> Option<LiftedScalarSubPlan> {
-        let clause = unsafe { (*restriction).clause };
-        if unsafe { (*clause).type_ } != pg_sys::NodeTag::T_OpExpr {
+    ) -> Option<LiftedScalarSubPlans> {
+        let mut subplans = Vec::<*mut pg_sys::SubPlan>::new();
+        if unsafe {
+            Self::scalar_subplan_walker(
+                (*restriction).clause.cast(),
+                (&raw mut subplans).cast(),
+            )
+        } {
             return None;
         }
-        let arguments = unsafe { (*clause.cast::<pg_sys::OpExpr>()).args };
-        if unsafe { pg_sys::list_length(arguments) } != 2 {
-            return None;
-        }
-        let [first, second] = [0, 1].map(|index| unsafe {
-            pg_sys::list_nth(arguments, index).cast::<pg_sys::Node>()
-        });
-        let is_scalar_subplan = |node: *mut pg_sys::Node| unsafe {
-            (*node).type_ == pg_sys::NodeTag::T_SubPlan
-                && (*node.cast::<pg_sys::SubPlan>()).subLinkType
-                    == pg_sys::SubLinkType::EXPR_SUBLINK
-        };
-        let (subplan, other) = if is_scalar_subplan(first) {
-            (first, second)
-        } else if is_scalar_subplan(second) {
-            (second, first)
-        } else {
-            return None;
-        };
-        if unsafe { pg_sys::contain_subplans(other) } {
-            return None;
-        }
-        let subplan = subplan.cast::<pg_sys::SubPlan>();
-        let inner_root = unsafe { Self::subplan_root(root, subplan) }?;
-        Some(LiftedScalarSubPlan {
+        let subplans = subplans
+            .into_iter()
+            .map(|subplan| {
+                Some(ScalarSubPlan {
+                    subplan,
+                    inner_root: unsafe { Self::subplan_root(root, subplan) }?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (!subplans.is_empty()).then_some(LiftedScalarSubPlans {
             restriction,
-            subplan,
-            inner_root,
+            subplans,
         })
     }
 
-    /// Replace `left`'s restriction over the subquery with a LEFT join to the
-    /// subquery's grouped aggregate and a Filter over the joined value.
-    pub(in crate::query_host::planning::relation_tree) unsafe fn wrap_scalar_subplan(
+    /// Collect the SubPlans of an expression into the vector `context`
+    /// points to; true, ending the walk, at one that cannot be lifted.
+    unsafe extern "C-unwind" fn scalar_subplan_walker(
+        node: *mut pg_sys::Node,
+        context: *mut c_void,
+    ) -> bool {
+        if node.is_null() {
+            return false;
+        }
+        match unsafe { (*node).type_ } {
+            pg_sys::NodeTag::T_SubPlan => {
+                let subplan = node.cast::<pg_sys::SubPlan>();
+                if unsafe { (*subplan).subLinkType }
+                    != pg_sys::SubLinkType::EXPR_SUBLINK
+                    || !unsafe { (*subplan).testexpr.is_null() }
+                {
+                    return true;
+                }
+                let subplans =
+                    unsafe { &mut *context.cast::<Vec<*mut pg_sys::SubPlan>>() };
+                subplans.push(subplan);
+                // Its arguments are the outer values of its correlation,
+                // which the join reads as columns.
+                false
+            }
+            // An AlternativeSubPlan is a boolean SubLink's.
+            pg_sys::NodeTag::T_AlternativeSubPlan => true,
+            pg_sys::NodeTag::T_CaseExpr | pg_sys::NodeTag::T_CoalesceExpr => unsafe {
+                pg_sys::contain_subplans(node)
+            },
+            _ => unsafe {
+                pg_sys::expression_tree_walker(
+                    node,
+                    Some(Self::scalar_subplan_walker),
+                    context,
+                )
+            },
+        }
+    }
+
+    /// Replace `left`'s restriction over the subqueries with a LEFT join to
+    /// each subquery's grouped aggregate and a Filter over the joined
+    /// values.
+    pub(in crate::query_host::planning::relation_tree) unsafe fn wrap_scalar_subplans(
         &mut self,
         outer_root: *mut pg_sys::PlannerInfo,
         left: RelationNode,
-        lifted: LiftedScalarSubPlan,
+        lifted: LiftedScalarSubPlans,
         estimated_rows: f64,
     ) -> Option<RelationNode> {
-        let LiftedScalarSubPlan {
-            restriction,
+        let mut current = left;
+        let mut values = Vec::with_capacity(lifted.subplans.len());
+        for scalar in lifted.subplans {
+            let (joined, value) =
+                unsafe { self.join_scalar_subquery(outer_root, current, scalar) }?;
+            current = joined;
+            values.push((scalar.subplan, value));
+        }
+        let catalog = ScalarSubqueryCatalog { values };
+        let predicate = unsafe {
+            self.expressions.lower(
+                (*lifted.restriction).clause.cast(),
+                ExpressionScope::relation_predicate(
+                    outer_root,
+                    &catalog,
+                    PredicateDomain::Exact,
+                ),
+            )
+        }
+        .ok()?;
+        Some(RelationNode::Filter {
+            input: Box::new(current),
+            predicates: vec![predicate],
+            estimated_rows,
+        })
+    }
+
+    /// `left` LEFT joined to the grouped aggregate of `scalar`'s subquery,
+    /// and the subquery's value over the joined outputs.
+    unsafe fn join_scalar_subquery(
+        &mut self,
+        outer_root: *mut pg_sys::PlannerInfo,
+        left: RelationNode,
+        scalar: ScalarSubPlan,
+    ) -> Option<(RelationNode, ExecutionExpr)> {
+        let ScalarSubPlan {
             subplan,
             inner_root,
-        } = lifted;
-        if !unsafe { (*subplan).testexpr.is_null() }
-            || !unsafe { QueryShape::of_level(&*inner_root) }
-                .supports_scalar_aggregate_subquery()
+        } = scalar;
+        if !unsafe { QueryShape::of_level(&*inner_root) }
+            .supports_scalar_aggregate_subquery()
         {
             return None;
         }
@@ -205,37 +286,22 @@ impl RelationTreePlanner {
         }
 
         let aggregate = RelationNode::aggregate(input, parts, aggregate_rows);
-        let catalog = ScalarSubqueryCatalog { subplan, value };
-        let predicate = unsafe {
-            self.expressions.lower(
-                (*restriction).clause.cast(),
-                ExpressionScope::relation_predicate(
-                    outer_root,
-                    &catalog,
-                    PredicateDomain::Exact,
-                ),
-            )
-        }
-        .ok()?;
         // Groups are distinct, so each outer row matches at most one. The
         // keys cover every group, which is what makes this LEFT join yield
         // the subquery's value per outer row.
         let outer_rows = left.estimated_rows();
-        Some(RelationNode::Filter {
-            input: Box::new(RelationNode::Join {
-                join_type: JoinType::Left,
-                left: Box::new(left),
-                right: Box::new(aggregate),
-                keys,
-                on_filters: Vec::new(),
-                null_aware: false,
-                mark: None,
-                estimated_key_rows: outer_rows,
-                estimated_rows: outer_rows,
-            }),
-            predicates: vec![predicate],
-            estimated_rows,
-        })
+        let joined = RelationNode::Join {
+            join_type: JoinType::Left,
+            left: Box::new(left),
+            right: Box::new(aggregate),
+            keys,
+            on_filters: Vec::new(),
+            null_aware: false,
+            mark: None,
+            estimated_key_rows: outer_rows,
+            estimated_rows: outer_rows,
+        };
+        Some((joined, value))
     }
 
     /// The subquery's one output expression.

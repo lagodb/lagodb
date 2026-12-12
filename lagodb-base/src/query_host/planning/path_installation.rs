@@ -18,7 +18,7 @@ use crate::query_host::gucs::{QueryOffloadMode, QueryPlanSettings, WorkMemBudget
 
 use super::custom_path::{QueryPathSpec, RelPathList};
 use super::parallel_safety::ParallelSafety;
-use super::path_private::{InitPlanHandoff, QueryPathPrivate};
+use super::path_private::{PlanHandoff, QueryPathPrivate};
 use super::planned_query::{PlannedQuery, PlannedScanInput};
 use super::provider_scan_planner::{PlannedScanRecord, ProviderScanPlanner};
 
@@ -268,8 +268,8 @@ impl QueryPathInstallation {
                 &planned_scans,
                 &runtime_exprs,
                 &self.planned.scan_target_exprs,
-                InitPlanHandoff {
-                    absorbed: &self.planned.absorbed_init_plans,
+                PlanHandoff {
+                    consumed: &self.planned.consumed_plans,
                     adopted: &self.planned.postgres_init_plans.subplans,
                 },
             )

@@ -213,9 +213,10 @@ WHERE s.kind = 'store' AND w.kind = 'web'
 ORDER BY 1;
 
 -- A CTE read by the query and by a correlated scalar subquery the restriction
--- of a CTE reference compares with: the restriction stays with PostgreSQL, so
--- PostgreSQL's plan of the CTE stays and only the CTE's body offloads.
--- Customer 2 alone exceeds 1.2 times its channel's average.
+-- of a CTE reference compares with: the restriction is joined above the CTE
+-- reference as above a table, the SubPlan's plan is dropped with
+-- PostgreSQL's plan of the CTE, and the engine computes the CTE once for both
+-- readers. Customer 2 alone exceeds 1.2 times its channel's average.
 EXPLAIN (COSTS OFF)
 WITH customer_total AS (
     SELECT customer_id, channel, sum(amount) AS total
@@ -244,9 +245,9 @@ WHERE t.total > (SELECT avg(t2.total) * 1.2
 ORDER BY 1;
 
 -- A CTE read by the query and by a correlated scalar subquery on a table:
--- PostgreSQL may also evaluate the SubPlan the engine joins, so its
--- reference is not the engine's, and the query does not offload rather than
--- compute the CTE twice. Customer 1 alone sells over 10 times its id.
+-- the engine joins the subquery and PostgreSQL's plan of the SubPlan is
+-- dropped, so every reference of the CTE is the engine's and it is computed
+-- once. Customer 1 alone sells over 10 times its id.
 EXPLAIN (COSTS OFF)
 WITH customer_total AS (
     SELECT customer_id, channel, sum(amount) AS total

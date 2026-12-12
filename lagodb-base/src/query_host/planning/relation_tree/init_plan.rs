@@ -8,36 +8,40 @@
 //!
 //! - The fragment's own level keeps its InitPlans, attached to its topmost
 //!   plan node (`SS_attach_initplans`).
-//! - A level the CustomScan omits, a subquery in FROM it covers or the body
-//!   of a CTE or InitPlan whose plan it drops, hands its InitPlans to the
-//!   CustomScan's level, as `set_plan_references` hands a removed level's
-//!   InitPlans to the plan replacing it (`clean_up_removed_plan_level`).
-//!   Its CTEs the tree does not read move with them, so a CTE scan in a
-//!   moved InitPlan still finds its CTE. The paths the CustomScan replaces
-//!   carried their cost only for a subquery in FROM, whose paths include its
-//!   level's InitPlans (`SS_charge_for_initplans`); a SubPlan, CTE or
-//!   InitPlan of the fragment's level is charged to every path of the level
-//!   alike, with the InitPlans below it.
-//! - A level whose plan PostgreSQL keeps apart from the CustomScan, a
-//!   SubPlan's query, sets its Params only inside that plan, so the tree
-//!   computes every InitPlan of it or declines
-//!   (`RelationTreePlanner::postgres_init_plans`). A CTE body is never kept
-//!   apart: the tree reads a CTE only when it absorbs it (`cte`).
+//! - A level the CustomScan omits, a subquery in FROM it covers, the body
+//!   of a CTE or InitPlan whose plan it drops or the subquery of a SubPlan
+//!   it lifts, whose plan it consumes (`consumed_plans`), hands its
+//!   InitPlans to the CustomScan's level, as `set_plan_references` hands a
+//!   removed level's InitPlans to the plan replacing it
+//!   (`clean_up_removed_plan_level`). Its CTEs the tree does not read move
+//!   with them, so a CTE scan in a moved InitPlan still finds its CTE. The
+//!   paths the CustomScan replaces carried their cost only for a subquery in
+//!   FROM, whose paths include its level's InitPlans
+//!   (`SS_charge_for_initplans`); a SubPlan, CTE or InitPlan of the
+//!   fragment's level is charged to every path of the level alike, with the
+//!   InitPlans below it.
+//! - A level read without a correlation, a correlated SubPlan's subquery the
+//!   tree decorrelates or a level below it, may read the Params the removed
+//!   correlation leaves without a setter, an InitPlan of it as well
+//!   (`RelationTreePlanner::reads_removed_correlation`). PostgreSQL could
+//!   not compute such an InitPlan for the CustomScan, so the tree computes
+//!   every InitPlan of the level, its lowering declining a read of those
+//!   Params, or declines (`RelationTreePlanner::postgres_init_plans`). A CTE
+//!   body is a level below the one owning its WITH clause, wherever the CTE
+//!   is read (`cte`).
 //!
 //! The tree computes a scalar InitPlan only its level's HAVING reads as
 //! DataFusion plans an uncorrelated scalar subquery
 //! (`ScalarSubqueryToJoin`): a keyless inner join with the grouped rows,
 //! below the HAVING. The join keeps each group only because the subquery
 //! returns exactly one row, which its shape proves: an aggregate without
-//! groups or HAVING, or a plain read of one such relation. In the fragment's
-//! level, the subqueries in FROM it covers and the CTE bodies it defines, it
+//! groups or HAVING, or a plain read of one such relation. In a level read
+//! without a correlation it computes every one it can. In any other level it
 //! does so only when the InitPlan reads a CTE of the query, which PostgreSQL
-//! would otherwise compute again for it. In a SubPlan's query, whose plan
-//! PostgreSQL may keep apart, it computes every one it can.
+//! would otherwise compute again for it.
 //!
-//! An InitPlan the tree computes has its plan dropped with the CustomScan,
-//! as an absorbed CTE's is, and only when its reader runs inside the
-//! CustomScan (`RelationTreePlanner::absorbed_init_plans`).
+//! An InitPlan the tree computes is consumed with the CustomScan, as an
+//! absorbed CTE is (`consumed_plans`).
 
 use std::ffi::{CStr, c_int, c_void};
 
@@ -45,7 +49,6 @@ use lagodb_query::plan::JoinType;
 use pgrx::pg_sys;
 
 use super::RelationTreePlanner;
-use super::cte::ScopeRole;
 use super::node::RelationNode;
 use super::subquery::{DerivedEstimate, DerivedExit};
 use crate::query_host::planning::expression::OutputValue;
@@ -94,8 +97,9 @@ impl RelationTreePlanner {
         }
         // Values below the grouping read PostgreSQL's parameter.
         let below = unsafe { Self::parameters_below_having(parse) };
-        // A level only the CustomScan runs leaves the rest to PostgreSQL.
-        let replaced = self.role == ScopeRole::Fragment;
+        // A level read without a correlation computes every one it can (see
+        // the module); any other leaves the rest to PostgreSQL.
+        let decorrelated = self.reads_removed_correlation(root);
         let mut plans = Vec::new();
         for subplan in unsafe { Self::list_expressions((*root).init_plans) } {
             let subplan = subplan.cast::<pg_sys::SubPlan>();
@@ -111,7 +115,7 @@ impl RelationTreePlanner {
             else {
                 continue;
             };
-            if replaced && !unsafe { Self::reads_outer_cte(one_row.query()) } {
+            if !decorrelated && !unsafe { Self::reads_outer_cte(one_row.query()) } {
                 continue;
             }
             plans.push(unsafe {
@@ -126,17 +130,17 @@ impl RelationTreePlanner {
     }
 
     /// The InitPlans PostgreSQL computes for the levels the CustomScan
-    /// omits: every one whose plan it keeps, given the `absorbed_init_plans`
-    /// it drops (see the module). `None` when a level PostgreSQL keeps apart
-    /// has an InitPlan the tree does not compute.
+    /// omits: every one whose plan it keeps, given the `consumed_plans` it
+    /// drops (see the module). `None` when a level read without a
+    /// correlation has an InitPlan the tree does not compute.
     pub(super) unsafe fn postgres_init_plans(
         &self,
-        absorbed_init_plans: &[i32],
+        consumed_plans: &[i32],
     ) -> Option<PostgresInitPlans> {
         let mut subplans = Vec::new();
         let mut cost = 0.0;
         for scope in self.scopes.iter().skip(1) {
-            if scope.role != ScopeRole::Fragment {
+            if self.reads_removed_correlation(scope.root) {
                 if !unsafe { self.computes_init_plans(scope.root) } {
                     return None;
                 }
@@ -147,7 +151,7 @@ impl RelationTreePlanner {
             {
                 let subplan = subplan.cast::<pg_sys::SubPlan>();
                 let subplan_ref = unsafe { &*subplan };
-                if absorbed_init_plans.contains(&subplan_ref.plan_id) {
+                if consumed_plans.contains(&subplan_ref.plan_id) {
                     continue;
                 }
                 if charged {
@@ -170,10 +174,7 @@ impl RelationTreePlanner {
             .all(|subplan| {
                 let subplan = unsafe { &*subplan.cast::<pg_sys::SubPlan>() };
                 subplan.subLinkType == pg_sys::SubLinkType::CTE_SUBLINK
-                    || self
-                        .init_plans
-                        .iter()
-                        .any(|&(plan_id, _)| plan_id == subplan.plan_id)
+                    || self.init_plans.contains(&subplan.plan_id)
             })
     }
 

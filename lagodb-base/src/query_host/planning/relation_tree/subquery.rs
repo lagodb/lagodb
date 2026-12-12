@@ -33,10 +33,7 @@ use std::ptr;
 use pgrx::pg_sys;
 
 use super::{RelationNode, RelationTreePlanner};
-use crate::query_host::planning::candidate::{
-    SingleRelationCandidate, SubqueryRelation,
-};
-use crate::query_host::planning::expression::{ExpressionScope, PredicateDomain};
+use crate::query_host::planning::candidate::SubqueryRelation;
 
 /// When a derived relation has an exit projection.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,46 +102,6 @@ impl RelationTreePlanner {
             root,
             range_table_index: subquery.range_table_index,
             input: Box::new(input),
-        })
-    }
-
-    /// `relation`, a subquery or CTE reference read as the derived relation
-    /// `node`, under the restrictions PostgreSQL left on it: for a subquery
-    /// those unsafe to push into it, such as a comparison of a window
-    /// output; for a CTE reference all of them, as its CteScan applies them.
-    /// They read its outer Vars, so its outputs must be registered.
-    pub(super) unsafe fn restrict_relation(
-        &mut self,
-        root: *mut pg_sys::PlannerInfo,
-        relation: *mut pg_sys::RelOptInfo,
-        node: RelationNode,
-    ) -> Option<RelationNode> {
-        let restrictions = unsafe { (*relation).baserestrictinfo };
-        if restrictions.is_null() {
-            return Some(node);
-        }
-        if !unsafe { SingleRelationCandidate::restrictions_are_safe(relation) } {
-            return None;
-        }
-        let count = unsafe { pg_sys::list_length(restrictions) };
-        let mut predicates = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let restriction = unsafe { pg_sys::list_nth(restrictions, index) }
-                .cast::<pg_sys::RestrictInfo>();
-            predicates.push(
-                unsafe {
-                    self.expressions.lower(
-                        (*restriction).clause.cast(),
-                        ExpressionScope::predicate(root, PredicateDomain::Exact),
-                    )
-                }
-                .ok()?,
-            );
-        }
-        Some(RelationNode::Filter {
-            input: Box::new(node),
-            predicates,
-            estimated_rows: unsafe { (*relation).rows },
         })
     }
 

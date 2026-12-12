@@ -2,10 +2,12 @@
 //!
 //! PostgreSQL plans the subquery once, with each correlated outer value as a
 //! PARAM_EXEC Param that the SubPlan sets per outer row (`build_subplan`,
-//! subselect.c). The decorrelated scope reads the subquery's relations
-//! without the equalities `inner_column = Param`; their inner columns are
-//! joined to the outer arguments, as the grouping columns of a scalar
-//! subquery's aggregate or the keys of a boolean one's mark join. The Params then have no
+//! subselect.c). The decorrelated scope reads the subquery's relations, its
+//! base relations, subqueries in FROM and CTE references alike
+//! (`restriction`), without the equalities `inner_column = Param`; their
+//! inner columns are joined to the outer arguments, as the grouping columns
+//! of a scalar subquery's aggregate or the keys of a boolean one's mark
+//! join. The Params then have no
 //! setter, so expression lowering declines every other reference to them,
 //! wherever PostgreSQL placed it: in this scope or in a subquery nested in it
 //! (`subquery_push_qual` pushes `s.c = $n` into a subquery in FROM).
@@ -17,7 +19,6 @@ use lagodb_core::expr::pg::{PgExprRef, PgOpExpr};
 use lagodb_query::plan::RelationValueRef;
 use pgrx::pg_sys;
 
-use super::super::cte::ScopeRole;
 use super::super::{RelationNode, RelationTreePlanner};
 use crate::query_host::planning::expression::QueryExpressionPlanner;
 
@@ -152,17 +153,13 @@ impl RelationTreePlanner {
         {
             return None;
         }
-        // PostgreSQL may also evaluate this SubPlan where the tree does not.
-        let role = self.enter_role(ScopeRole::SubPlan);
         let input = unsafe {
             self.build_scope_subtree(
                 inner_root,
                 Some(ScopeCorrelation::new(outer_root, subplan)),
                 false,
             )
-        };
-        self.role = role;
-        let input = input?;
+        }?;
         let completed =
             unsafe { self.finish_correlations(inner_root, left, &input) }?;
         Some((input, completed))
@@ -216,8 +213,8 @@ impl RelationTreePlanner {
         Some(uncorrelated)
     }
 
-    /// Record the decorrelated row estimate of one base relation in `root`.
-    pub(super) fn record_decorrelated_rows(
+    /// Record the decorrelated row estimate of one leaf relation in `root`.
+    pub(in crate::query_host::planning::relation_tree) fn record_decorrelated_rows(
         &mut self,
         root: *mut pg_sys::PlannerInfo,
         relation: *mut pg_sys::RelOptInfo,

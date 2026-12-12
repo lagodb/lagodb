@@ -1,11 +1,13 @@
 //! Shared PostgreSQL relation-tree extraction for query offload.
 
+mod consumed_plans;
 mod costing;
 mod cte;
 mod equivalence;
 mod init_plan;
 mod join_path;
 mod node;
+mod restriction;
 mod selected_path;
 mod set_operation;
 mod subplan;
@@ -24,7 +26,8 @@ use super::candidate::{
 };
 use super::expression::{ExpressionSourceCatalog, QueryExpressionPlanner};
 use super::planner_info::PlannerInfoExt;
-use cte::{CteCatalog, ScopeRole};
+use consumed_plans::ConsumedPlans;
+use cte::CteCatalog;
 use node::RelationNode;
 pub(super) use node::{MaterializedRelation, PlannedRelationInput};
 use subplan::ScopeCorrelation;
@@ -54,7 +57,6 @@ struct PlannerRelationScope {
     /// The correlation of a correlated subquery scope read without it. Its
     /// relations' restrictions and join rows then differ from PostgreSQL's.
     correlation: Option<ScopeCorrelation>,
-    role: ScopeRole,
 }
 
 /// Origin needed for planner-scope-local equivalence-class inspection.
@@ -74,12 +76,11 @@ pub(super) struct RelationTreePlanner {
     /// or a window passes through must be disjoint, so every node defining
     /// outputs numbers them from here.
     next_output: usize,
-    /// The role of the scopes imported now.
-    role: ScopeRole,
     ctes: CteCatalog,
-    /// The plan id of each scalar InitPlan the tree joins under a HAVING,
-    /// with the role of the level reading it.
-    init_plans: Vec<(i32, ScopeRole)>,
+    /// The plan id of each scalar InitPlan the tree joins under a HAVING.
+    init_plans: Vec<i32>,
+    /// The SubPlans of the restrictions the tree lifted.
+    consumed: ConsumedPlans,
 }
 
 /// The relation-tree input an RTI of a scope stands for. The members of an
@@ -178,9 +179,9 @@ impl RelationTreePlanner {
             scan_origins,
             expressions: QueryExpressionPlanner::new(sources),
             next_output: 0,
-            role: ScopeRole::Fragment,
             ctes: CteCatalog::default(),
             init_plans: Vec::new(),
+            consumed: ConsumedPlans::default(),
         })
     }
 
@@ -229,7 +230,6 @@ impl RelationTreePlanner {
         self.scan_origins
             .extend(mappings.iter().map(|_| ScanOrigin { root }));
         scope.correlation = correlation;
-        scope.role = self.role;
         self.scopes.push(scope);
         Some(())
     }
@@ -318,7 +318,6 @@ impl RelationTreePlanner {
             root,
             relations_by_rti: relations_by_rti.into_boxed_slice(),
             correlation: None,
-            role: ScopeRole::Fragment,
         })
     }
 
@@ -337,21 +336,21 @@ impl RelationTreePlanner {
     /// The planned tree over `root`, with the InitPlans PostgreSQL still
     /// computes for the levels the CustomScan omits
     /// (`postgres_init_plans`).
-    fn finish(self, root: RelationNode) -> Option<PlannedRelationTree> {
+    fn finish(mut self, root: RelationNode) -> Option<PlannedRelationTree> {
         // A CTE PostgreSQL still reads would be computed twice (`cte`).
         if !self.absorbs_every_cte() {
             return None;
         }
-        let absorbed_init_plans = self.absorbed_init_plans();
+        let consumed_plans = self.take_consumed_plans();
         let postgres_init_plans =
-            unsafe { self.postgres_init_plans(&absorbed_init_plans) }?;
+            unsafe { self.postgres_init_plans(&consumed_plans) }?;
         let computed_plans = self.computed_plans();
         Some(PlannedRelationTree {
             input: PlannedRelationInput {
                 root,
                 scan_count: self.scan_origins.len(),
                 ctes: self.ctes.into_definitions(),
-                absorbed_init_plans,
+                consumed_plans,
                 postgres_init_plans,
                 computed_plans,
             },
@@ -375,6 +374,22 @@ impl RelationTreePlanner {
     fn is_decorrelated(&self, root: *mut pg_sys::PlannerInfo) -> bool {
         self.scope(root)
             .is_some_and(|scope| scope.correlation.is_some())
+    }
+
+    /// Whether `root`'s level is read without a correlation, its own or an
+    /// enclosing level's. The equalities taken out leave their Params with
+    /// no setter, while any level below may still read one: a Var of an
+    /// outer query becomes a Param of that query's level wherever it is
+    /// read below it (`replace_outer_var`), in an InitPlan as well.
+    fn reads_removed_correlation(&self, root: *mut pg_sys::PlannerInfo) -> bool {
+        let mut level = root;
+        while !level.is_null() {
+            if self.is_decorrelated(level) {
+                return true;
+            }
+            level = unsafe { (*level).parent_root };
+        }
+        false
     }
 
     fn binding(
@@ -432,7 +447,9 @@ impl RelationTreePlanner {
                         self.build_set_operation_subquery(root, subquery)
                     },
                 }?;
-                unsafe { self.restrict_relation(root, subquery.input_rel, node) }
+                unsafe {
+                    self.restrict_relation(root, subquery.input_rel, node, allow_mark)
+                }
             }
             RelationBinding::Append(append) => {
                 if append.input_rel != relation {
@@ -445,7 +462,9 @@ impl RelationTreePlanner {
                     return None;
                 }
                 let node = unsafe { self.build_cte_reference(root, cte) }?;
-                unsafe { self.restrict_relation(root, cte.input_rel, node) }
+                unsafe {
+                    self.restrict_relation(root, cte.input_rel, node, allow_mark)
+                }
             }
         }
     }

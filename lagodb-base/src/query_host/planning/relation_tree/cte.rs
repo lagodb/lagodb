@@ -12,22 +12,19 @@
 //! same rows. A query without volatile functions may still return other rows
 //! when computed again (`array_agg` without ORDER BY, `row_number()` among
 //! peers), so the tree reads a CTE only when it absorbs every reference and
-//! PostgreSQL's plan of it is dropped: each reference's planner scope runs
-//! only inside the CustomScan, as the fragment's own scope, the subqueries in
-//! FROM it covers and the CTE bodies it defines do. A SubPlan the tree
-//! imported may also be evaluated by PostgreSQL elsewhere, so a reference in
-//! one is not absorbed, and a tree reading the CTE there does not offload.
-//! PostgreSQL keeps the plan in the InitPlans of the level owning the WITH
-//! clause, so a tree that does not cover that level, such as a correlated
-//! subquery's rescanned for each outer row, does not read the CTE either.
-//! A scalar InitPlan the tree joins (`init_plan`) reads under the role of the
-//! level whose HAVING compares with it, and is dropped exactly when a
-//! reference in that level would be absorbed. Every CTE and InitPlan
-//! absorbed is dropped where the CustomScan is created
-//! (`materialize::AbsorbedInitPlans`).
+//! PostgreSQL's plan of it is dropped. A reference counts in every scope the
+//! tree imports: the fragment's own, a subquery in FROM it covers, a CTE
+//! body it defines and the subquery of a SubPlan it lifts, whose plan it
+//! consumes with the CTE's (`consumed_plans`). A reference in a SubPlan
+//! PostgreSQL still evaluates is not in the tree, so a tree reading the CTE
+//! as well does not offload. PostgreSQL keeps the plan in the InitPlans of
+//! the level owning the WITH clause, so a tree that does not cover that
+//! level, such as a correlated subquery's rescanned for each outer row,
+//! does not read the CTE either. Every CTE absorbed is dropped where the
+//! CustomScan is created (`materialize::DroppedPlans`).
 
 use std::ffi::c_void;
-use std::{iter, mem, ptr};
+use std::{iter, ptr};
 
 use lagodb_core::query_contract::{CteId, OutputId, RelationInstanceId};
 use pgrx::pg_sys;
@@ -38,17 +35,6 @@ use super::subquery::DerivedEstimate;
 use super::{RelationBinding, RelationTreePlanner};
 use crate::query_host::planning::candidate::CteRelation;
 use crate::query_host::planning::expression::OutputValue;
-
-/// Where PostgreSQL would run a planner scope the tree imported, which
-/// decides whether the CTE references in it are absorbed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScopeRole {
-    /// A scope only the CustomScan runs: the fragment's own, a subquery in
-    /// FROM it covers, or the body of a CTE it defines.
-    Fragment,
-    /// An imported SubPlan, or a scope inside one.
-    SubPlan,
-}
 
 /// The CTE definitions of one tree, in an order where each body reads only
 /// the definitions before it.
@@ -70,6 +56,11 @@ impl CteCatalog {
 
     pub(super) fn into_definitions(self) -> Vec<PlannedCte> {
         self.definitions
+    }
+
+    /// PostgreSQL's plan id of each CTE the tree defines.
+    pub(super) fn plan_ids(&self) -> impl Iterator<Item = i32> + '_ {
+        self.relations.iter().map(|relation| relation.plan_id)
     }
 }
 
@@ -144,10 +135,7 @@ impl RelationTreePlanner {
                 .collect::<Vec<_>>();
         // Wherever its first reference is, the body runs once, inside the
         // CustomScan.
-        let role = self.enter_role(ScopeRole::Fragment);
-        let rows = unsafe { self.build_query_rows(cte.subroot, &targets, estimate) };
-        self.role = role;
-        let rows = rows?;
+        let rows = unsafe { self.build_query_rows(cte.subroot, &targets, estimate) }?;
         let id = CteId::from_index(self.ctes.definitions.len());
         self.ctes.definitions.push(PlannedCte {
             body: rows.node,
@@ -159,16 +147,10 @@ impl RelationTreePlanner {
         Some(id)
     }
 
-    /// Make `role` the role of the scopes imported from now on, returning
-    /// the role to restore.
-    pub(super) fn enter_role(&mut self, role: ScopeRole) -> ScopeRole {
-        mem::replace(&mut self.role, role)
-    }
-
     /// Whether the tree covers the level owning each CTE it defines and
-    /// absorbs every reference. A reference counts in a scope only the
-    /// CustomScan runs, a CTE body included: a CTE read in a scope
-    /// PostgreSQL may run as well is computed there again.
+    /// absorbs every reference: every scope it imports runs only inside the
+    /// CustomScan, while a CTE read in a scope PostgreSQL runs as well would
+    /// be computed there again.
     pub(super) fn absorbs_every_cte(&self) -> bool {
         if self.ctes.relations.is_empty() {
             return true;
@@ -183,7 +165,6 @@ impl RelationTreePlanner {
             let absorbed = self
                 .scopes
                 .iter()
-                .filter(|scope| scope.role == ScopeRole::Fragment)
                 .flat_map(|scope| scope.relations_by_rti.iter())
                 .filter(|binding| {
                     matches!(binding, Some(RelationBinding::Cte(reference))
@@ -258,30 +239,11 @@ impl RelationTreePlanner {
     }
 
     /// The PostgreSQL plan ids of every CTE and scalar InitPlan whose query
-    /// the tree computes, its plan dropped or not.
+    /// the tree computes.
     pub(super) fn computed_plans(&self) -> Box<[i32]> {
         self.ctes
-            .relations
-            .iter()
-            .map(|cte| cte.plan_id)
-            .chain(self.init_plans.iter().map(|&(plan_id, _)| plan_id))
-            .collect()
-    }
-
-    /// The PostgreSQL plan ids of the InitPlans the tree computes for every
-    /// reader: its CTEs, each absorbed ([`Self::absorbs_every_cte`]), and the
-    /// scalar InitPlans it joins in a scope only the CustomScan runs.
-    pub(super) fn absorbed_init_plans(&self) -> Box<[i32]> {
-        let init_plans = self
-            .init_plans
-            .iter()
-            .filter(|&&(_, role)| role == ScopeRole::Fragment)
-            .map(|&(plan_id, _)| plan_id);
-        self.ctes
-            .relations
-            .iter()
-            .map(|cte| cte.plan_id)
-            .chain(init_plans)
+            .plan_ids()
+            .chain(self.init_plans.iter().copied())
             .collect()
     }
 }

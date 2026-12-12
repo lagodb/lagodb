@@ -26,10 +26,10 @@ pub(super) struct PlannedQuery {
     pub(super) runtime_exprs: Vec<ScopedRuntimeBinding>,
     pub(super) scan_target_exprs: Vec<*mut pg_sys::Expr>,
     pub(super) scans: Box<[PlannedScanInput]>,
-    /// PostgreSQL's plan ids of the InitPlans the query computes for every
-    /// reader, absorbed CTEs and HAVING scalar subqueries, dropped from
-    /// PostgreSQL's plan with the path's CustomScan.
-    pub(super) absorbed_init_plans: Box<[i32]>,
+    /// PostgreSQL's plan ids of the plans the query consumes, its absorbed
+    /// CTEs, the HAVING scalar subqueries it joins and the SubPlans it lifts,
+    /// dropped from PostgreSQL's plan with the path's CustomScan.
+    pub(super) consumed_plans: Box<[i32]>,
     pub(super) postgres_init_plans: PostgresInitPlans,
     /// PostgreSQL's plan ids of every CTE and InitPlan whose query the
     /// engine computes, whose safety its parallel workers need.

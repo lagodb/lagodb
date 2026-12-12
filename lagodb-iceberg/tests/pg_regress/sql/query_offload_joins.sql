@@ -445,8 +445,99 @@ WHERE l.key_numeric * l.id < (
 )
 ORDER BY left_id, right_id;
 
--- COUNT over no rows is 0 (not NULL) and a volatile subquery runs per outer
--- row; both stay PostgreSQL SubPlans.
+-- Two correlated scalar subqueries inside one expression, each joined as its
+-- own grouped aggregate. For key 2 the average (2.00) and the sum (4.00)
+-- differ, so only id 3 passes (7.50 > 7.00); either value read in place of
+-- the other would pass no row.
+EXPLAIN (COSTS OFF)
+SELECT s.id
+FROM join_scalar AS s
+WHERE s.__lagodb_output_0 * 3 > 1.5 * (
+    SELECT avg(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+) + (
+    SELECT sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+)
+ORDER BY s.id;
+
+SELECT s.id
+FROM join_scalar AS s
+WHERE s.__lagodb_output_0 * 3 > 1.5 * (
+    SELECT avg(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+) + (
+    SELECT sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+)
+ORDER BY s.id;
+
+-- A correlated scalar subquery scaled by a constant restricts one side of an
+-- inner join below a grouped aggregate with HAVING. Id 2 (2.00) is not above
+-- 0.9 times its key's average (2.025), so key 2 joins two rows, not four;
+-- keys 1 and 3 join one row each and fail HAVING.
+EXPLAIN (COSTS OFF)
+SELECT s.key_i4, count(*) AS matches
+FROM join_scalar AS s
+JOIN join_left AS l ON l.key_i4 = s.key_i4
+WHERE s.__lagodb_output_0 > 0.9 * (
+    SELECT avg(s2.__lagodb_output_0)
+    FROM join_scalar AS s2
+    WHERE s2.key_i4 = s.key_i4
+)
+GROUP BY s.key_i4
+HAVING count(*) >= 2
+ORDER BY s.key_i4;
+
+SELECT s.key_i4, count(*) AS matches
+FROM join_scalar AS s
+JOIN join_left AS l ON l.key_i4 = s.key_i4
+WHERE s.__lagodb_output_0 > 0.9 * (
+    SELECT avg(s2.__lagodb_output_0)
+    FROM join_scalar AS s2
+    WHERE s2.key_i4 = s.key_i4
+)
+GROUP BY s.key_i4
+HAVING count(*) >= 2
+ORDER BY s.key_i4;
+
+-- A correlated scalar subquery restricting a grouped subquery in FROM is
+-- joined above the subquery, as above a table. Groups 3, 6 and NULL have no
+-- matching inner rows and read NULL.
+EXPLAIN (COSTS OFF)
+SELECT g.key_i4, g.total
+FROM (
+    SELECT l.key_i4, sum(l.key_numeric) AS total
+    FROM join_left AS l
+    GROUP BY l.key_i4
+) AS g
+WHERE g.total > (
+    SELECT 0.5 * sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = g.key_i4
+)
+ORDER BY g.key_i4;
+
+SELECT g.key_i4, g.total
+FROM (
+    SELECT l.key_i4, sum(l.key_numeric) AS total
+    FROM join_left AS l
+    GROUP BY l.key_i4
+) AS g
+WHERE g.total > (
+    SELECT 0.5 * sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = g.key_i4
+)
+ORDER BY g.key_i4;
+
+-- COUNT over no rows is 0 (not NULL), a volatile subquery runs per outer
+-- row, and a subquery under CASE runs only for the rows reaching its branch;
+-- all stay PostgreSQL SubPlans.
 EXPLAIN (COSTS OFF)
 SELECT l.id
 FROM join_left AS l
@@ -474,6 +565,16 @@ WHERE s.__lagodb_output_0 <= (
     FROM join_right AS r
     WHERE r.key_i4 = s.key_i4 AND random() >= 0
 )
+ORDER BY s.id;
+
+EXPLAIN (COSTS OFF)
+SELECT s.id
+FROM join_scalar AS s
+WHERE s.__lagodb_output_0 <= CASE WHEN s.id > 2 THEN (
+    SELECT sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+) END
 ORDER BY s.id;
 
 -- Multi-table inner join inside a correlated scalar subquery.

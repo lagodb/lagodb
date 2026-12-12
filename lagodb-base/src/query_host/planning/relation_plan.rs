@@ -109,7 +109,7 @@ impl RelationPlanBuilder {
         let MaterializedRelation {
             node,
             scans,
-            absorbed_init_plans,
+            consumed_plans,
             postgres_init_plans,
             computed_plans,
         } = input.materialize(&expressions)?;
@@ -129,7 +129,7 @@ impl RelationPlanBuilder {
             runtime_exprs: expressions.take_runtime_exprs(),
             scan_target_exprs,
             scans,
-            absorbed_init_plans,
+            consumed_plans,
             postgres_init_plans,
             computed_plans,
             postgres_projection_cost,

@@ -20,9 +20,9 @@ pub(in crate::query_host::planning) struct PlannedRelationInput {
     pub(super) scan_count: usize,
     /// The CTEs the tree reads, each before the ones whose bodies read it.
     pub(super) ctes: Vec<PlannedCte>,
-    /// PostgreSQL's plan ids of the InitPlans the tree computes for every
-    /// reader (`RelationTreePlanner::absorbed_init_plans`).
-    pub(super) absorbed_init_plans: Box<[i32]>,
+    /// PostgreSQL's plan ids of the plans the tree consumes
+    /// (`consumed_plans`).
+    pub(super) consumed_plans: Box<[i32]>,
     pub(super) postgres_init_plans: PostgresInitPlans,
     /// PostgreSQL's plan ids of every CTE and InitPlan whose query the tree
     /// computes (`RelationTreePlanner::computed_plans`).
@@ -34,7 +34,7 @@ pub(in crate::query_host::planning) struct PlannedRelationInput {
 pub(in crate::query_host::planning) struct MaterializedRelation {
     pub(in crate::query_host::planning) node: QueryNode,
     pub(in crate::query_host::planning) scans: Box<[PlannedScanInput]>,
-    pub(in crate::query_host::planning) absorbed_init_plans: Box<[i32]>,
+    pub(in crate::query_host::planning) consumed_plans: Box<[i32]>,
     pub(in crate::query_host::planning) postgres_init_plans: PostgresInitPlans,
     pub(in crate::query_host::planning) computed_plans: Box<[i32]>,
 }
@@ -84,7 +84,7 @@ impl PlannedRelationInput {
         Some(MaterializedRelation {
             node,
             scans,
-            absorbed_init_plans: self.absorbed_init_plans,
+            consumed_plans: self.consumed_plans,
             postgres_init_plans: self.postgres_init_plans,
             computed_plans: self.computed_plans,
         })

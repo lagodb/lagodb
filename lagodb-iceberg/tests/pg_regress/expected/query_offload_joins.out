@@ -898,8 +898,191 @@ ORDER BY left_id, right_id;
        2 |      103
 (3 rows)
 
--- COUNT over no rows is 0 (not NULL) and a volatile subquery runs per outer
--- row; both stay PostgreSQL SubPlans.
+-- Two correlated scalar subqueries inside one expression, each joined as its
+-- own grouped aggregate. For key 2 the average (2.00) and the sum (4.00)
+-- differ, so only id 3 passes (7.50 > 7.00); either value read in place of
+-- the other would pass no row.
+EXPLAIN (COSTS OFF)
+SELECT s.id
+FROM join_scalar AS s
+WHERE s.__lagodb_output_0 * 3 > 1.5 * (
+    SELECT avg(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+) + (
+    SELECT sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+)
+ORDER BY s.id;
+                                                                           QUERY PLAN                                                                            
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: s.id ASC NULLS LAST
+         ->  Projection
+               ->  Filter
+                     Filter: ((s.__lagodb_output_0 * runtime value::decimal(1, 0)) > ((runtime value::decimal(2, 1) * AVG(r.key_numeric)) + SUM(r.key_numeric)))
+                     ->  Hash Join
+                           Join Type: Left
+                           Hash Cond: s.key_i4 = r.key_i4
+                           ->  Hash Join
+                                 Join Type: Left
+                                 Hash Cond: s.key_i4 = r.key_i4
+                                 ->  Table Scan on join_scalar s
+                                       Access Method: iceberg
+                                 ->  Aggregate
+                                       Group Key: r.key_i4
+                                       Aggregates: AVG(r.key_numeric)
+                                       ->  Table Scan on join_right r
+                                             Access Method: iceberg
+                           ->  Aggregate
+                                 Group Key: r.key_i4
+                                 Aggregates: SUM(r.key_numeric)
+                                 ->  Table Scan on join_right r
+                                       Access Method: iceberg
+(25 rows)
+
+SELECT s.id
+FROM join_scalar AS s
+WHERE s.__lagodb_output_0 * 3 > 1.5 * (
+    SELECT avg(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+) + (
+    SELECT sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+)
+ORDER BY s.id;
+ id 
+----
+  3
+(1 row)
+
+-- A correlated scalar subquery scaled by a constant restricts one side of an
+-- inner join below a grouped aggregate with HAVING. Id 2 (2.00) is not above
+-- 0.9 times its key's average (2.025), so key 2 joins two rows, not four;
+-- keys 1 and 3 join one row each and fail HAVING.
+EXPLAIN (COSTS OFF)
+SELECT s.key_i4, count(*) AS matches
+FROM join_scalar AS s
+JOIN join_left AS l ON l.key_i4 = s.key_i4
+WHERE s.__lagodb_output_0 > 0.9 * (
+    SELECT avg(s2.__lagodb_output_0)
+    FROM join_scalar AS s2
+    WHERE s2.key_i4 = s.key_i4
+)
+GROUP BY s.key_i4
+HAVING count(*) >= 2
+ORDER BY s.key_i4;
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: s.key_i4 ASC NULLS LAST
+         ->  Filter
+               Filter: ((COUNT(*) >= runtime value))
+               ->  Aggregate
+                     Group Key: s.key_i4
+                     Aggregates: COUNT(*)
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: s.key_i4 = l.key_i4
+                           ->  Filter
+                                 Filter: (s.__lagodb_output_0 > (runtime value::decimal(1, 1) * AVG(s2.__lagodb_output_0)))
+                                 ->  Hash Join
+                                       Join Type: Left
+                                       Hash Cond: s.key_i4 = s2.key_i4
+                                       ->  Table Scan on join_scalar s
+                                             Access Method: iceberg
+                                       ->  Aggregate
+                                             Group Key: s2.key_i4
+                                             Aggregates: AVG(s2.__lagodb_output_0)
+                                             ->  Table Scan on join_scalar s2
+                                                   Access Method: iceberg
+                           ->  Table Scan on join_left l
+                                 Access Method: iceberg
+(26 rows)
+
+SELECT s.key_i4, count(*) AS matches
+FROM join_scalar AS s
+JOIN join_left AS l ON l.key_i4 = s.key_i4
+WHERE s.__lagodb_output_0 > 0.9 * (
+    SELECT avg(s2.__lagodb_output_0)
+    FROM join_scalar AS s2
+    WHERE s2.key_i4 = s.key_i4
+)
+GROUP BY s.key_i4
+HAVING count(*) >= 2
+ORDER BY s.key_i4;
+ key_i4 | matches 
+--------+---------
+      2 |       2
+(1 row)
+
+-- A correlated scalar subquery restricting a grouped subquery in FROM is
+-- joined above the subquery, as above a table. Groups 3, 6 and NULL have no
+-- matching inner rows and read NULL.
+EXPLAIN (COSTS OFF)
+SELECT g.key_i4, g.total
+FROM (
+    SELECT l.key_i4, sum(l.key_numeric) AS total
+    FROM join_left AS l
+    GROUP BY l.key_i4
+) AS g
+WHERE g.total > (
+    SELECT 0.5 * sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = g.key_i4
+)
+ORDER BY g.key_i4;
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: l.key_i4 ASC NULLS LAST
+         ->  Filter
+               Filter: (SUM(l.key_numeric) > (runtime value::decimal(1, 1) * SUM(r.key_numeric)))
+               ->  Hash Join
+                     Join Type: Left
+                     Hash Cond: l.key_i4 = r.key_i4
+                     ->  Aggregate
+                           Group Key: l.key_i4
+                           Aggregates: SUM(l.key_numeric)
+                           ->  Table Scan on join_left l
+                                 Access Method: iceberg
+                     ->  Aggregate
+                           Group Key: r.key_i4
+                           Aggregates: SUM(r.key_numeric)
+                           ->  Table Scan on join_right r
+                                 Access Method: iceberg
+(19 rows)
+
+SELECT g.key_i4, g.total
+FROM (
+    SELECT l.key_i4, sum(l.key_numeric) AS total
+    FROM join_left AS l
+    GROUP BY l.key_i4
+) AS g
+WHERE g.total > (
+    SELECT 0.5 * sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = g.key_i4
+)
+ORDER BY g.key_i4;
+ key_i4 | total 
+--------+-------
+      1 |  1.00
+      2 |  4.00
+(2 rows)
+
+-- COUNT over no rows is 0 (not NULL), a volatile subquery runs per outer
+-- row, and a subquery under CASE runs only for the rows reaching its branch;
+-- all stay PostgreSQL SubPlans.
 EXPLAIN (COSTS OFF)
 SELECT l.id
 FROM join_left AS l
@@ -968,6 +1151,31 @@ ORDER BY s.id;
                              Access Method: iceberg
                              Filter: (random() >= '0'::double precision) AND (key_i4 = $2)
 (13 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT s.id
+FROM join_scalar AS s
+WHERE s.__lagodb_output_0 <= CASE WHEN s.id > 2 THEN (
+    SELECT sum(r.key_numeric)
+    FROM join_right AS r
+    WHERE r.key_i4 = s.key_i4
+) END
+ORDER BY s.id;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: s.id
+   ->  Seq Scan on join_scalar s
+         Filter: (__lagodb_output_0 <= CASE WHEN (id > 2) THEN (SubPlan 1) ELSE NULL::numeric END)
+         SubPlan 1
+           ->  Custom Scan (LagoDB Query Offload)
+                 Engine: DataFusion
+                 ->  Aggregate
+                       Aggregates: SUM(key_numeric)
+                       ->  Table Scan on join_right r
+                             Access Method: iceberg
+                             Filter: (key_i4 = $1)
+(12 rows)
 
 -- Multi-table inner join inside a correlated scalar subquery.
 EXPLAIN (COSTS OFF)

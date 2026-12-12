@@ -72,9 +72,9 @@ unsafe fn materialize_plan(
         (*custom_scan).methods = methods::tables().scan();
     }
     unsafe { CoveredSubqueries::of(root, rel).mark_omitted() };
-    let init_plans = path.init_plans();
-    unsafe { AbsorbedInitPlans::drop_plans(root, init_plans.absorbed) };
-    unsafe { adopt_init_plans(root, init_plans.adopted) };
+    let plans = path.plan_handoff();
+    unsafe { DroppedPlans::drop_plans(root, plans.consumed) };
+    unsafe { adopt_init_plans(root, plans.adopted) };
     Ok(custom_scan.cast())
 }
 
@@ -96,22 +96,23 @@ unsafe fn adopt_init_plans(
     }
 }
 
-/// The InitPlans a CustomScan computes for every reader
-/// (`RelationTreePlanner::absorbed_init_plans`): the CTEs whose every
-/// reference it absorbed and the scalar InitPlans it joins under a HAVING,
-/// so that no PostgreSQL plan reads their plans any more.
+/// The plans a CustomScan consumes (`relation_tree::consumed_plans`): the
+/// CTEs whose every reference it absorbed, the scalar InitPlans it joins
+/// under a HAVING and the SubPlans of the restrictions it lifts, which no
+/// PostgreSQL plan reads any more.
 ///
 /// `set_plan_references` drops an AlternativeSubPlan's unused plan by
 /// emptying its `glob->subplans` entry; the subroot's range table is still
 /// flattened (`add_rtes_to_flat_rtable`), so its relations keep their
-/// permission checks, executor locks and plan invalidation, and the executor
-/// initializes nothing for it. An absorbed InitPlan is dropped the same way,
-/// before its query level attaches its InitPlans (`SS_attach_initplans` at
-/// the end of `create_plan`), with the InitPlan removed and its query's
-/// subqueries in FROM marked omitted as a covered subquery's are.
-struct AbsorbedInitPlans;
+/// permission checks, executor locks and plan invalidation, and neither
+/// `SS_finalize_plan` nor the executor reads anything for it. A consumed
+/// plan is dropped the same way, before `SS_finalize_plan` and before its
+/// query level attaches its InitPlans (`SS_attach_initplans` at the end of
+/// `create_plan`), with an InitPlan removed and its query's subqueries in
+/// FROM marked omitted as a covered subquery's are.
+struct DroppedPlans;
 
-impl AbsorbedInitPlans {
+impl DroppedPlans {
     unsafe fn drop_plans(root: *mut pg_sys::PlannerInfo, plan_ids: &[i32]) {
         let global = unsafe { &*(*root).glob };
         for &plan_id in plan_ids {
@@ -123,7 +124,7 @@ impl AbsorbedInitPlans {
             unsafe { (*cell).ptr_value = ptr::null_mut() };
             // A CTE or a HAVING's scalar InitPlan belongs to this level or one
             // below (`absorbs_every_cte`); a level below is covered and never
-            // attaches its InitPlans.
+            // attaches its InitPlans. A SubPlan is no level's InitPlan.
             unsafe { Self::remove_init_plan(root, plan_id) };
             let subroot = unsafe { pg_sys::list_nth(global.subroots, plan_id - 1) }
                 .cast::<pg_sys::PlannerInfo>();
