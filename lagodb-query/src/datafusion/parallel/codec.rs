@@ -34,7 +34,9 @@ use crate::datafusion::pg_arithmetic::{
 use crate::datafusion::pg_ranking;
 use crate::datafusion::physical_plan::CteScanInstanceExec;
 use crate::datafusion::table_scan::RuntimeFilterSet;
-use crate::datafusion::table_scan::static_filters::PushedFilterExplain;
+use crate::datafusion::table_scan::static_filters::{
+    PushedFilterExplain, StaticFilterSummary,
+};
 use crate::datafusion::{real_sum, udaf_by_name};
 use crate::plan::NullSensitiveAntiMode;
 use lagodb_core::query_contract::ScanId;
@@ -157,8 +159,12 @@ impl ParallelScanProto {
                 .collect(),
             maximum_batch_rows: scan.maximum_batch_rows(),
             runtime_filters,
-            pushed_exact: scan.pushed_filters().exact().to_vec(),
-            pushed_conservative: scan.pushed_filters().conservative().to_vec(),
+            pushed_exact: scan.static_filters().explain().exact().to_vec(),
+            pushed_conservative: scan
+                .static_filters()
+                .explain()
+                .conservative()
+                .to_vec(),
         })
     }
 }
@@ -300,10 +306,12 @@ impl LagoPhysicalCodec {
                 plan.with_runtime_filters(RuntimeFilterSet::from_expressions(
                     runtime_filters,
                 ))
-                .with_pushed_filters(PushedFilterExplain::new(
-                    proto.pushed_exact,
-                    proto.pushed_conservative,
-                )),
+                .with_static_filters(
+                    StaticFilterSummary::explained(PushedFilterExplain::new(
+                        proto.pushed_exact,
+                        proto.pushed_conservative,
+                    )),
+                ),
             ) as Arc<dyn ExecutionPlan>
         })
     }

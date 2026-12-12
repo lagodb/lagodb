@@ -135,7 +135,8 @@ impl TableProvider for RestrictedProvider {
     /// A held conjunct keeps the support it was given, and the scan reads
     /// it once, as `push_down_filter` merges a repeated TableScan filter. It
     /// returns as the Inexact residual left above, or as a filter DataFusion
-    /// derives across join keys.
+    /// derives across join keys. The provider supports any other filter,
+    /// derived or rewritten by DataFusion, at most inexactly.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -200,7 +201,8 @@ impl ScanBinding {
     /// conjunct it supports for pruning; one it evaluates inexactly or not at
     /// all stays in the Filter above. A filter DataFusion derives later, such
     /// as one inferred across join keys, still reaches the provider through
-    /// `push_down_filter`.
+    /// `push_down_filter`, as an Inexact filter DataFusion keeps evaluating
+    /// unless the scan absorbs it at physical filter pushdown.
     pub(super) fn plan(&self, filter: Option<Expr>) -> Result<LogicalPlanBuilder> {
         let mut scan_filters = Vec::new();
         let mut residual = Vec::new();

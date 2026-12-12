@@ -103,6 +103,115 @@ pub enum RuntimePredicateScalar<'a> {
 pub type RuntimePruningPredicate<'a> =
     PredicateExpr<RuntimePredicateScalar<'a>, RuntimeComparisonOperator>;
 
+impl RuntimePredicateValue<'_> {
+    #[must_use]
+    pub fn into_owned(self) -> RuntimePredicateValue<'static> {
+        match self {
+            Self::Boolean(value) => RuntimePredicateValue::Boolean(value),
+            Self::Int32(value) => RuntimePredicateValue::Int32(value),
+            Self::Int64(value) => RuntimePredicateValue::Int64(value),
+            Self::Date32(value) => RuntimePredicateValue::Date32(value),
+            Self::TimestampMicrosecond(value) => {
+                RuntimePredicateValue::TimestampMicrosecond(value)
+            }
+            Self::TimestampTzMicrosecond(value) => {
+                RuntimePredicateValue::TimestampTzMicrosecond(value)
+            }
+            Self::Decimal128 {
+                coefficient,
+                precision,
+                scale,
+            } => RuntimePredicateValue::Decimal128 {
+                coefficient,
+                precision,
+                scale,
+            },
+            Self::String(value) => {
+                RuntimePredicateValue::String(Cow::Owned(value.into_owned()))
+            }
+            Self::Binary(value) => {
+                RuntimePredicateValue::Binary(Cow::Owned(value.into_owned()))
+            }
+        }
+    }
+}
+
+impl RuntimePredicateScalar<'_> {
+    #[must_use]
+    pub fn into_owned(self) -> RuntimePredicateScalar<'static> {
+        match self {
+            Self::Column(column) => RuntimePredicateScalar::Column(column),
+            Self::WidenedIntegerColumn { column, target } => {
+                RuntimePredicateScalar::WidenedIntegerColumn { column, target }
+            }
+            Self::Value(value) => RuntimePredicateScalar::Value(value.into_owned()),
+        }
+    }
+}
+
+impl RuntimePruningPredicate<'_> {
+    /// Detach the predicate from the expressions its values borrow, so a plan
+    /// node can retain it past the lowering that produced it.
+    #[must_use]
+    pub fn into_owned(self) -> RuntimePruningPredicate<'static> {
+        match self {
+            Self::AlwaysTrue => PredicateExpr::AlwaysTrue,
+            Self::AlwaysFalse => PredicateExpr::AlwaysFalse,
+            Self::StrictTrue(value) => PredicateExpr::StrictTrue(value.into_owned()),
+            Self::StrictFalse(value) => {
+                PredicateExpr::StrictFalse(value.into_owned())
+            }
+            Self::Comparison {
+                operator,
+                left,
+                right,
+            } => PredicateExpr::Comparison {
+                operator,
+                left: left.into_owned(),
+                right: right.into_owned(),
+            },
+            Self::BooleanTest { kind, value } => PredicateExpr::BooleanTest {
+                kind,
+                value: value.into_owned(),
+            },
+            Self::IsNull(value) => PredicateExpr::IsNull(value.into_owned()),
+            Self::IsNotNull(value) => PredicateExpr::IsNotNull(value.into_owned()),
+            Self::IsNan(value) => PredicateExpr::IsNan(value.into_owned()),
+            Self::IsNotNan(value) => PredicateExpr::IsNotNan(value.into_owned()),
+            Self::StartsWith { value, prefix } => PredicateExpr::StartsWith {
+                value: value.into_owned(),
+                prefix: prefix.into_owned(),
+            },
+            Self::InSet {
+                operator,
+                value,
+                set,
+            } => PredicateExpr::InSet {
+                operator,
+                value: value.into_owned(),
+                set: set.into_owned(),
+            },
+            Self::And(predicates) => PredicateExpr::And(
+                predicates
+                    .into_vec()
+                    .into_iter()
+                    .map(|predicate| predicate.into_owned())
+                    .collect(),
+            ),
+            Self::Or(predicates) => PredicateExpr::Or(
+                predicates
+                    .into_vec()
+                    .into_iter()
+                    .map(|predicate| predicate.into_owned())
+                    .collect(),
+            ),
+            Self::Not(predicate) => {
+                PredicateExpr::Not(Box::new((*predicate).into_owned()))
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimePredicateCodecError {
     #[error("runtime pruning predicate payload is truncated")]

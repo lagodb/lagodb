@@ -1,4 +1,5 @@
-//! Physical runtime-filter lowering for one projected scan node.
+//! Physical predicate lowering for one projected scan node: its runtime
+//! filters, and the parent filters it may absorb at `Pre` filter pushdown.
 
 use std::sync::Arc;
 

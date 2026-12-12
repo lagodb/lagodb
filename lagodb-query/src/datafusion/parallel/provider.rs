@@ -18,7 +18,9 @@ use crate::datafusion::scan_binding::AttnoPositions;
 use crate::datafusion::scan_callbacks::{
     BoundTableScanHandle, WorkerTableScanCallbacks,
 };
-use crate::datafusion::table_scan::static_filters::StaticFilterSet;
+use crate::datafusion::table_scan::static_filters::{
+    StaticFilterSet, StaticFilterSummary,
+};
 
 /// Inputs bound once on the owning PostgreSQL backend thread.
 pub(in crate::datafusion) struct ParallelTableScanBinding {
@@ -131,7 +133,13 @@ impl TableProvider for ParallelTableProvider {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         filters
             .iter()
-            .map(|filter| self.filter_support(filter))
+            .map(|filter| {
+                StaticFilterSet::offered_support(
+                    filter,
+                    self.schema.as_ref(),
+                    &self.backend.bound,
+                )
+            })
             .collect()
     }
 
@@ -151,14 +159,15 @@ impl TableProvider for ParallelTableProvider {
                 "parallel table scan projection is out of bounds".to_owned(),
             ));
         }
-        let filters = StaticFilterSet::plan(
-            filters,
-            self.schema.as_ref(),
-            &self.backend.bound,
-        )?;
         let projection = projection
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let filters = StaticFilterSet::plan(
+            filters,
+            self.schema.as_ref(),
+            &projection,
+            &self.backend.bound,
+        )?;
         let schema =
             Arc::new(self.schema.project(&projection).map_err(|error| {
                 DataFusionError::ArrowError(Box::new(error), None)
@@ -193,7 +202,9 @@ impl TableProvider for ParallelTableProvider {
                     schema,
                     self.maximum_batch_rows,
                 )
-                .with_pushed_filters(filters.explain().clone()),
+                .with_static_filters(StaticFilterSummary::explained(
+                    filters.summary().explain().clone(),
+                )),
             ));
         };
         let work_count = prepared.work_count();
@@ -205,7 +216,7 @@ impl TableProvider for ParallelTableProvider {
                 self.maximum_batch_rows,
                 work_count,
             )
-            .with_pushed_filters(filters.explain().clone()),
+            .with_static_filters(filters.into_summary()),
         ))
     }
 }

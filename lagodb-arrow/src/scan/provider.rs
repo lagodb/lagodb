@@ -453,7 +453,10 @@ pub trait TableScanProvider: Send + Sync + 'static {
 
     /// Negotiate a concrete static or dynamic predicate against the immutable
     /// statement-bound schema and snapshot. This is the sole provider
-    /// capability policy used by support probing and final task planning.
+    /// capability policy used by support probing and final task planning, so
+    /// the same predicate must negotiate to the same result for one bound
+    /// scan: final planning relies on a predicate accepted at probing being
+    /// accepted again, with the same support.
     fn negotiate_predicate(
         &self,
         bound: &Self::BoundScan,

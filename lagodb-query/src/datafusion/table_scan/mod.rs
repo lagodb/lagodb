@@ -126,7 +126,13 @@ impl TableProvider for ExternalTableProvider {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         filters
             .iter()
-            .map(|filter| self.filter_support(filter))
+            .map(|filter| {
+                StaticFilterSet::offered_support(
+                    filter,
+                    self.schema.as_ref(),
+                    &self.bound,
+                )
+            })
             .collect()
     }
 
@@ -146,11 +152,15 @@ impl TableProvider for ExternalTableProvider {
                 "table scan projection is out of bounds".to_owned(),
             ));
         }
-        let static_filters =
-            StaticFilterSet::plan(filters, self.schema.as_ref(), &self.bound)?;
         let projection = projection
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let static_filters = StaticFilterSet::plan(
+            filters,
+            self.schema.as_ref(),
+            &projection,
+            &self.bound,
+        )?;
         let output_schema =
             Arc::new(self.schema.project(&projection).map_err(|error| {
                 DataFusionError::ArrowError(Box::new(error), None)
@@ -246,7 +256,7 @@ impl DisplayAs for ExternalTableScanExec {
                     "ExternalTableScanExec: scan={}, runtime_filters={}{}",
                     self.scan.index(),
                     self.runtime_filters.len(),
-                    self.static_filters.explain(),
+                    self.static_filters.summary().explain(),
                 )
             }
             DisplayFormatType::TreeRender => formatter.write_str("ExternalTableScan"),
@@ -330,8 +340,12 @@ impl ExecutionPlan for ExternalTableScanExec {
         child_pushdown_result: ChildPushdownResult,
         _config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        if !matches!(phase, FilterPushdownPhase::Post) {
-            return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
+        if matches!(phase, FilterPushdownPhase::Pre) {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                self.static_filters
+                    .summary()
+                    .absorb(&child_pushdown_result.parent_filters, &self.schema),
+            ));
         }
         let (runtime_filters, results, changed) = self
             .runtime_filters

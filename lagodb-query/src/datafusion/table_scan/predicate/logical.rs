@@ -50,6 +50,12 @@ impl<'expr> LogicalPredicatePlan<'expr> {
     pub(in crate::datafusion::table_scan) const fn is_complete(&self) -> bool {
         self.complete
     }
+
+    pub(in crate::datafusion::table_scan) fn into_predicate(
+        self,
+    ) -> RuntimePruningPredicate<'expr> {
+        self.predicate
+    }
 }
 
 /// Resolve DataFusion columns to statement-bound source positions and lower

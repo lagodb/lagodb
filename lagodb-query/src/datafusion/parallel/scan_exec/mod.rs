@@ -33,7 +33,7 @@ use super::host::ParallelWorkerHost;
 use super::scan_metrics::ParallelScanMetrics;
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
 use crate::datafusion::table_scan::RuntimeFilterSet;
-use crate::datafusion::table_scan::static_filters::PushedFilterExplain;
+use crate::datafusion::table_scan::static_filters::StaticFilterSummary;
 use stream::ParallelTableScanStream;
 
 #[derive(Clone)]
@@ -47,7 +47,7 @@ pub(in crate::datafusion) struct ParallelTableScanExec {
     host: Option<Arc<dyn ParallelWorkerHost>>,
     supported: bool,
     runtime_filters: RuntimeFilterSet,
-    pushed_filters: PushedFilterExplain,
+    static_filters: StaticFilterSummary,
     properties: Arc<PlanProperties>,
     scan_metrics: Option<ParallelScanMetrics>,
 }
@@ -79,7 +79,7 @@ impl ParallelTableScanExec {
             host: None,
             supported: true,
             runtime_filters: RuntimeFilterSet::default(),
-            pushed_filters: PushedFilterExplain::default(),
+            static_filters: StaticFilterSummary::default(),
             scan_metrics: None,
         }
     }
@@ -100,7 +100,7 @@ impl ParallelTableScanExec {
             host: None,
             supported: false,
             runtime_filters: RuntimeFilterSet::default(),
-            pushed_filters: PushedFilterExplain::default(),
+            static_filters: StaticFilterSummary::default(),
             scan_metrics: None,
         }
     }
@@ -152,7 +152,7 @@ impl ParallelTableScanExec {
             host: None,
             supported: true,
             runtime_filters: RuntimeFilterSet::default(),
-            pushed_filters: PushedFilterExplain::default(),
+            static_filters: StaticFilterSummary::default(),
             scan_metrics: None,
         })
     }
@@ -181,15 +181,15 @@ impl ParallelTableScanExec {
         self
     }
 
-    pub(super) const fn pushed_filters(&self) -> &PushedFilterExplain {
-        &self.pushed_filters
+    pub(super) const fn static_filters(&self) -> &StaticFilterSummary {
+        &self.static_filters
     }
 
-    pub(super) fn with_pushed_filters(
+    pub(super) fn with_static_filters(
         mut self,
-        pushed_filters: PushedFilterExplain,
+        static_filters: StaticFilterSummary,
     ) -> Self {
-        self.pushed_filters = pushed_filters;
+        self.static_filters = static_filters;
         self
     }
 
@@ -217,7 +217,7 @@ impl ParallelTableScanExec {
             host: self.host.as_ref().map(Arc::clone),
             supported: self.supported,
             runtime_filters: self.runtime_filters.clone(),
-            pushed_filters: self.pushed_filters.clone(),
+            static_filters: self.static_filters.clone(),
             scan_metrics: self.scan_metrics.clone(),
         }))
     }
@@ -294,7 +294,7 @@ impl DisplayAs for ParallelTableScanExec {
                         .map(|assignment| assignment.len())
                         .sum::<usize>(),
                 self.runtime_filters.len(),
-                self.pushed_filters,
+                self.static_filters.explain(),
             ),
             DisplayFormatType::TreeRender => formatter.write_str("ParallelTableScan"),
         }
@@ -352,8 +352,11 @@ impl ExecutionPlan for ParallelTableScanExec {
         child_pushdown_result: ChildPushdownResult,
         _config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        if !matches!(phase, FilterPushdownPhase::Post) {
-            return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
+        if matches!(phase, FilterPushdownPhase::Pre) {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                self.static_filters
+                    .absorb(&child_pushdown_result.parent_filters, &self.schema),
+            ));
         }
         let (runtime_filters, results, changed) = self
             .runtime_filters
