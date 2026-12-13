@@ -8,6 +8,7 @@ mod admission;
 mod ascii_case;
 mod compiler;
 mod decimal_average;
+mod decimal_bound;
 mod decimal_sum;
 mod error;
 mod execution;

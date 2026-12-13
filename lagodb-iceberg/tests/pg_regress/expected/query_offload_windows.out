@@ -2,8 +2,8 @@
 -- QUERY_OFFLOAD_WINDOWS
 --
 -- Window aggregates, frames, window run conditions, bigint ranking functions
--- (row_number, rank, dense_rank), and DISTINCT over windows for managed
--- Iceberg query offload.
+-- (row_number, rank, dense_rank), ordering by NUMERIC aggregates, and DISTINCT
+-- over windows for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_windows.sql covers window functions, frames, run
@@ -297,6 +297,57 @@ ORDER BY warehouse;
  west      |    21
 (2 rows)
 
+-- ============================================================================
+-- Ordering by a NUMERIC aggregate.
+-- ============================================================================
+-- sum(numeric) has no typmod in PostgreSQL; the engine orders its
+-- decimal(27, 2) values by coefficient, which is PostgreSQL's order by value,
+-- peers included. Both the window's ORDER BY and the query's run in the
+-- engine.
+CREATE TABLE sale (
+    warehouse text COLLATE "C",
+    item_id integer,
+    amount numeric(7, 2)
+) USING iceberg;
+INSERT INTO sale VALUES
+    ('east', 1, 10.50), ('east', 1, 0.25), ('east', 2, 10.75),
+    ('west', 1, 3.00), ('west', 2, 2.99), ('west', 2, 0.02), ('west', 3, NULL);
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(amount) AS total,
+       rank() OVER (PARTITION BY warehouse ORDER BY sum(amount) DESC) AS rk
+FROM sale
+GROUP BY warehouse, item_id
+ORDER BY total DESC, warehouse, item_id;
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: SUM(amount) DESC NULLS FIRST, warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  WindowAgg
+               Window: rank() OVER (PARTITION BY warehouse ORDER BY SUM(amount) DESC NULLS FIRST)
+               ->  Aggregate
+                     Group Key: warehouse, item_id
+                     Aggregates: SUM(amount)
+                     ->  Table Scan on sale
+                           Access Method: iceberg
+(11 rows)
+
+SELECT warehouse, item_id, sum(amount) AS total,
+       rank() OVER (PARTITION BY warehouse ORDER BY sum(amount) DESC) AS rk
+FROM sale
+GROUP BY warehouse, item_id
+ORDER BY total DESC, warehouse, item_id;
+ warehouse | item_id | total | rk 
+-----------+---------+-------+----
+ west      |       3 |       |  1
+ east      |       1 | 10.75 |  1
+ east      |       2 | 10.75 |  1
+ west      |       2 |  3.01 |  2
+ west      |       1 |  3.00 |  3
+(5 rows)
+
+DROP TABLE sale;
 -- ============================================================================
 -- Cleanup
 -- ============================================================================

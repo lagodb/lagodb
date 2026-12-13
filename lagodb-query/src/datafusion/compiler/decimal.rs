@@ -8,14 +8,18 @@
 
 use arrow_buffer::i256;
 use arrow_schema::DataType;
-use datafusion::common::ScalarValue;
 use datafusion::logical_expr::expr_fn::cast;
 use datafusion::logical_expr::{Expr, Operator, binary_expr};
 use lagodb_core::datum::{NumericRounding, NumericScaledValue};
 use lagodb_core::expr::{RuntimeValue, RuntimeValueId, RuntimeValueSource};
 use pgrx::pg_sys;
 
-use crate::plan::{ComparisonKind, DecimalOperator, ExecutionExpr, FixedDecimalType};
+use crate::datafusion::decimal_bound::{
+    DecimalBoundPlacement, PgDecimalBoundUdf, PlacedBound, decimal_scalar,
+};
+use crate::plan::{
+    ComparisonKind, DecimalBound, DecimalOperator, ExecutionExpr, FixedDecimalType,
+};
 
 use super::DataFusionPlanError;
 use super::expression::DataFusionExpressionCompiler;
@@ -55,7 +59,7 @@ impl DataFusionExpressionCompiler<'_> {
             }
         };
         // A declared domain keeps its coefficients within its width.
-        let literal = Self::decimal_scalar(coefficient, decimal_type);
+        let literal = decimal_scalar(coefficient, decimal_type);
         Ok(Expr::Literal(literal, None))
     }
 
@@ -157,20 +161,37 @@ impl DataFusionExpressionCompiler<'_> {
         Ok(cast(self.compile(value)?, data_type.clone()))
     }
 
-    /// Place an InitPlan's NUMERIC value in the domain of the operand's values
-    /// ([`FixedDecimalType::value_domain`]), whose coefficients all fit the
-    /// operand's width. A value between two domain values is rounded in the
-    /// direction that keeps the ordering (`<` and `>=` up, `<=` and `>` down)
-    /// and decides equality outright; a value outside the domain decides the
-    /// comparison for every non-NULL operand.
+    /// `operand <kind> bound` for a NUMERIC bound of another type, placed in
+    /// the operand's value domain (`decimal_bound`): a PostgreSQL InitPlan's
+    /// value once when the plan is compiled, an engine scalar's value when it
+    /// runs.
     pub(super) fn decimal_bound_comparison(
         &self,
         kind: ComparisonKind,
         operand: &ExecutionExpr,
-        bound: RuntimeValueId,
+        bound: DecimalBound,
         operand_type: FixedDecimalType,
     ) -> Result<Expr, DataFusionPlanError> {
         let operand = self.compile(operand)?;
+        match bound {
+            DecimalBound::Runtime(value) => {
+                self.runtime_bound_comparison(kind, operand, value, operand_type)
+            }
+            DecimalBound::Scalar(output) => {
+                let bound = self.scalar_value(output)?;
+                Ok(PgDecimalBoundUdf::udf(kind, operand_type)
+                    .call(vec![operand, bound]))
+            }
+        }
+    }
+
+    fn runtime_bound_comparison(
+        &self,
+        kind: ComparisonKind,
+        operand: Expr,
+        bound: RuntimeValueId,
+        operand_type: FixedDecimalType,
+    ) -> Result<Expr, DataFusionPlanError> {
         let Some(value) = self.bound_value(bound)? else {
             let placeholder = Self::typed_value(bound, operand_type.data_type());
             return Ok(Self::comparison(kind, operand, placeholder));
@@ -183,73 +204,27 @@ impl DataFusionExpressionCompiler<'_> {
             return Err(invalid());
         }
         if value.is_null() {
-            let null = Self::decimal_scalar(None, operand_type);
+            let null = decimal_scalar(None, operand_type);
             return Ok(Self::comparison(kind, operand, Expr::Literal(null, None)));
         }
-        let rounding = match kind {
-            ComparisonKind::Less | ComparisonKind::GreaterEqual => {
-                NumericRounding::Ceiling
-            }
-            ComparisonKind::LessEqual
-            | ComparisonKind::Greater
-            | ComparisonKind::Equal
-            | ComparisonKind::NotEqual => NumericRounding::Floor,
-        };
+        let placement = DecimalBoundPlacement::new(kind, operand_type);
         // SAFETY: RuntimeValueState evaluated this InitPlan parameter in the
         // current executor context and retains it for plan compilation.
         let bound = unsafe {
             operand_type
                 .value_domain()
-                .bind_datum(value.datum(), rounding)
+                .bind_datum(value.datum(), placement.rounding())
         };
-        let matches = match bound {
-            NumericScaledValue::Finite { coefficient, exact }
-                if exact
-                    || !matches!(
-                        kind,
-                        ComparisonKind::Equal | ComparisonKind::NotEqual
-                    ) =>
-            {
-                let coefficient = i256::from_be_bytes(coefficient);
-                let literal = Self::decimal_scalar(Some(coefficient), operand_type);
-                return Ok(Self::comparison(
-                    kind,
-                    operand,
-                    Expr::Literal(literal, None),
-                ));
+        Ok(match placement.place(bound) {
+            PlacedBound::Coefficient(coefficient) => {
+                let literal = decimal_scalar(Some(coefficient), operand_type);
+                Self::comparison(kind, operand, Expr::Literal(literal, None))
             }
-            // No operand value equals a value between two domain values.
-            NumericScaledValue::Finite { .. } => kind == ComparisonKind::NotEqual,
-            NumericScaledValue::Above => Self::outside_matches(kind, true),
-            NumericScaledValue::Below => Self::outside_matches(kind, false),
-        };
-        // The same reflexive comparisons as StrictTrue/StrictFalse: a fixed
-        // result for every non-NULL operand, UNKNOWN for NULL.
-        Ok(if matches {
-            operand.clone().eq(operand)
-        } else {
-            operand.clone().gt(operand)
+            // The same reflexive comparisons as StrictTrue/StrictFalse: a
+            // fixed result for every non-NULL operand, UNKNOWN for NULL.
+            PlacedBound::Fixed(true) => operand.clone().eq(operand),
+            PlacedBound::Fixed(false) => operand.clone().gt(operand),
         })
-    }
-
-    /// Whether every non-NULL operand satisfies `operand <kind> bound` for a
-    /// bound above (or below) every operand value.
-    fn outside_matches(kind: ComparisonKind, above: bool) -> bool {
-        if above {
-            matches!(
-                kind,
-                ComparisonKind::NotEqual
-                    | ComparisonKind::Less
-                    | ComparisonKind::LessEqual
-            )
-        } else {
-            matches!(
-                kind,
-                ComparisonKind::NotEqual
-                    | ComparisonKind::Greater
-                    | ComparisonKind::GreaterEqual
-            )
-        }
     }
 
     /// Compile an operand planning proved a fixed decimal.
@@ -261,25 +236,6 @@ impl DataFusionExpressionCompiler<'_> {
             .decimal_type()
             .ok_or(DataFusionPlanError::UntypedDecimalOperand)?;
         self.compile(operand)
-    }
-
-    /// A literal of `decimal_type` with a coefficient of its width, which
-    /// its declared and value domains both keep.
-    fn decimal_scalar(
-        coefficient: Option<i256>,
-        decimal_type: FixedDecimalType,
-    ) -> ScalarValue {
-        let precision = decimal_type.precision();
-        let scale = decimal_type.arrow_scale();
-        if decimal_type.is_decimal256() {
-            return ScalarValue::Decimal256(coefficient, precision, scale);
-        }
-        let coefficient = coefficient.map(|coefficient| {
-            coefficient
-                .to_i128()
-                .expect("a Decimal128 domain keeps its coefficients within i128")
-        });
-        ScalarValue::Decimal128(coefficient, precision, scale)
     }
 
     fn invalid_numeric(value: RuntimeValue) -> impl Fn() -> DataFusionPlanError {

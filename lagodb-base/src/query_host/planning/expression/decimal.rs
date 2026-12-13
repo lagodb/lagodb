@@ -16,7 +16,8 @@ use lagodb_core::expr::{
     ExprType, PgComparisonOp, RuntimeValueSource, RuntimeValueSpec,
 };
 use lagodb_query::plan::{
-    CaseWhen, DecimalOperator, ExecutionExpr, FixedDecimalType, ScalarFunctionKind,
+    CaseWhen, DecimalBound, DecimalOperator, ExecutionExpr, FixedDecimalType,
+    ScalarFunctionKind,
 };
 use pgrx::pg_sys;
 
@@ -167,12 +168,14 @@ impl QueryExpressionPlanner {
         Ok((value, decimal))
     }
 
-    /// `operand <op> $initplan` over a NUMERIC result of an InitPlan
-    /// PostgreSQL computes. The value is placed in the operand's fixed type
-    /// when the plan is bound, so the comparison stays native; any other
-    /// NUMERIC parameter has no value during planning and stays on the
-    /// scalar path. An operand without a
-    /// fixed type leaves the comparison to the other comparison paths.
+    /// `operand <op> $initplan` over a NUMERIC result of a scalar InitPlan,
+    /// compared exactly whatever the two types (`DecimalBound`). The value of
+    /// one PostgreSQL computes is placed in the operand's fixed type when the
+    /// plan is bound; one the tree computes is a scalar subquery of the
+    /// HAVING, read as its output in a fixed type and placed when it runs.
+    /// Any other NUMERIC parameter has no value during planning and stays on
+    /// the scalar path. An operand without a fixed type leaves the comparison
+    /// to the other comparison paths.
     pub(super) unsafe fn lower_decimal_bound_comparison(
         &mut self,
         operator: PgComparisonOp,
@@ -183,20 +186,28 @@ impl QueryExpressionPlanner {
     ) -> Option<ExecutionExpr> {
         let kind = domain.numeric_comparison(operator)?;
         let root = scope.source_root();
-        // An InitPlan the tree computes is read as its output instead.
-        let is_bound = |expression: *mut pg_sys::Expr| unsafe {
-            Self::is_initplan_numeric(root, expression)
-                && self
-                    .resolve_output(Self::unwrap_relabel(expression), scope)
-                    .is_none()
+        // `Some(None)` for a value PostgreSQL computes, `Some(Some(output))`
+        // for one the tree computes, `None` for no InitPlan's NUMERIC value.
+        let bound_of = |expression: *mut pg_sys::Expr| unsafe {
+            if !Self::is_initplan_numeric(root, expression) {
+                return None;
+            }
+            // An InitPlan the tree computes is read as its output: only a
+            // scalar of the HAVING resolves a parameter to one.
+            match self.resolve_output(Self::unwrap_relabel(expression), scope) {
+                None => Some(None),
+                Some(&ExecutionExpr::DecimalOutput { output, .. }) => {
+                    Some(Some(output))
+                }
+                Some(_) => None,
+            }
         };
-        let left_bound = is_bound(left.as_ptr());
-        let right_bound = is_bound(right.as_ptr());
-        let (operand, bound, kind) = match (left_bound, right_bound) {
-            (false, true) => (left, right, kind),
-            (true, false) => (right, left, kind.commuted()),
-            _ => return None,
-        };
+        let (operand, bound, scalar, kind) =
+            match (bound_of(left.as_ptr()), bound_of(right.as_ptr())) {
+                (None, Some(scalar)) => (left, right, scalar, kind),
+                (Some(scalar), None) => (right, left, scalar, kind.commuted()),
+                _ => return None,
+            };
         let operand = operand.as_ptr();
         // An output in another representation, such as an integer AVG,
         // compares on the representation path.
@@ -206,18 +217,24 @@ impl QueryExpressionPlanner {
         self.attempt(|planner| {
             let (operand, operand_type) =
                 unsafe { planner.lower_decimal_value(operand, scope.as_scalar()) }?;
-            let bound = bound.as_ptr();
+            let bound = match scalar {
+                Some(output) => DecimalBound::Scalar(output),
+                None => {
+                    let bound = bound.as_ptr();
+                    DecimalBound::Runtime(planner.push_runtime(
+                        root,
+                        bound,
+                        RuntimeValueSpec {
+                            value_type: Self::expr_type(bound),
+                            source_kind: RuntimeValueSource::ExecParam,
+                        },
+                    ))
+                }
+            };
             Ok(ExecutionExpr::DecimalBoundComparison {
                 kind,
                 operand: Box::new(operand),
-                bound: planner.push_runtime(
-                    root,
-                    bound,
-                    RuntimeValueSpec {
-                        value_type: Self::expr_type(bound),
-                        source_kind: RuntimeValueSource::ExecParam,
-                    },
-                ),
+                bound,
                 operand_type,
             })
         })

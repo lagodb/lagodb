@@ -365,10 +365,12 @@ impl<'a> WindowStageBuilder<'a> {
             let value_type = QueryExpressionPlanner::expr_type(expression.cast());
             let value =
                 unsafe { expressions.lower(expression.cast(), scope) }.ok()?;
+            let execution_type = expressions.execution_type(&value, scope)?;
             order_by.push(
                 WindowOrderExpr::try_new(
                     value,
                     value_type,
+                    execution_type,
                     direction,
                     key.nulls_first,
                 )

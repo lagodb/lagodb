@@ -26,6 +26,19 @@ use pgrx::pg_sys;
 use super::decimal::{DecimalOperator, DecimalRounding, FixedDecimalType};
 use super::semantics::{ComparisonKind, Decimal128Semantics, NumericRepr};
 
+/// The NUMERIC value an [`ExecutionExpr::DecimalBoundComparison`] compares
+/// with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecimalBound {
+    /// An InitPlan's PARAM_EXEC that PostgreSQL computes, bound with the
+    /// plan.
+    Runtime(RuntimeValueId),
+    /// The value of a scalar subquery the enclosing HAVING reads
+    /// ([`ScalarSubquery`](super::ScalarSubquery)), in its fixed decimal
+    /// execution type, placed once the subquery has run.
+    Scalar(OutputId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseWhen {
     when: ExecutionExpr,
@@ -90,14 +103,16 @@ pub enum ExecutionExpr {
         value: Box<ExecutionExpr>,
         result_type: ExprType,
     },
-    /// `operand <kind> bound`, where `bound` is a NUMERIC value set by an
-    /// InitPlan and known only at execution. Execution places the value in
-    /// `operand_type` with the rounding that preserves the comparison, or
-    /// folds the comparison when no operand value can equal or pass it.
+    /// `operand <kind> bound`, where `bound` is a NUMERIC value an InitPlan
+    /// or scalar subquery computes, known only at execution. Execution places
+    /// the value in `operand_type` with the rounding that preserves the
+    /// comparison, or folds the comparison when no operand value can equal
+    /// or pass it. No common type of the two is needed, so the operand is
+    /// compared in its own type, however wide the bound's is.
     DecimalBoundComparison {
         kind: ComparisonKind,
         operand: Box<ExecutionExpr>,
-        bound: RuntimeValueId,
+        bound: DecimalBound,
         operand_type: FixedDecimalType,
     },
     /// A constant `bpchar` padded at execution to the width of the

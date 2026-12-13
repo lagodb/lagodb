@@ -51,6 +51,13 @@ impl QueryFragment {
             }
             QueryNode::Filter(filter) => {
                 filter.predicate().postgres_fallback_count()
+                    + filter
+                        .scalars()
+                        .iter()
+                        .map(|scalar| {
+                            Self::node_postgres_fallback_count(scalar.input())
+                        })
+                        .sum::<usize>()
                     + Self::node_postgres_fallback_count(filter.input())
             }
             QueryNode::Project(project) => {

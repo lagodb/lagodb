@@ -213,6 +213,7 @@ impl UpperPlanCandidate {
         if clause_count == 0 {
             return None;
         }
+        let execution_types = selected.query().slot_execution_types().ok()?;
         let mut keys = Vec::with_capacity(clause_count as usize);
         for clause_index in 0..clause_count {
             let clause = unsafe { pg_sys::list_nth(parse.sortClause, clause_index) }
@@ -235,6 +236,7 @@ impl UpperPlanCandidate {
                         typmod: slot.typmod(),
                         collation: slot.collation(),
                     },
+                    execution_types[position],
                     direction,
                     unsafe { (*clause).nulls_first },
                 )

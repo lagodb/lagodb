@@ -990,7 +990,9 @@ ORDER BY s.key_i4;
                      Aggregates: COUNT(*)
                      ->  Hash Join
                            Join Type: Inner
-                           Hash Cond: s.key_i4 = l.key_i4
+                           Hash Cond: l.key_i4 = s.key_i4
+                           ->  Table Scan on join_left l
+                                 Access Method: iceberg
                            ->  Filter
                                  Filter: (s.__lagodb_output_0 > (runtime value::decimal(1, 1) * AVG(s2.__lagodb_output_0)))
                                  ->  Hash Join
@@ -1003,8 +1005,6 @@ ORDER BY s.key_i4;
                                              Aggregates: AVG(s2.__lagodb_output_0)
                                              ->  Table Scan on join_scalar s2
                                                    Access Method: iceberg
-                           ->  Table Scan on join_left l
-                                 Access Method: iceberg
 (26 rows)
 
 SELECT s.key_i4, count(*) AS matches

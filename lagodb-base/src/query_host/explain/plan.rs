@@ -212,7 +212,11 @@ impl<'a> QueryExplainPlan<'a> {
                 }
                 // Without an equi key the engine compares every pair of rows
                 // (`NestedLoopJoinExec`, or `CrossJoinExec` with no filter),
-                // which PostgreSQL's EXPLAIN calls a Nested Loop.
+                // which PostgreSQL's EXPLAIN calls a Nested Loop. The inputs
+                // keep the order of PostgreSQL's selected join path, not a
+                // build/probe order: the engine picks the build input by its
+                // statistics when it prepares the plan (`JoinSelection`),
+                // which only EXPLAIN (ANALYZE, VERBOSE) shows.
                 PlanExplainNode::new(
                     if join.keys().is_empty() {
                         "Nested Loop"
@@ -276,16 +280,36 @@ impl<'a> QueryExplainPlan<'a> {
                     vec![self.node(aggregate.input())],
                 )
             }
-            QueryNode::Filter(filter) => PlanExplainNode::new(
-                "Filter",
-                vec![PlanExplainNode::property(
-                    FILTER.to_str().expect("static EXPLAIN label is UTF-8"),
-                    self.expressions
-                        .expression_from(filter.predicate(), filter.input())
-                        .to_string(),
-                )],
-                vec![self.node(filter.input())],
-            ),
+            QueryNode::Filter(filter) => {
+                // A HAVING's scalar subqueries run before its input, as
+                // PostgreSQL lists a node's InitPlans first.
+                let mut children = filter
+                    .scalars()
+                    .iter()
+                    .map(|scalar| {
+                        PlanExplainNode::new(
+                            "Scalar Subquery",
+                            vec![PlanExplainNode::property(
+                                "Subquery Name",
+                                ExpressionFormatter::scalar_name(scalar.id()),
+                            )],
+                            vec![self.node(scalar.input())],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                children.push(self.node(filter.input()));
+                PlanExplainNode::new(
+                    "Filter",
+                    vec![PlanExplainNode::property(
+                        FILTER.to_str().expect("static EXPLAIN label is UTF-8"),
+                        // The filter itself names its scalar subqueries.
+                        self.expressions
+                            .expression_from(filter.predicate(), node)
+                            .to_string(),
+                    )],
+                    children,
+                )
+            }
             QueryNode::Project(project)
                 if !self.options.verbose && project.is_identity() =>
             {

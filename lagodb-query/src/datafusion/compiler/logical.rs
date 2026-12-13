@@ -21,12 +21,14 @@ use super::cte::CompiledCtes;
 use super::expression::DataFusionExpressionCompiler;
 use super::null_sensitive::NullSensitiveAntiJoin;
 use super::runtime_value::LimitWindow;
+use super::scalar::CompiledScalars;
 
 pub(in crate::datafusion) struct DataFusionLogicalPlanCompiler<'a> {
     scans: &'a ScanBindings,
     pub(super) expressions: DataFusionExpressionCompiler<'a>,
     values: Option<&'a [RuntimeValue]>,
     pub(super) ctes: CompiledCtes,
+    pub(super) scalars: CompiledScalars,
 }
 
 impl<'a> DataFusionLogicalPlanCompiler<'a> {
@@ -40,13 +42,16 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
             expressions: DataFusionExpressionCompiler::new(scans, values, postgres),
             values: Some(values),
             ctes: CompiledCtes::default(),
+            scalars: CompiledScalars::default(),
         }
     }
 
-    /// Compile each CTE definition as a pre-stage of a parallel run over
-    /// `store` ([`CompiledCtes::staged`]).
-    pub(super) fn with_staged_ctes(mut self, store: Arc<CteStore>) -> Self {
+    /// Compile each CTE definition and scalar subquery as a pre-stage of a
+    /// parallel run: CTEs over `store` ([`CompiledCtes::staged`]), scalars
+    /// through their slots ([`CompiledScalars::Staged`]).
+    pub(super) fn staged(mut self, store: Arc<CteStore>) -> Self {
         self.ctes = CompiledCtes::staged(store);
+        self.scalars = CompiledScalars::Staged(Vec::new());
         self
     }
 
@@ -59,6 +64,7 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
             expressions: DataFusionExpressionCompiler::for_planning(scans, values),
             values: None,
             ctes: CompiledCtes::default(),
+            scalars: CompiledScalars::default(),
         }
     }
 
@@ -252,9 +258,17 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
             }
             QueryNode::Filter(filter) => {
                 let input = self.node(filter.input())?;
-                input
-                    .filter(expressions.compile(filter.predicate())?)
-                    .map_err(Into::into)
+                let scalars = filter
+                    .scalars()
+                    .iter()
+                    .map(|scalar| {
+                        Ok((scalar.output(), self.scalar_reference(scalar)?))
+                    })
+                    .collect::<Result<Vec<_>, DataFusionPlanError>>()?;
+                let predicate = expressions.with_scalars(scalars, |expressions| {
+                    expressions.compile(filter.predicate())
+                })?;
+                input.filter(predicate).map_err(Into::into)
             }
             QueryNode::Project(project) => {
                 // A derived relation's exit: ancestors read its outputs, as

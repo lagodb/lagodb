@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! fragment := Limit? Sort? Project(Cte(relation+, relation) | relation)
-//! relation := Scan | CteScan | Filter(relation) | Join(relation, relation)
+//! relation := Scan | CteScan | Filter(relation, relation*)
+//!           | Join(relation, relation)
 //!           | Aggregate(relation) | Project(relation) | Window(relation)
 //!           | SetOperation(relation+)
 //! ```
@@ -20,7 +21,10 @@
 //! cut the fragment's output only. The fragment's
 //! CTEs are one Cte node over its whole relation tree, so every CteScan is
 //! in its scope; each definition's body may read only the CTEs before it,
-//! and each CteScan defines one new output per column of its CTE.
+//! and each CteScan defines one new output per column of its CTE. A HAVING
+//! Filter's scalar subqueries are relations of their own, read by its
+//! predicate alone: each emits the output holding its value, apart from the
+//! Filter's input, and the Filter emits only its input's.
 //! Expression types are validated separately (`PlanExpressionValidator`).
 
 use std::mem;
@@ -37,6 +41,8 @@ struct FragmentTopology {
     cte_widths: Vec<usize>,
     /// The relation instances CteScans have taken.
     used_instances: Vec<bool>,
+    /// The scalar subquery identities taken.
+    used_scalars: Vec<bool>,
 }
 
 impl QueryFragment {
@@ -53,6 +59,7 @@ impl QueryFragment {
             output_count,
             cte_widths: Vec::new(),
             used_instances: Vec::new(),
+            used_scalars: Vec::new(),
         };
         match project.input() {
             QueryNode::Cte(cte) => {
@@ -95,7 +102,30 @@ impl FragmentTopology {
                 *used = true;
                 Ok(vec![false; self.output_count])
             }
-            QueryNode::Filter(filter) => self.relation(filter.input()),
+            QueryNode::Filter(filter) => {
+                let outputs = self.relation(filter.input())?;
+                // The outputs the predicate reads: its input's and each
+                // scalar's value, all distinct.
+                let mut read = outputs.clone();
+                for scalar in filter.scalars() {
+                    let id = scalar.id().index();
+                    if self.used_scalars.len() <= id {
+                        self.used_scalars.resize(id + 1, false);
+                    }
+                    if mem::replace(&mut self.used_scalars[id], true) {
+                        return Err(QueryPlanError::UnsupportedTopology);
+                    }
+                    let emitted = self.relation(scalar.input())?;
+                    let index = scalar.output().index();
+                    if emitted.get(index).copied() != Some(true) {
+                        return Err(QueryPlanError::UnsupportedTopology);
+                    }
+                    if mem::replace(&mut read[index], true) {
+                        return Err(QueryPlanError::DuplicateOutput { index });
+                    }
+                }
+                Ok(outputs)
+            }
             QueryNode::Join(join) => {
                 let mut outputs = self.relation(join.left())?;
                 let right = self.relation(join.right())?;

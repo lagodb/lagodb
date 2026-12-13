@@ -18,9 +18,10 @@ impl QueryExpressionPlanner {
     /// Lower a built-in `bpchar` comparison, or return `None` for any other
     /// operator family.
     ///
-    /// Only a direct `character(n)` column compared by `=` / `<>` with a
-    /// direct constant is admitted: the column's stored values are padded to
-    /// its width, and execution pads the constant identically
+    /// Only a `character(n)` column or relation output compared by `=` /
+    /// `<>` with a direct constant is admitted: a value of a type with a
+    /// width is padded to it (as join and group keys rely on), and execution
+    /// pads the constant identically
     /// ([`ExecutionExpr::BpcharValue`]). No stored value equals a constant
     /// with more characters than the width, so that comparison folds to
     /// FALSE (`=`) or TRUE (`<>`) for every non-NULL value.
@@ -146,8 +147,8 @@ impl QueryExpressionPlanner {
         })
     }
 
-    /// The compared value must be a direct `character(n)` column, whose
-    /// stored values are padded to its width.
+    /// The compared value must read a `character(n)` column or relation
+    /// output, whose values are padded to the width its type proves.
     unsafe fn lower_bpchar_column(
         &mut self,
         column: PgExprRef<'_>,
@@ -155,7 +156,7 @@ impl QueryExpressionPlanner {
     ) -> ExpressionPlanResult<ExecutionExpr> {
         let lowered =
             unsafe { self.lower(column.as_ptr().cast(), scope.as_scalar()) }?;
-        if !matches!(&lowered, ExecutionExpr::Column(_)) {
+        if !lowered.is_simple_reference() {
             return Err(ExpressionDecline::UnsupportedSemantics);
         }
         Ok(lowered)

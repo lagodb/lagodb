@@ -142,12 +142,12 @@ FROM (
 ) AS s
 JOIN item AS i ON i.item_id = s.item_id
 ORDER BY s.item_id, s.amount;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
- Sort
-   Sort Key: s.item_id, s.amount
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: v.item_id ASC NULLS LAST, ((v.quantity)::decimal(10, 0) * it.price) ASC NULLS LAST
          ->  Projection
                ->  Hash Join
                      Join Type: Inner

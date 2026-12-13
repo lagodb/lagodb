@@ -4,7 +4,7 @@ pub use lagodb_core::expr::PgOrderingDirection as SortDirection;
 use lagodb_core::expr::{ExprType, PgTextComparisonSemantics};
 use pgrx::pg_sys;
 
-use super::Decimal128Semantics;
+use super::FixedDecimalType;
 
 /// Exact PostgreSQL ordering capabilities implemented by Arrow-backed plans.
 ///
@@ -15,7 +15,13 @@ use super::Decimal128Semantics;
 pub(super) struct OrderingSemantics;
 
 impl OrderingSemantics {
-    pub(super) fn supports_query_sort(result_type: ExprType) -> bool {
+    /// Whether the engine orders values of PostgreSQL type `result_type`,
+    /// executing as `execution_type`, as PostgreSQL's built-in btree
+    /// operators do, peers included.
+    pub(super) fn supports_query_sort(
+        result_type: ExprType,
+        execution_type: ExprType,
+    ) -> bool {
         // Arrow orders floats with IEEE totalOrder. PostgreSQL instead treats
         // -0/+0 as equal and every NaN as equal and greater than non-NaNs, so
         // FLOAT4/FLOAT8 are intentionally absent from this contract.
@@ -44,15 +50,23 @@ impl OrderingSemantics {
                         )
                     }
             }
+            // A NUMERIC value orders by its representation, not by the
+            // typmod PostgreSQL declares: SUM and AVG(numeric) erase theirs.
+            // A fixed decimal orders by its coefficient at the type's one
+            // scale, which is PostgreSQL's order by value (`cmp_numerics`
+            // ignores display scale), and it holds no NaN or Infinity.
             pg_sys::NUMERICOID => {
-                Decimal128Semantics::for_type(result_type).is_some()
+                FixedDecimalType::for_type(execution_type).is_some()
             }
             _ => false,
         }
     }
 
-    pub(super) fn supports_aggregate_order(result_type: ExprType) -> bool {
-        if Self::supports_query_sort(result_type) {
+    pub(super) fn supports_aggregate_order(
+        result_type: ExprType,
+        execution_type: ExprType,
+    ) -> bool {
+        if Self::supports_query_sort(result_type, execution_type) {
             return true;
         }
 

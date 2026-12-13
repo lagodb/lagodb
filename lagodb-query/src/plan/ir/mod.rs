@@ -10,6 +10,7 @@ mod limit;
 mod ordering;
 mod postgres_fallback;
 mod project;
+mod scalar_subquery;
 mod semantics;
 mod set_operation;
 mod sort;
@@ -23,8 +24,8 @@ pub use aggregate::{
 pub use cte::{CteDefinition, CteNode, CteScanNode};
 pub use decimal::{DecimalOperator, DecimalRounding, FixedDecimalType};
 pub use expression::{
-    BooleanTestKind, CaseWhen, ExecutionExpr, ExecutionScalarRepr, PostgresEvalExpr,
-    PostgresEvalInput, PostgresExprVolatility, ScalarFunctionKind,
+    BooleanTestKind, CaseWhen, DecimalBound, ExecutionExpr, ExecutionScalarRepr,
+    PostgresEvalExpr, PostgresEvalInput, PostgresExprVolatility, ScalarFunctionKind,
     ScalarFunctionNotation,
 };
 pub(in crate::plan) use expression_validation::PlanExpressionValidator;
@@ -34,6 +35,7 @@ pub use join::{
 pub use limit::{LimitEstimate, LimitNode};
 pub use ordering::SortDirection;
 pub use project::{ProjectExpr, ProjectNode};
+pub use scalar_subquery::{Precomputed, ScalarSubquery};
 pub use semantics::{
     ComparisonKind, Decimal128Semantics, NumericRepr, ScalarSemantics,
 };
@@ -164,6 +166,7 @@ pub struct FilterNode {
     predicate: ExecutionExpr,
     estimated_rows: RowEstimate,
     having: bool,
+    scalars: Box<[ScalarSubquery]>,
 }
 
 impl FilterNode {
@@ -173,19 +176,19 @@ impl FilterNode {
         predicate: ExecutionExpr,
         estimated_rows: f64,
     ) -> Result<Self, QueryPlanError> {
-        Self::with_role(input, predicate, estimated_rows, false)
+        Self::with_role(input, predicate, estimated_rows, false, Box::default())
     }
 
-    /// A query level's HAVING, comparing its aggregate results in
-    /// PostgreSQL's declared types. Its input is the level's grouping
-    /// Aggregate, or that Aggregate joined with the scalar subqueries the
-    /// HAVING reads.
+    /// A query level's HAVING over its grouping Aggregate, comparing its
+    /// aggregate results in PostgreSQL's declared types, and the values of
+    /// the `scalars` it reads.
     pub fn having(
         input: QueryNode,
         predicate: ExecutionExpr,
+        scalars: Box<[ScalarSubquery]>,
         estimated_rows: f64,
     ) -> Result<Self, QueryPlanError> {
-        Self::with_role(input, predicate, estimated_rows, true)
+        Self::with_role(input, predicate, estimated_rows, true, scalars)
     }
 
     pub(crate) fn with_role(
@@ -193,12 +196,17 @@ impl FilterNode {
         predicate: ExecutionExpr,
         estimated_rows: f64,
         having: bool,
+        scalars: Box<[ScalarSubquery]>,
     ) -> Result<Self, QueryPlanError> {
+        if !having && !scalars.is_empty() {
+            return Err(QueryPlanError::UnsupportedTopology);
+        }
         Ok(Self {
             input: Box::new(input),
             predicate,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
             having,
+            scalars,
         })
     }
 
@@ -210,6 +218,12 @@ impl FilterNode {
 
     pub fn input(&self) -> &QueryNode {
         &self.input
+    }
+
+    /// The scalar subqueries a HAVING reads.
+    #[inline]
+    pub fn scalars(&self) -> &[ScalarSubquery] {
+        &self.scalars
     }
 
     pub const fn predicate(&self) -> &ExecutionExpr {
@@ -340,7 +354,11 @@ impl QueryFragment {
             QueryNode::Join(node) => Self::find_scan(node.left(), scan)
                 .or_else(|| Self::find_scan(node.right(), scan)),
             QueryNode::Aggregate(node) => Self::find_scan(node.input(), scan),
-            QueryNode::Filter(node) => Self::find_scan(node.input(), scan),
+            QueryNode::Filter(node) => node
+                .scalars()
+                .iter()
+                .find_map(|scalar| Self::find_scan(scalar.input(), scan))
+                .or_else(|| Self::find_scan(node.input(), scan)),
             QueryNode::Project(node) => Self::find_scan(node.input(), scan),
             QueryNode::Sort(node) => Self::find_scan(node.input(), scan),
             QueryNode::Limit(node) => Self::find_scan(node.input(), scan),

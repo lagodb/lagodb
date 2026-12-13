@@ -21,9 +21,11 @@ use super::cte::{
     CteScanExec, CteScanInstanceProto, CteScanProto, CteStore, CteWriteExec,
     CteWriteProto,
 };
+use super::scalar::ScalarSlotUdf;
 use super::scan_exec::ParallelTableScanExec;
 use crate::HashJoinFallback;
 use crate::datafusion::ascii_case::PgAsciiCaseUdf;
+use crate::datafusion::decimal_bound::PgDecimalBoundUdf;
 use crate::datafusion::integer_abs::PgIntegerAbsUdf;
 use crate::datafusion::join_planning::{
     AdaptiveHashJoinExec, JoinMemoryPolicy, NullSensitiveAntiJoinExec,
@@ -398,6 +400,12 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
         if name == real_sum::NAME && buf.is_empty() {
             return Ok(real_sum::result());
         }
+        if name == ScalarSlotUdf::NAME {
+            return ScalarSlotUdf::decode(buf);
+        }
+        if let Some(udf) = PgDecimalBoundUdf::from_codec_payload(name, buf) {
+            return Ok(Arc::new(udf));
+        }
         if buf.is_empty()
             && let Some(udf) = PgAsciiCaseUdf::by_name(name)
                 .or_else(|| PgDateArithmeticUdf::by_name(name))
@@ -432,6 +440,13 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
             || PgAsciiCaseUdf::is_instance(node)
             || PgDateArithmeticUdf::is_instance(node)
         {
+            return Ok(());
+        }
+        if let Some(slot) = node.inner().downcast_ref::<ScalarSlotUdf>() {
+            return slot.encode(buf);
+        }
+        if let Some(payload) = PgDecimalBoundUdf::codec_payload(node) {
+            buf.extend_from_slice(&payload);
             return Ok(());
         }
         let Some(tag) = PgIntegerAbsUdf::codec_tag(node)

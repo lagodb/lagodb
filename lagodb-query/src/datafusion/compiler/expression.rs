@@ -1,5 +1,6 @@
 //! Exact query-expression lowering into DataFusion expressions.
 
+use std::cell::RefCell;
 use std::ops::Not;
 use std::sync::Arc;
 
@@ -44,6 +45,9 @@ enum ExpressionBindings<'a> {
 pub(in crate::datafusion) struct DataFusionExpressionCompiler<'a> {
     scans: &'a ScanBindings,
     bindings: ExpressionBindings<'a>,
+    /// The scalar subqueries the expressions being compiled read, by the
+    /// output holding each value: a HAVING's, while its predicate compiles.
+    scalars: RefCell<Vec<(OutputId, Expr)>>,
 }
 
 impl<'a> DataFusionExpressionCompiler<'a> {
@@ -55,6 +59,7 @@ impl<'a> DataFusionExpressionCompiler<'a> {
         Self {
             scans,
             bindings: ExpressionBindings::Execution { values, postgres },
+            scalars: RefCell::new(Vec::new()),
         }
     }
 
@@ -65,6 +70,7 @@ impl<'a> DataFusionExpressionCompiler<'a> {
         Self {
             scans,
             bindings: ExpressionBindings::Planning { values },
+            scalars: RefCell::new(Vec::new()),
         }
     }
 
@@ -144,10 +150,12 @@ impl<'a> DataFusionExpressionCompiler<'a> {
             },
             ExecutionExpr::Output(output)
             | ExecutionExpr::DecimalOutput { output, .. } => {
-                Ok(Expr::Column(Column::new(
-                    Some(Self::output_relation()),
-                    Self::output_name(*output),
-                )))
+                Ok(self.scalar(*output).unwrap_or_else(|| {
+                    Expr::Column(Column::new(
+                        Some(Self::output_relation()),
+                        Self::output_name(*output),
+                    ))
+                }))
             }
             ExecutionExpr::Comparison {
                 operator,
@@ -278,6 +286,42 @@ impl<'a> DataFusionExpressionCompiler<'a> {
             ComparisonKind::Greater => left.gt(right),
             ComparisonKind::GreaterEqual => left.gt_eq(right),
         }
+    }
+
+    /// Compile `compile` with the scalar subqueries `scalars` in scope, each
+    /// read through its value's output.
+    pub(super) fn with_scalars<T>(
+        &self,
+        scalars: Vec<(OutputId, Expr)>,
+        compile: impl FnOnce(&Self) -> T,
+    ) -> T {
+        let depth = self.scalars.borrow().len();
+        self.scalars.borrow_mut().extend(scalars);
+        let compiled = compile(self);
+        self.scalars.borrow_mut().truncate(depth);
+        compiled
+    }
+
+    fn scalar(&self, output: OutputId) -> Option<Expr> {
+        self.scalars
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|(scalar, value)| (*scalar == output).then(|| value.clone()))
+    }
+
+    /// A scalar subquery's value, which validation proved in scope.
+    pub(super) fn scalar_value(
+        &self,
+        output: OutputId,
+    ) -> Result<Expr, DataFusionPlanError> {
+        self.scalar(output).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "output {} is no scalar subquery in scope",
+                output.index()
+            ))
+            .into()
+        })
     }
 
     /// The runtime value bound for execution, or `None` while planning.

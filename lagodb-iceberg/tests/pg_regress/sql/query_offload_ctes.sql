@@ -3,12 +3,15 @@
 --
 -- Materialized and inlined CTE absorption, multi-reference CTE boundaries,
 -- boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/count(*) > 0),
--- unabsorbed InitPlan handoff from omitted query levels, and distributed
--- parallel CTE pre-stages for managed Iceberg query offload.
+-- unabsorbed InitPlan handoff from omitted query levels, HAVING scalar
+-- subqueries over CTEs that the engine computes, and distributed parallel
+-- CTE and scalar pre-stages for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
---   * query_offload_ctes.sql covers CTEs, InitPlan handoff, mark joins, and
---     parallel CTE pre-stages on managed Iceberg tables.
+--   * query_offload_ctes.sql covers CTEs, InitPlans, mark joins, and
+--     parallel pre-stages on managed Iceberg tables.
+--   * query_offload_expressions.sql covers the binding of NUMERIC InitPlan
+--     values PostgreSQL computes.
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING and derived
 --     grouped subqueries.
 --   * query_offload_windows.sql covers window functions and run conditions.
@@ -391,7 +394,7 @@ WHERE c.customer_id < 5
 ORDER BY 1;
 
 -- ============================================================================
--- Unabsorbed InitPlan handoff across omitted query levels.
+-- InitPlans: PostgreSQL's across omitted query levels, or the engine's.
 -- Uses explain_text to normalize PG15-16 `InitPlan N (returns $M)` wording.
 -- ============================================================================
 
@@ -412,7 +415,9 @@ HAVING sum(amount) > (SELECT avg(amount) FROM sale)
 ORDER BY channel;
 
 -- A materialized CTE of one aggregate row read by the HAVING subqueries of
--- both leaves of a UNION ALL in FROM.
+-- both leaves of a UNION ALL in FROM. Each subquery computes its value over
+-- the CTE scan, the only relation of its level, whose target PostgreSQL
+-- replaces with the computed one.
 SELECT pg_temp.explain_text($$
 WITH total AS MATERIALIZED (
     SELECT sum(amount) AS amount FROM sale
@@ -471,6 +476,51 @@ JOIN sale AS s ON s.customer_id = c.customer_id
 GROUP BY c.region
 HAVING sum(s.amount) > (SELECT 0.3 * t.amount FROM total AS t)
 ORDER BY c.region;
+
+-- A query reading only a grouped CTE, whose PostgreSQL path costs less than
+-- one until the CTE's plan is charged after planning: a character(8) CTE
+-- column compared with a constant padded to its width, and a HAVING scalar
+-- subquery over the same CTE computed by the engine. The sums are
+-- decimal(38, 2) and the bound 0.05 * avg is 0.51650000, whose common type
+-- with them exceeds 38 digits: the bound is placed at scale 2 when it runs,
+-- rounded down for >, so 0.52 qualifies and 0.51 does not.
+CREATE TABLE store_sale (
+    customer_id integer,
+    color character(8),
+    net_paid numeric(7, 2)
+) USING iceberg;
+INSERT INTO store_sale VALUES
+    (1, 'pale', 0.52),
+    (2, 'pale', 0.51),
+    (3, 'pale', 20.00),
+    (3, 'red', 20.29);
+
+SELECT pg_temp.explain_text($$
+WITH sold AS (
+    SELECT customer_id, color, sum(net_paid) AS net_paid
+    FROM store_sale
+    GROUP BY customer_id, color
+)
+SELECT customer_id, sum(net_paid) AS paid
+FROM sold
+WHERE color = 'pale'
+GROUP BY customer_id
+HAVING sum(net_paid) > (SELECT 0.05 * avg(net_paid) FROM sold)
+ORDER BY customer_id
+$$);
+
+WITH sold AS (
+    SELECT customer_id, color, sum(net_paid) AS net_paid
+    FROM store_sale
+    GROUP BY customer_id, color
+)
+SELECT customer_id, sum(net_paid) AS paid
+FROM sold
+WHERE color = 'pale'
+GROUP BY customer_id
+HAVING sum(net_paid) > (SELECT 0.05 * avg(net_paid) FROM sold)
+ORDER BY customer_id;
+DROP TABLE store_sale;
 
 -- A scalar subquery in the HAVING of a CTE's query that reads no outer CTE:
 -- the CTE's plan is dropped and the subquery stays PostgreSQL's InitPlan,
@@ -583,7 +633,7 @@ JOIN customer AS c ON c.region = 'east'
 ORDER BY g.channel;
 
 -- ============================================================================
--- Parallel CTE pre-stages: multi-file vs. one-file CTEs.
+-- Parallel pre-stages: multi-file vs. one-file CTEs, scalar subqueries.
 -- ============================================================================
 
 CREATE TABLE event (
@@ -629,6 +679,34 @@ FROM per_item AS a
 JOIN per_item AS b ON b.item_id = a.item_id
 WHERE a.quantity > 100
 ORDER BY a.item_id;
+
+-- A HAVING scalar subquery over a CTE in a parallel run is a pre-stage of
+-- its own after the CTE's: the workers compute it, the leader keeps its one
+-- row, and the main plan's tasks receive the value. The bound 210.37500 is
+-- placed at the sums' scale 1 on the workers.
+SELECT pg_temp.explain_text($$
+WITH per_item AS MATERIALIZED (
+    SELECT item_id, sum(quantity * 0.5) AS value
+    FROM event
+    GROUP BY item_id
+)
+SELECT item_id, sum(quantity * 0.5) AS value
+FROM event
+GROUP BY item_id
+HAVING sum(quantity * 0.5) > (SELECT avg(value) FROM per_item)
+ORDER BY item_id
+$$, analyze_plan => true, mask_local_memory => true);
+
+WITH per_item AS MATERIALIZED (
+    SELECT item_id, sum(quantity * 0.5) AS value
+    FROM event
+    GROUP BY item_id
+)
+SELECT item_id, sum(quantity * 0.5) AS value
+FROM event
+GROUP BY item_id
+HAVING sum(quantity * 0.5) > (SELECT avg(value) FROM per_item)
+ORDER BY item_id;
 
 -- A CTE over a one-file table has no distributable stage: its pre-stage
 -- runs as one worker task while the main plan's tasks share the 33 files.

@@ -1,11 +1,14 @@
 //! Planner relation-tree nodes and late scan materialization.
 
 use lagodb_core::expr::ColumnRef;
-use lagodb_core::query_contract::{CteId, OutputId, RelationInstanceId, ScanId};
+use lagodb_core::query_contract::{
+    CteId, OutputId, RelationInstanceId, ScalarId, ScanId,
+};
 use lagodb_query::plan::{
     CteDefinition, CteNode, CteScanNode, ExecutionExpr, FilterNode, JoinKey,
     JoinNode, JoinType, ProjectExpr, ProjectNode, QueryNode, RelationValueRef,
-    ScanNode, SetOperationKind, SetOperationNode, WindowCall, WindowNode,
+    ScalarSubquery, ScanNode, SetOperationKind, SetOperationNode, WindowCall,
+    WindowNode,
 };
 use pgrx::pg_sys;
 
@@ -109,11 +112,12 @@ pub(super) enum RelationNode {
         predicates: Vec<ExecutionExpr>,
         estimated_rows: f64,
     },
-    /// A query level's HAVING over its grouping Aggregate, or over that
-    /// Aggregate joined with the scalar subqueries it reads.
+    /// A query level's HAVING over its grouping Aggregate, with the scalar
+    /// subqueries it reads that the tree computes.
     Having {
         input: Box<Self>,
         predicate: ExecutionExpr,
+        scalars: Vec<HavingScalar>,
         estimated_rows: f64,
     },
     /// A query level's grouping or DISTINCT stage, or a decorrelated scalar
@@ -193,6 +197,14 @@ pub(super) struct RelationScan {
 pub(super) struct RelationScanFilter {
     pub(super) exact: ExecutionExpr,
     pub(super) source: *mut pg_sys::Node,
+}
+
+/// A scalar subquery a HAVING reads, computed by the tree: `node`'s one row,
+/// whose value is its `output`.
+pub(super) struct HavingScalar {
+    pub(super) id: ScalarId,
+    pub(super) node: RelationNode,
+    pub(super) output: OutputId,
 }
 
 impl RelationNode {
@@ -501,15 +513,29 @@ impl RelationNode {
             Self::Having {
                 input,
                 predicate,
+                scalars,
                 estimated_rows,
-            } => Some(QueryNode::Filter(
-                FilterNode::having(
-                    input.materialize(expressions, scans)?,
-                    predicate,
-                    estimated_rows,
-                )
-                .ok()?,
-            )),
+            } => {
+                let scalars = scalars
+                    .into_iter()
+                    .map(|scalar| {
+                        Some(ScalarSubquery::new(
+                            scalar.id,
+                            scalar.node.materialize(expressions, scans)?,
+                            scalar.output,
+                        ))
+                    })
+                    .collect::<Option<Box<[_]>>>()?;
+                Some(QueryNode::Filter(
+                    FilterNode::having(
+                        input.materialize(expressions, scans)?,
+                        predicate,
+                        scalars,
+                        estimated_rows,
+                    )
+                    .ok()?,
+                ))
+            }
             Self::Aggregate {
                 input,
                 parts,

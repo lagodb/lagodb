@@ -51,11 +51,15 @@ impl PlanCost {
     }
 
     /// Planner policy override applied only after every semantic/scan gate.
+    /// The path still competes in `add_path`, so it is free: a fixed
+    /// positive cost loses to a PostgreSQL path that reads a small CTE,
+    /// whose plan PostgreSQL charges only after the upper-path hooks
+    /// (`SS_charge_for_initplans`).
     #[inline]
     pub const fn forced() -> Self {
         Self {
             startup: 0.0,
-            total: 1.0,
+            total: 0.0,
         }
     }
 
@@ -383,7 +387,14 @@ impl<'a> QueryCostEstimator<'a> {
     ) -> Result<PlanEstimate, QueryCostError> {
         let input = self.estimate_node(filter.input())?;
         let rows = filter.estimated_rows();
+        // Each scalar subquery runs once before the first row, as PostgreSQL
+        // charges an InitPlan (`SS_charge_for_initplans`).
+        let mut scalars = 0.0;
+        for scalar in filter.scalars() {
+            scalars += self.estimate_node(scalar.input())?.cost.total;
+        }
         let total = input.cost.total
+            + scalars
             + self
                 .context
                 .expression_cost(input.rows, filter.predicate().cost_units());
@@ -391,7 +402,7 @@ impl<'a> QueryCostEstimator<'a> {
             rows,
             self.context.batches(rows),
             input.width,
-            PlanCost::try_new(input.cost.startup, total)?,
+            PlanCost::try_new(input.cost.startup + scalars, total)?,
         )
     }
 

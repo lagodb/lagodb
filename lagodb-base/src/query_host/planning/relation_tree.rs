@@ -77,7 +77,8 @@ pub(super) struct RelationTreePlanner {
     /// outputs numbers them from here.
     next_output: usize,
     ctes: CteCatalog,
-    /// The plan id of each scalar InitPlan the tree joins under a HAVING.
+    /// The plan id of each scalar InitPlan the tree computes for a HAVING,
+    /// at the index of its ScalarId.
     init_plans: Vec<i32>,
     /// The SubPlans of the restrictions the tree lifted.
     consumed: ConsumedPlans,

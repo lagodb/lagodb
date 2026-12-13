@@ -187,6 +187,21 @@ impl QueryPlanData {
         Ok(())
     }
 
+    /// The engine type of each tuple slot's value: the representation in
+    /// which a sort over the plan orders it, where PostgreSQL's declared
+    /// type may lack one (SUM and AVG(numeric) erase their typmod).
+    pub fn slot_execution_types(&self) -> Result<Box<[ExprType]>, QueryPlanError> {
+        let root = self.fragment.root();
+        PlanExpressionValidator::new(
+            &self.runtime_values,
+            Self::semantic_output_count(root),
+        )
+        .execution_types(
+            root,
+            self.tuple_layout.slots().iter().map(|slot| slot.output()),
+        )
+    }
+
     /// One more than the largest output identity any node defines. Outputs
     /// are scoped, so an aggregate may reuse the identities of an aggregate
     /// inside its input.
@@ -200,7 +215,11 @@ impl QueryPlanData {
                 .outputs()
                 .map(|output| output.index() + 1)
                 .fold(Self::semantic_output_count(aggregate.input()), usize::max),
-            QueryNode::Filter(filter) => Self::semantic_output_count(filter.input()),
+            QueryNode::Filter(filter) => filter
+                .scalars()
+                .iter()
+                .map(|scalar| Self::semantic_output_count(scalar.input()))
+                .fold(Self::semantic_output_count(filter.input()), usize::max),
             QueryNode::Sort(sort) => Self::semantic_output_count(sort.input()),
             QueryNode::Limit(limit) => Self::semantic_output_count(limit.input()),
             QueryNode::Project(project) => project

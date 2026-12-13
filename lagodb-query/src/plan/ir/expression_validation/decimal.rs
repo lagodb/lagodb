@@ -8,13 +8,13 @@
 //! operand may instead execute as an integer or Float64 ([`NumericRepr`]),
 //! and HAVING `+ - *` over an approximate Float64 result computes in Float64.
 
-use lagodb_core::expr::{ExprType, RuntimeValueId, RuntimeValueSource};
+use lagodb_core::expr::{ExprType, RuntimeValueSource};
 use pgrx::pg_sys;
 
 use super::{NodeFacts, PlanExpressionValidator};
 use crate::plan::ir::{
-    DecimalOperator, DecimalRounding, ExecutionExpr, FixedDecimalType, NumericRepr,
-    QueryPlanError, ScalarFunctionKind, ScalarSemantics,
+    DecimalBound, DecimalOperator, DecimalRounding, ExecutionExpr, FixedDecimalType,
+    NumericRepr, QueryPlanError, ScalarFunctionKind, ScalarSemantics,
 };
 
 impl PlanExpressionValidator<'_> {
@@ -171,21 +171,35 @@ impl PlanExpressionValidator<'_> {
     pub(super) fn validate_decimal_bound_comparison(
         &self,
         operand: &ExecutionExpr,
-        bound: RuntimeValueId,
+        bound: DecimalBound,
         operand_type: FixedDecimalType,
         facts: &NodeFacts,
         domain: ScalarSemantics,
     ) -> Result<ExprType, QueryPlanError> {
-        let spec = self
-            .runtime_values
-            .values()
-            .get(bound.index())
-            .ok_or(QueryPlanError::RuntimeValueOutOfBounds)?;
-        if spec.value_type.type_oid != pg_sys::NUMERICOID
-            || spec.value_type.collation != pg_sys::InvalidOid
-            || spec.source_kind != RuntimeValueSource::ExecParam
-        {
-            return Err(QueryPlanError::UnsupportedRuntimeValueType);
+        match bound {
+            DecimalBound::Runtime(value) => {
+                let spec = self
+                    .runtime_values
+                    .values()
+                    .get(value.index())
+                    .ok_or(QueryPlanError::RuntimeValueOutOfBounds)?;
+                if spec.value_type.type_oid != pg_sys::NUMERICOID
+                    || spec.value_type.collation != pg_sys::InvalidOid
+                    || spec.source_kind != RuntimeValueSource::ExecParam
+                {
+                    return Err(QueryPlanError::UnsupportedRuntimeValueType);
+                }
+            }
+            // Execution places the value from its fixed decimal coefficient.
+            DecimalBound::Scalar(output) => {
+                let fact = facts.output(output)?;
+                if !self.scalars.contains(&output)
+                    || fact.value_type.type_oid != pg_sys::NUMERICOID
+                    || FixedDecimalType::for_type(fact.execution_type).is_none()
+                {
+                    return Err(QueryPlanError::UnsupportedPredicate);
+                }
+            }
         }
         self.validate_numeric(operand, facts, domain)?;
         if operand.decimal_type() != Some(operand_type) {

@@ -5,14 +5,14 @@ use lagodb_core::expr::{
     ExprType, ExpressionPlanDataDecode, ExpressionPlanDataEncode, PgComparisonOp,
 };
 use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
-use lagodb_core::query_contract::{OutputId, ScanId};
+use lagodb_core::query_contract::{OutputId, ScalarId, ScanId};
 
 use super::expression::ExecutionExprCodec;
 use super::{QueryPlanData, QueryPlanDataError};
 use crate::plan::ir::{
     AggregateNode, FilterNode, GroupExpr, JoinKey, JoinNode, JoinType, LimitEstimate,
     LimitNode, MarkFilter, ProjectExpr, ProjectNode, QueryNode, QueryPlanError,
-    ScanNode, SortDirection, SortExpr, SortNode,
+    ScalarSubquery, ScanNode, SortDirection, SortExpr, SortNode,
 };
 use crate::plan::layout::{QueryTupleLayout, QueryTupleSlot};
 
@@ -121,7 +121,16 @@ impl QueryPlanData {
                     .append_nested(|input| Self::encode_node(filter.input(), input))
                     .append_nested(|record| {
                         ExecutionExprCodec::encode(filter.predicate(), record)
-                    });
+                    })
+                    .append_count(filter.scalars().len());
+                for scalar in filter.scalars() {
+                    writer
+                        .append_count(scalar.id().index())
+                        .append_count(scalar.output().index())
+                        .append_nested(|input| {
+                            Self::encode_node(scalar.input(), input)
+                        });
+                }
             }
             QueryNode::Project(project) => {
                 writer
@@ -163,6 +172,7 @@ impl QueryPlanData {
                 for key in sort.keys() {
                     writer.append_count(key.output().index());
                     key.result_type().encode_plan_data(writer);
+                    key.execution_type().encode_plan_data(writer);
                     writer
                         .append_bool(matches!(
                             key.direction(),
@@ -378,15 +388,28 @@ impl QueryPlanData {
             NODE_FILTER => {
                 let estimated_rows = f64::from_bits(reader.read_i64()? as u64);
                 let having = reader.read_bool()?;
-                Ok(QueryNode::Filter(FilterNode::with_role(
-                    reader.read_nested(|record| {
+                let input = reader.read_nested(|record| {
+                    Self::decode_node(record, runtime_value_count)
+                })?;
+                let predicate = reader.read_nested(|record| {
+                    ExecutionExprCodec::decode(record, runtime_value_count)
+                })?;
+                let count = reader.read_count()?;
+                let mut scalars = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let id = ScalarId::from_index(reader.read_count()?);
+                    let output = OutputId::from_index(reader.read_count()?);
+                    let input = reader.read_nested(|record| {
                         Self::decode_node(record, runtime_value_count)
-                    })?,
-                    reader.read_nested(|record| {
-                        ExecutionExprCodec::decode(record, runtime_value_count)
-                    })?,
+                    })?;
+                    scalars.push(ScalarSubquery::new(id, input, output));
+                }
+                Ok(QueryNode::Filter(FilterNode::with_role(
+                    input,
+                    predicate,
                     estimated_rows,
                     having,
+                    scalars.into_boxed_slice(),
                 )?))
             }
             NODE_PROJECT => {
@@ -421,6 +444,7 @@ impl QueryPlanData {
                 for _ in 0..count {
                     let output = OutputId::from_index(reader.read_count()?);
                     let result_type = ExprType::decode_plan_data(reader, ())?;
+                    let execution_type = ExprType::decode_plan_data(reader, ())?;
                     let direction = if reader.read_bool()? {
                         SortDirection::Ascending
                     } else {
@@ -429,6 +453,7 @@ impl QueryPlanData {
                     keys.push(SortExpr::try_new(
                         output,
                         result_type,
+                        execution_type,
                         direction,
                         reader.read_bool()?,
                     )?);

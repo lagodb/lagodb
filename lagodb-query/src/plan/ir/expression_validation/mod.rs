@@ -58,6 +58,9 @@ pub(in crate::plan) struct PlanExpressionValidator<'a> {
     output_count: usize,
     /// The column facts of each CTE a CteScan may read here.
     ctes: &'a [Box<[OutputFact]>],
+    /// The outputs holding the values of the scalar subqueries a HAVING
+    /// predicate validated here reads.
+    scalars: &'a [OutputId],
 }
 
 impl<'a> PlanExpressionValidator<'a> {
@@ -69,6 +72,7 @@ impl<'a> PlanExpressionValidator<'a> {
             runtime_values,
             output_count,
             ctes: &[],
+            scalars: &[],
         }
     }
 
@@ -77,6 +81,18 @@ impl<'a> PlanExpressionValidator<'a> {
         node: &QueryNode,
     ) -> Result<(), QueryPlanError> {
         self.validate_node(node).map(|_| ())
+    }
+
+    /// The engine type of each of `outputs`, which `node` emits.
+    pub(in crate::plan) fn execution_types(
+        &self,
+        node: &QueryNode,
+        outputs: impl Iterator<Item = OutputId>,
+    ) -> Result<Box<[ExprType]>, QueryPlanError> {
+        let facts = self.validate_node(node)?;
+        outputs
+            .map(|output| facts.output(output).map(|fact| fact.execution_type))
+            .collect()
     }
 
     fn validate_node(&self, node: &QueryNode) -> Result<NodeFacts, QueryPlanError> {
@@ -247,20 +263,20 @@ impl<'a> PlanExpressionValidator<'a> {
                     // DataFusion partitions by the key's engine type, as it
                     // groups (`GroupExpr::try_new`).
                     for key in call.partition_by() {
-                        let execution_type = self.key_execution_type(key, &facts)?;
+                        let (_, execution_type) = self.key_types(key, &facts)?;
                         if !ScalarSemantics::Exact
                             .supports_hash_group_key(execution_type)
                         {
                             return Err(QueryPlanError::UnsupportedGroupKey);
                         }
                     }
+                    // A key orders in its engine type (`WindowOrderExpr`).
                     for order in call.order_by() {
-                        let value_type = self.expression_type(
-                            order.expression(),
-                            &facts,
-                            ScalarSemantics::Exact,
-                        )?;
-                        if value_type != order.value_type() {
+                        let (value_type, execution_type) =
+                            self.key_types(order.expression(), &facts)?;
+                        if value_type != order.value_type()
+                            || execution_type != order.execution_type()
+                        {
                             return Err(QueryPlanError::TupleLayoutTypeMismatch);
                         }
                     }
@@ -288,7 +304,7 @@ impl<'a> PlanExpressionValidator<'a> {
                 Ok(facts)
             }
             QueryNode::Filter(filter) => {
-                let input = self.validate_node(filter.input())?;
+                let mut input = self.validate_node(filter.input())?;
                 // HAVING compares aggregate results in PostgreSQL's declared
                 // types; every other filter compares row values.
                 let domain = if filter.is_having() {
@@ -296,7 +312,31 @@ impl<'a> PlanExpressionValidator<'a> {
                 } else {
                     ScalarSemantics::Exact
                 };
-                self.validate_boolean(filter.predicate(), &input, domain)?;
+                // The predicate reads each scalar subquery's value as an
+                // output beside the input's; the filter emits only those.
+                let mut scalars = Vec::with_capacity(filter.scalars().len());
+                for scalar in filter.scalars() {
+                    let fact = self
+                        .validate_node(scalar.input())?
+                        .output(scalar.output())?;
+                    let index = scalar.output().index();
+                    let slot = input
+                        .outputs
+                        .get_mut(index)
+                        .ok_or(QueryPlanError::OutputOutOfBounds { index })?;
+                    if slot.replace(fact).is_some() {
+                        return Err(QueryPlanError::DuplicateOutput { index });
+                    }
+                    scalars.push(scalar.output());
+                }
+                self.with_scalars(&scalars).validate_boolean(
+                    filter.predicate(),
+                    &input,
+                    domain,
+                )?;
+                for output in scalars {
+                    input.outputs[output.index()] = None;
+                }
                 Ok(input)
             }
             QueryNode::Project(project) => {
@@ -334,7 +374,9 @@ impl<'a> PlanExpressionValidator<'a> {
                 let input = self.validate_node(sort.input())?;
                 for key in sort.keys() {
                     let fact = input.output(key.output())?;
-                    if fact.value_type != key.result_type() {
+                    if fact.value_type != key.result_type()
+                        || fact.execution_type != key.execution_type()
+                    {
                         return Err(QueryPlanError::UnsupportedSortKey);
                     }
                 }
@@ -393,6 +435,20 @@ impl<'a> PlanExpressionValidator<'a> {
             runtime_values: self.runtime_values,
             output_count: self.output_count,
             ctes,
+            scalars: self.scalars,
+        }
+    }
+
+    /// This validator for a HAVING predicate reading `scalars`.
+    fn with_scalars<'b>(&self, scalars: &'b [OutputId]) -> PlanExpressionValidator<'b>
+    where
+        'a: 'b,
+    {
+        PlanExpressionValidator {
+            runtime_values: self.runtime_values,
+            output_count: self.output_count,
+            ctes: self.ctes,
+            scalars,
         }
     }
 
@@ -532,21 +588,27 @@ impl<'a> PlanExpressionValidator<'a> {
         }
     }
 
-    /// The engine type a key expression executes in: an input output's
-    /// as its producer declares it, or the expression's own.
-    fn key_execution_type(
+    /// A key's PostgreSQL type and the engine type it executes in: an input
+    /// output's as its producer declares them, or the expression's own. A
+    /// predicate instead types an output as it compares
+    /// ([`OutputFact::predicate_type`]).
+    fn key_types(
         &self,
         expression: &ExecutionExpr,
         facts: &NodeFacts,
-    ) -> Result<ExprType, QueryPlanError> {
+    ) -> Result<(ExprType, ExprType), QueryPlanError> {
         let value_type =
             self.expression_type(expression, facts, ScalarSemantics::Exact)?;
         match expression {
             ExecutionExpr::Output(output)
             | ExecutionExpr::DecimalOutput { output, .. } => {
-                Ok(facts.output(*output)?.execution_type)
+                let fact = facts.output(*output)?;
+                Ok((fact.value_type, fact.execution_type))
             }
-            value => Ok(value.execution_type_hint().unwrap_or(value_type)),
+            value => Ok((
+                value_type,
+                value.execution_type_hint().unwrap_or(value_type),
+            )),
         }
     }
 }

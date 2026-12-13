@@ -30,22 +30,21 @@
 //!   body is a level below the one owning its WITH clause, wherever the CTE
 //!   is read (`cte`).
 //!
-//! The tree computes a scalar InitPlan only its level's HAVING reads as
-//! DataFusion plans an uncorrelated scalar subquery
-//! (`ScalarSubqueryToJoin`): a keyless inner join with the grouped rows,
-//! below the HAVING. The join keeps each group only because the subquery
-//! returns exactly one row, which its shape proves: an aggregate without
-//! groups or HAVING, or a plain read of one such relation. In a level read
-//! without a correlation it computes every one it can. In any other level it
-//! does so only when the InitPlan reads a CTE of the query, which PostgreSQL
-//! would otherwise compute again for it.
+//! The tree computes a scalar InitPlan only its level's HAVING reads as a
+//! scalar subquery of the HAVING (`ScalarSubquery`): the engine runs it once,
+//! before the rows the HAVING filters, and the HAVING reads its value as a
+//! constant, as PostgreSQL reads the InitPlan's PARAM_EXEC. Its shape proves
+//! it returns exactly one row: an aggregate without groups or HAVING, or a
+//! plain read of one such relation. In a level read without a correlation it
+//! computes every one it can. In any other level it does so only when the
+//! InitPlan reads a CTE of the query: the tree absorbs every reference to
+//! its CTEs, so it would otherwise decline.
 //!
 //! An InitPlan the tree computes is consumed with the CustomScan, as an
 //! absorbed CTE is (`consumed_plans`).
 
 use std::ffi::{CStr, c_int, c_void};
 
-use lagodb_query::plan::JoinType;
 use pgrx::pg_sys;
 
 use super::RelationTreePlanner;
@@ -74,7 +73,7 @@ impl OneRowInitPlan {
 pub(super) struct HavingInitPlan {
     /// PostgreSQL's plan id of the InitPlan.
     pub(super) plan_id: i32,
-    /// The subquery's one row.
+    /// The subquery's relation, of one row.
     pub(super) node: RelationNode,
     /// The PARAM_EXEC the HAVING reads its value as.
     pub(super) parameter: *mut pg_sys::Expr,
@@ -199,27 +198,6 @@ impl RelationTreePlanner {
             }
             level = parent;
         }
-    }
-
-    /// `input` joined with the one row of each InitPlan in `plans`.
-    pub(super) fn join_init_plans(
-        input: RelationNode,
-        plans: impl IntoIterator<Item = RelationNode>,
-    ) -> RelationNode {
-        plans.into_iter().fold(input, |left, right| {
-            let rows = left.estimated_rows();
-            RelationNode::Join {
-                join_type: JoinType::Inner,
-                left: Box::new(left),
-                right: Box::new(right),
-                keys: Vec::new(),
-                on_filters: Vec::new(),
-                null_aware: false,
-                mark: None,
-                estimated_key_rows: rows,
-                estimated_rows: rows,
-            }
-        })
     }
 
     /// `subplan`'s planned query when the tree can compute it as one row,

@@ -25,7 +25,7 @@ use super::transport::{
     ParallelRuntime, ReactorAttachment, RunRole, RunSignal, RunWatch, StreamContext,
     TransportLayout, TransportRegion, WakerSet,
 };
-use crate::datafusion::compiler::{CompiledParallelPlan, CtePreStage};
+use crate::datafusion::compiler::{CompiledParallelPlan, PreStage, PreStageOutput};
 use crate::datafusion::error::QueryExecutionError;
 use crate::datafusion::memory::QueryExecutionLimits;
 use crate::datafusion::metrics::ExecutionMetrics;
@@ -34,13 +34,14 @@ use crate::datafusion::scan_callbacks::WorkerTableScanCallbacks;
 use crate::datafusion::spill::SharedFiles;
 use crate::plan::PlannedTableScan;
 
-/// A finished distributed plan, the pre-stages of its CTEs and its
+/// A finished distributed plan, the pre-stages of its CTEs and scalar
+/// subqueries, and its
 /// provider-owned work inventory. This is prepared once before any worker
 /// starts and launches exactly one run before a rescan replaces execute-once
 /// operator state.
 pub(in crate::datafusion) struct PreparedParallelPlan {
     plan: CompiledPhysicalPlan,
-    pre_stages: Box<[CtePreStage]>,
+    pre_stages: Box<[PreStage]>,
     ctes: Arc<CteStore>,
     session: SessionContext,
     memory: Arc<PeakRecordingPool>,
@@ -182,7 +183,7 @@ impl Drop for LeaderTransport {
 /// operator state.
 pub(in crate::datafusion) struct ParallelRun {
     plan: CompiledPhysicalPlan,
-    /// The CTE pre-stages, run to completion in order before `plan`.
+    /// The pre-stages, run to completion in order before `plan`.
     pre_stages: Box<[RunPreStage]>,
     ctes: Arc<CteStore>,
     session: SessionContext,
@@ -213,7 +214,10 @@ impl ParallelRun {
     ) -> Result<Option<Self>, QueryExecutionError> {
         let plan = prepared.plan.clone();
         let session = prepared.session.clone();
-        let shared_files = !prepared.pre_stages.is_empty();
+        let shared_files = prepared
+            .pre_stages
+            .iter()
+            .any(|stage| stage.output.is_cte());
         let Some(width) = prepared.stages.launch_width(options.host.worker_cap())
         else {
             return Ok(None);
@@ -352,8 +356,8 @@ impl ParallelRun {
         }))
     }
 
-    /// Run every CTE pre-stage to completion, committing each CTE before the
-    /// next stage can read it, then start the main plan.
+    /// Run every pre-stage to completion, committing each CTE or scalar
+    /// before the next stage can read it, then start the main plan.
     pub(in crate::datafusion) fn execute(
         &self,
         runtime: &ParallelRuntime,
@@ -374,26 +378,29 @@ impl ParallelRun {
             .map_err(QueryExecutionError::from)
     }
 
-    /// Drain one pre-stage, whose tasks write the CTE's runs and report
-    /// them, and commit the runs once every task's report arrived: its
-    /// coordinator channels close when its stream drops.
+    /// Drain one pre-stage and commit what it computed once every task's
+    /// report arrived: its coordinator channels close when its stream drops.
+    /// A CTE's tasks write its runs and report them; a scalar subquery's
+    /// plan returns its one row.
     fn run_pre_stage(
         &self,
         runtime: &ParallelRuntime,
         pre_stage: &RunPreStage,
     ) -> Result<(), QueryExecutionError> {
         let mut stream = self.start(runtime, &pre_stage.stage.plan)?;
-        let mut summaries = Vec::new();
+        let mut batches = Vec::new();
         while let Some(batch) = self.next_batch(runtime, &mut stream)? {
-            summaries.push(batch);
+            batches.push(batch);
         }
         drop(stream);
         if let Some(metrics) = &pre_stage.metrics {
             self.collect_metrics(runtime, metrics)?;
         }
-        self.ctes
-            .commit(pre_stage.stage.cte, &summaries)
-            .map_err(QueryExecutionError::from)
+        match &pre_stage.stage.output {
+            PreStageOutput::Cte(cte) => self.ctes.commit(*cte, &batches),
+            PreStageOutput::Scalar(slot) => slot.commit(&batches),
+        }
+        .map_err(QueryExecutionError::from)
     }
 
     pub(in crate::datafusion) fn next_batch(
@@ -556,9 +563,9 @@ impl Drop for ParallelRun {
     }
 }
 
-/// A CTE pre-stage of one run, with the reports its tasks send.
+/// A pre-stage of one run, with the reports its tasks send.
 struct RunPreStage {
-    stage: CtePreStage,
+    stage: PreStage,
     metrics: Option<ParallelMetrics>,
 }
 

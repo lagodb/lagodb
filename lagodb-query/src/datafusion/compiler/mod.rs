@@ -9,6 +9,7 @@ mod logical;
 mod null_sensitive;
 mod plan;
 mod runtime_value;
+mod scalar;
 mod set_operation;
 mod window;
 
@@ -19,7 +20,9 @@ use pgrx::pg_sys;
 pub(super) use cte::{CteScanInstance, CteSegmentScan, CteWrite};
 pub(super) use logical::DataFusionLogicalPlanCompiler;
 pub(super) use null_sensitive::NullSensitiveAntiJoin;
-pub(super) use plan::{CompiledParallelPlan, CtePreStage, DataFusionPlanCompiler};
+pub(super) use plan::{
+    CompiledParallelPlan, DataFusionPlanCompiler, PreStage, PreStageOutput,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DataFusionPlanError {

@@ -2,8 +2,8 @@
 -- QUERY_OFFLOAD_WINDOWS
 --
 -- Window aggregates, frames, window run conditions, bigint ranking functions
--- (row_number, rank, dense_rank), and DISTINCT over windows for managed
--- Iceberg query offload.
+-- (row_number, rank, dense_rank), ordering by NUMERIC aggregates, and DISTINCT
+-- over windows for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_windows.sql covers window functions, frames, run
@@ -175,6 +175,37 @@ ORDER BY warehouse;
 SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
 FROM inventory
 ORDER BY warehouse;
+
+-- ============================================================================
+-- Ordering by a NUMERIC aggregate.
+-- ============================================================================
+
+-- sum(numeric) has no typmod in PostgreSQL; the engine orders its
+-- decimal(27, 2) values by coefficient, which is PostgreSQL's order by value,
+-- peers included. Both the window's ORDER BY and the query's run in the
+-- engine.
+CREATE TABLE sale (
+    warehouse text COLLATE "C",
+    item_id integer,
+    amount numeric(7, 2)
+) USING iceberg;
+INSERT INTO sale VALUES
+    ('east', 1, 10.50), ('east', 1, 0.25), ('east', 2, 10.75),
+    ('west', 1, 3.00), ('west', 2, 2.99), ('west', 2, 0.02), ('west', 3, NULL);
+
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, sum(amount) AS total,
+       rank() OVER (PARTITION BY warehouse ORDER BY sum(amount) DESC) AS rk
+FROM sale
+GROUP BY warehouse, item_id
+ORDER BY total DESC, warehouse, item_id;
+
+SELECT warehouse, item_id, sum(amount) AS total,
+       rank() OVER (PARTITION BY warehouse ORDER BY sum(amount) DESC) AS rk
+FROM sale
+GROUP BY warehouse, item_id
+ORDER BY total DESC, warehouse, item_id;
+DROP TABLE sale;
 
 -- ============================================================================
 -- Cleanup

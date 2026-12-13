@@ -12,9 +12,10 @@ use lagodb_core::query_contract::OutputId;
 use super::QueryPlanDataError;
 use super::expression_leaf::ExecutionLeafCodec;
 use crate::plan::ir::{
-    BooleanTestKind, CaseWhen, ComparisonKind, DecimalOperator, DecimalRounding,
-    ExecutionExpr, FixedDecimalType, PostgresEvalExpr, PostgresEvalInput,
-    PostgresExprVolatility, QueryPlanError, RelationValueRef, ScalarFunctionKind,
+    BooleanTestKind, CaseWhen, ComparisonKind, DecimalBound, DecimalOperator,
+    DecimalRounding, ExecutionExpr, FixedDecimalType, PostgresEvalExpr,
+    PostgresEvalInput, PostgresExprVolatility, QueryPlanError, RelationValueRef,
+    ScalarFunctionKind,
 };
 
 const SCALAR: i32 = 1;
@@ -120,8 +121,15 @@ impl ExecutionExprCodec {
             } => {
                 writer
                     .append_i32(DECIMAL_BOUND_COMPARISON)
-                    .append_i32(Self::comparison_wire_id(*kind))
-                    .append_count(bound.index());
+                    .append_i32(i32::from(kind.wire_id()));
+                match bound {
+                    DecimalBound::Runtime(value) => {
+                        writer.append_bool(false).append_count(value.index())
+                    }
+                    DecimalBound::Scalar(output) => {
+                        writer.append_bool(true).append_count(output.index())
+                    }
+                };
                 Self::encode_decimal_type(*operand_type, writer);
                 writer.append_nested(|record| Self::encode(operand, record));
             }
@@ -482,13 +490,20 @@ impl ExecutionExprCodec {
             }
             DECIMAL_BOUND_COMPARISON => {
                 let raw_kind = reader.read_i32()?;
-                let kind = Self::comparison_from_wire_id(raw_kind).ok_or(
-                    QueryPlanDataError::UnknownExpressionKind { found: raw_kind },
-                )?;
-                let bound = ExecutionLeafCodec::decode_runtime_value(
-                    reader,
-                    runtime_value_count,
-                )?;
+                let kind = u8::try_from(raw_kind)
+                    .ok()
+                    .and_then(ComparisonKind::from_wire_id)
+                    .ok_or(QueryPlanDataError::UnknownExpressionKind {
+                        found: raw_kind,
+                    })?;
+                let bound = if reader.read_bool()? {
+                    DecimalBound::Scalar(OutputId::from_index(reader.read_count()?))
+                } else {
+                    DecimalBound::Runtime(ExecutionLeafCodec::decode_runtime_value(
+                        reader,
+                        runtime_value_count,
+                    )?)
+                };
                 let operand_type = Self::decode_decimal_type(reader)?;
                 ExecutionExpr::DecimalBoundComparison {
                     kind,
@@ -582,29 +597,6 @@ impl ExecutionExprCodec {
             .map_err(|_| QueryPlanError::UnsupportedRuntimeValueType)?;
         FixedDecimalType::new(precision, scale)
             .ok_or_else(|| QueryPlanError::UnsupportedRuntimeValueType.into())
-    }
-
-    const fn comparison_wire_id(kind: ComparisonKind) -> i32 {
-        match kind {
-            ComparisonKind::Equal => 1,
-            ComparisonKind::NotEqual => 2,
-            ComparisonKind::Less => 3,
-            ComparisonKind::LessEqual => 4,
-            ComparisonKind::Greater => 5,
-            ComparisonKind::GreaterEqual => 6,
-        }
-    }
-
-    const fn comparison_from_wire_id(id: i32) -> Option<ComparisonKind> {
-        Some(match id {
-            1 => ComparisonKind::Equal,
-            2 => ComparisonKind::NotEqual,
-            3 => ComparisonKind::Less,
-            4 => ComparisonKind::LessEqual,
-            5 => ComparisonKind::Greater,
-            6 => ComparisonKind::GreaterEqual,
-            _ => return None,
-        })
     }
 
     pub(super) fn encode_column(column: ColumnRef, writer: &mut PlanDataWriter) {

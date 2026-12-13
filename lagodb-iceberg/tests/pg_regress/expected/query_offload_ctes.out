@@ -3,12 +3,15 @@
 --
 -- Materialized and inlined CTE absorption, multi-reference CTE boundaries,
 -- boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/count(*) > 0),
--- unabsorbed InitPlan handoff from omitted query levels, and distributed
--- parallel CTE pre-stages for managed Iceberg query offload.
+-- unabsorbed InitPlan handoff from omitted query levels, HAVING scalar
+-- subqueries over CTEs that the engine computes, and distributed parallel
+-- CTE and scalar pre-stages for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
---   * query_offload_ctes.sql covers CTEs, InitPlan handoff, mark joins, and
---     parallel CTE pre-stages on managed Iceberg tables.
+--   * query_offload_ctes.sql covers CTEs, InitPlans, mark joins, and
+--     parallel pre-stages on managed Iceberg tables.
+--   * query_offload_expressions.sql covers the binding of NUMERIC InitPlan
+--     values PostgreSQL computes.
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING and derived
 --     grouped subqueries.
 --   * query_offload_windows.sql covers window functions and run conditions.
@@ -172,25 +175,33 @@ JOIN monthly AS mar
   ON mar.warehouse = feb.warehouse AND mar.item_id = feb.item_id
 WHERE feb.month = 2 AND mar.month = 3
 ORDER BY 1, 2;
-                                                           QUERY PLAN                                                            
----------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: feb.warehouse COLLATE "C", feb.item_id
-   CTE monthly
-     ->  Custom Scan (LagoDB Query Offload)
-           Engine: DataFusion
-           ->  Aggregate
-                 Group Key: warehouse, item_id, CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END
-                 Aggregates: SUM(quantity)
-                 ->  Table Scan on inventory
-                       Access Method: iceberg
-   ->  Nested Loop
-         Join Filter: ((feb.warehouse = mar.warehouse) AND (feb.item_id = mar.item_id))
-         ->  CTE Scan on monthly feb
-               Filter: (month = 2)
-         ->  CTE Scan on monthly mar
-               Filter: (month = 3)
-(16 rows)
+                                                                   QUERY PLAN                                                                    
+-------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: warehouse ASC NULLS LAST, item_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: warehouse, item_id, CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END
+                                 Aggregates: SUM(quantity)
+                                 ->  Table Scan on inventory
+                                       Access Method: iceberg
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: warehouse = warehouse AND item_id = item_id
+                           ->  Filter
+                                 Filter: (CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                           ->  Filter
+                                 Filter: (CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(24 rows)
 
 WITH monthly AS (
     SELECT warehouse, item_id,
@@ -351,37 +362,45 @@ FROM channel_total AS s
 JOIN channel_total AS w ON w.customer_id = s.customer_id
 WHERE s.kind = 'store' AND w.kind = 'web'
 ORDER BY 1;
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Sort
-   Sort Key: s.customer_id
-   CTE channel_total
-     ->  Append
-           ->  Custom Scan (LagoDB Query Offload)
-                 Engine: DataFusion
-                 ->  Aggregate
-                       Group Key: customer_id
-                       Aggregates: SUM(amount)
-                       ->  Table Scan on sale
-                             Access Method: iceberg
-                             Filter: (channel = 'store'::text)
-                             Pushed Filter: (channel = 'store'::text)
-           ->  Custom Scan (LagoDB Query Offload)
-                 Engine: DataFusion
-                 ->  Aggregate
-                       Group Key: customer_id
-                       Aggregates: SUM(amount)
-                       ->  Table Scan on sale
-                             Access Method: iceberg
-                             Filter: (channel = 'web'::text)
-                             Pushed Filter: (channel = 'web'::text)
-   ->  Nested Loop
-         Join Filter: (s.customer_id = w.customer_id)
-         ->  CTE Scan on channel_total s
-               Filter: (kind = 'store'::text)
-         ->  CTE Scan on channel_total w
-               Filter: (kind = 'web'::text)
-(28 rows)
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: sale.customer_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  UNION ALL
+                                 ->  Projection
+                                       ->  Aggregate
+                                             Group Key: sale.customer_id
+                                             Aggregates: SUM(sale.amount)
+                                             ->  Table Scan on sale
+                                                   Access Method: iceberg
+                                                   Filter: (channel = 'store'::text)
+                                                   Pushed Filter: (channel = 'store'::text)
+                                 ->  Projection
+                                       ->  Aggregate
+                                             Group Key: sale.customer_id
+                                             Aggregates: SUM(sale.amount)
+                                             ->  Table Scan on sale
+                                                   Access Method: iceberg
+                                                   Filter: (channel = 'web'::text)
+                                                   Pushed Filter: (channel = 'web'::text)
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: sale.customer_id = sale.customer_id
+                           ->  Filter
+                                 Filter: (runtime value = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                           ->  Filter
+                                 Filter: (runtime value = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(36 rows)
 
 WITH channel_total AS (
     SELECT customer_id, 'store' AS kind, sum(amount) AS total
@@ -820,7 +839,7 @@ ORDER BY 1;
 (3 rows)
 
 -- ============================================================================
--- Unabsorbed InitPlan handoff across omitted query levels.
+-- InitPlans: PostgreSQL's across omitted query levels, or the engine's.
 -- Uses explain_text to normalize PG15-16 `InitPlan N (returns $M)` wording.
 -- ============================================================================
 -- An uncorrelated scalar subquery of the top level read only by HAVING
@@ -866,7 +885,9 @@ ORDER BY channel;
 (2 rows)
 
 -- A materialized CTE of one aggregate row read by the HAVING subqueries of
--- both leaves of a UNION ALL in FROM.
+-- both leaves of a UNION ALL in FROM. Each subquery computes its value over
+-- the CTE scan, the only relation of its level, whose target PostgreSQL
+-- replaces with the computed one.
 SELECT pg_temp.explain_text($$
 WITH total AS MATERIALIZED (
     SELECT sum(amount) AS amount FROM sale
@@ -885,39 +906,55 @@ FROM (SELECT 'channel' AS kind, s.channel AS name
 GROUP BY u.kind
 ORDER BY u.kind
 $$);
-                                    explain_text                                    
-------------------------------------------------------------------------------------
- GroupAggregate
-   Group Key: "*SELECT* 1".kind
-   CTE total
-     ->  Custom Scan (LagoDB Query Offload)
-           Engine: DataFusion
-           ->  Aggregate
-                 Aggregates: SUM(amount)
-                 ->  Table Scan on sale
-                       Access Method: iceberg
-   ->  Sort
-         Sort Key: "*SELECT* 1".kind
-         ->  Append
-               ->  Subquery Scan on "*SELECT* 1"
-                     ->  HashAggregate
-                           Group Key: s.channel
-                           Filter: (sum(s.amount) > (InitPlan 2).col1)
-                           InitPlan 2
-                             ->  CTE Scan on total t
-                           ->  Custom Scan (lagodb-iceberg) on sale s
-               ->  Subquery Scan on "*SELECT* 2"
-                     ->  HashAggregate
-                           Group Key: c.region
-                           Filter: (sum(s_1.amount) > (InitPlan 3).col1)
-                           InitPlan 3
-                             ->  CTE Scan on total t_1
-                           ->  Hash Join
-                                 Hash Cond: (c.customer_id = s_1.customer_id)
-                                 ->  Custom Scan (lagodb-iceberg) on customer c
-                                 ->  Hash
-                                       ->  Custom Scan (lagodb-iceberg) on sale s_1
-(30 rows)
+                                        explain_text                                         
+---------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: u.kind
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Aggregate
+                           Aggregates: SUM(sale.amount)
+                           ->  Table Scan on sale
+                                 Access Method: iceberg
+               ->  Aggregate
+                     Group Key: runtime value
+                     Aggregates: COUNT(*)
+                     ->  UNION ALL
+                           ->  Projection
+                                 ->  Filter
+                                       Filter: ((SUM(s.amount) > (scalar1)::decimal(27, 2)))
+                                       ->  Scalar Subquery
+                                             Subquery Name: scalar1
+                                             ->  Projection
+                                                   ->  CTE Scan
+                                                         CTE Name: cte1
+                                       ->  Aggregate
+                                             Group Key: s.channel
+                                             Aggregates: SUM(s.amount)
+                                             ->  Table Scan on sale s
+                                                   Access Method: iceberg
+                           ->  Projection
+                                 ->  Filter
+                                       Filter: ((SUM(s.amount) > (scalar2)::decimal(27, 2)))
+                                       ->  Scalar Subquery
+                                             Subquery Name: scalar2
+                                             ->  Projection
+                                                   ->  CTE Scan
+                                                         CTE Name: cte1
+                                       ->  Aggregate
+                                             Group Key: c.region
+                                             Aggregates: SUM(s.amount)
+                                             ->  Hash Join
+                                                   Join Type: Inner
+                                                   Hash Cond: c.customer_id = s.customer_id
+                                                   ->  Table Scan on customer c
+                                                         Access Method: iceberg
+                                                   ->  Table Scan on sale s
+                                                         Access Method: iceberg
+(46 rows)
 
 WITH total AS MATERIALIZED (
     SELECT sum(amount) AS amount FROM sale
@@ -953,28 +990,37 @@ GROUP BY c.region
 HAVING sum(s.amount) > (SELECT 0.3 * t.amount FROM total AS t)
 ORDER BY c.region
 $$);
-                          explain_text                          
-----------------------------------------------------------------
- Sort
-   Sort Key: c.region COLLATE "C"
-   CTE total
-     ->  Custom Scan (LagoDB Query Offload)
-           Engine: DataFusion
-           ->  Aggregate
-                 Aggregates: SUM(amount)
-                 ->  Table Scan on sale
-                       Access Method: iceberg
-   InitPlan 2
-     ->  CTE Scan on total t
-   ->  HashAggregate
-         Group Key: c.region
-         Filter: (sum(s.amount) > (InitPlan 2).col1)
-         ->  Hash Join
-               Hash Cond: (c.customer_id = s.customer_id)
-               ->  Custom Scan (lagodb-iceberg) on customer c
-               ->  Hash
-                     ->  Custom Scan (lagodb-iceberg) on sale s
-(19 rows)
+                               explain_text                                
+---------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: c.region ASC NULLS LAST
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Aggregate
+                           Aggregates: SUM(sale.amount)
+                           ->  Table Scan on sale
+                                 Access Method: iceberg
+               ->  Filter
+                     Filter: ((SUM(s.amount) > (scalar1)::decimal(27, 2)))
+                     ->  Scalar Subquery
+                           Subquery Name: scalar1
+                           ->  Projection
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                     ->  Aggregate
+                           Group Key: c.region
+                           Aggregates: SUM(s.amount)
+                           ->  Hash Join
+                                 Join Type: Inner
+                                 Hash Cond: c.customer_id = s.customer_id
+                                 ->  Table Scan on customer c
+                                       Access Method: iceberg
+                                 ->  Table Scan on sale s
+                                       Access Method: iceberg
+(28 rows)
 
 WITH total AS MATERIALIZED (
     SELECT sum(amount) AS amount FROM sale
@@ -991,6 +1037,86 @@ ORDER BY c.region;
  south  |  20.00
 (2 rows)
 
+-- A query reading only a grouped CTE, whose PostgreSQL path costs less than
+-- one until the CTE's plan is charged after planning: a character(8) CTE
+-- column compared with a constant padded to its width, and a HAVING scalar
+-- subquery over the same CTE computed by the engine. The sums are
+-- decimal(38, 2) and the bound 0.05 * avg is 0.51650000, whose common type
+-- with them exceeds 38 digits: the bound is placed at scale 2 when it runs,
+-- rounded down for >, so 0.52 qualifies and 0.51 does not.
+CREATE TABLE store_sale (
+    customer_id integer,
+    color character(8),
+    net_paid numeric(7, 2)
+) USING iceberg;
+INSERT INTO store_sale VALUES
+    (1, 'pale', 0.52),
+    (2, 'pale', 0.51),
+    (3, 'pale', 20.00),
+    (3, 'red', 20.29);
+SELECT pg_temp.explain_text($$
+WITH sold AS (
+    SELECT customer_id, color, sum(net_paid) AS net_paid
+    FROM store_sale
+    GROUP BY customer_id, color
+)
+SELECT customer_id, sum(net_paid) AS paid
+FROM sold
+WHERE color = 'pale'
+GROUP BY customer_id
+HAVING sum(net_paid) > (SELECT 0.05 * avg(net_paid) FROM sold)
+ORDER BY customer_id
+$$);
+                                  explain_text                                  
+--------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: customer_id ASC NULLS LAST
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Aggregate
+                           Group Key: customer_id, color
+                           Aggregates: SUM(net_paid)
+                           ->  Table Scan on store_sale
+                                 Access Method: iceberg
+               ->  Filter
+                     Filter: ((SUM(SUM(net_paid)) > (scalar1)::decimal(38, 2)))
+                     ->  Scalar Subquery
+                           Subquery Name: scalar1
+                           ->  Projection
+                                 ->  Aggregate
+                                       Aggregates: AVG(SUM(net_paid))
+                                       ->  CTE Scan
+                                             CTE Name: cte1
+                     ->  Aggregate
+                           Group Key: customer_id
+                           Aggregates: SUM(SUM(net_paid))
+                           ->  Filter
+                                 Filter: (color = runtime value::bpchar(8))
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(28 rows)
+
+WITH sold AS (
+    SELECT customer_id, color, sum(net_paid) AS net_paid
+    FROM store_sale
+    GROUP BY customer_id, color
+)
+SELECT customer_id, sum(net_paid) AS paid
+FROM sold
+WHERE color = 'pale'
+GROUP BY customer_id
+HAVING sum(net_paid) > (SELECT 0.05 * avg(net_paid) FROM sold)
+ORDER BY customer_id;
+ customer_id | paid  
+-------------+-------
+           1 |  0.52
+           3 | 20.00
+(2 rows)
+
+DROP TABLE store_sale;
 -- A scalar subquery in the HAVING of a CTE's query that reads no outer CTE:
 -- the CTE's plan is dropped and the subquery stays PostgreSQL's InitPlan,
 -- moved to the top of the plan for the engine to read.
@@ -1136,32 +1262,38 @@ FROM east_dates AS a
 JOIN east_dates AS b ON b.item_id = a.item_id + 1
 ORDER BY a.item_id
 $$);
-                          explain_text                           
------------------------------------------------------------------
- Sort
-   Sort Key: a.item_id
-   CTE east_dates
-     ->  Custom Scan (LagoDB Query Offload)
-           Engine: DataFusion
-           ->  Aggregate
-                 Group Key: v.item_id
-                 Aggregates: SUM(v.quantity)
-                 ->  Hash Join
-                       Join Type: Left Semi
-                       Hash Cond: v.stock_date = w.stock_date
-                       ->  Table Scan on inventory v
-                             Access Method: iceberg
-                       ->  Table Scan on inventory w
-                             Access Method: iceberg
-                             Filter: (warehouse = $1)
-           InitPlan 1
-             ->  Aggregate
-                   ->  Custom Scan (lagodb-iceberg) on inventory
-   ->  Nested Loop
-         Join Filter: ((a.item_id + 1) = b.item_id)
-         ->  CTE Scan on east_dates a
-         ->  CTE Scan on east_dates b
-(23 rows)
+                                   explain_text                                   
+----------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: v.item_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: v.item_id
+                                 Aggregates: SUM(v.quantity)
+                                 ->  Hash Join
+                                       Join Type: Left Semi
+                                       Hash Cond: v.stock_date = w.stock_date
+                                       ->  Table Scan on inventory v
+                                             Access Method: iceberg
+                                       ->  Table Scan on inventory w
+                                             Access Method: iceberg
+                                             Filter: (warehouse = $1)
+                     ->  Nested Loop
+                           Join Type: Inner
+                           Join Filter: ((v.item_id + runtime value) = v.item_id)
+                           ->  CTE Scan
+                                 CTE Name: cte1
+                           ->  CTE Scan
+                                 CTE Name: cte1
+   InitPlan 1
+     ->  Aggregate
+           ->  Custom Scan (lagodb-iceberg) on inventory
+(29 rows)
 
 WITH east_dates AS (
     SELECT v.item_id, sum(v.quantity) AS total
@@ -1248,7 +1380,7 @@ ORDER BY g.channel;
 (4 rows)
 
 -- ============================================================================
--- Parallel CTE pre-stages: multi-file vs. one-file CTEs.
+-- Parallel pre-stages: multi-file vs. one-file CTEs, scalar subqueries.
 -- ============================================================================
 CREATE TABLE event (
     event_id integer,
@@ -1329,6 +1461,85 @@ ORDER BY a.item_id;
        3 |      384 |      8
        4 |      408 |      8
 (4 rows)
+
+-- A HAVING scalar subquery over a CTE in a parallel run is a pre-stage of
+-- its own after the CTE's: the workers compute it, the leader keeps its one
+-- row, and the main plan's tasks receive the value. The bound 210.37500 is
+-- placed at the sums' scale 1 on the workers.
+SELECT pg_temp.explain_text($$
+WITH per_item AS MATERIALIZED (
+    SELECT item_id, sum(quantity * 0.5) AS value
+    FROM event
+    GROUP BY item_id
+)
+SELECT item_id, sum(quantity * 0.5) AS value
+FROM event
+GROUP BY item_id
+HAVING sum(quantity * 0.5) > (SELECT avg(value) FROM per_item)
+ORDER BY item_id
+$$, analyze_plan => true, mask_local_memory => true);
+                                                            explain_text                                                            
+------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
+   Engine: DataFusion
+   Execution Mode: Parallel
+   Maximum Launched Workers: 2
+   Parallel Runs: 1
+   Maximum Worker Fragment Peak Memory Bytes: N
+   Maximum Worker Participant Peak Memory Bytes: N
+   Local Engine Peak Memory Bytes: N
+   ->  Sort
+         Sort Key: event.item_id ASC NULLS LAST
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Aggregate
+                           Group Key: event.item_id
+                           Aggregates: SUM(((event.quantity)::decimal(10, 0) * runtime value::decimal(1, 1)))
+                           ->  Table Scan on event
+                                 Access Method: iceberg
+                                 Actual Input Batches: 33
+                                 Actual Input Rows: 33
+                                 Scan Tasks: 33
+                                 Data Files Selected: 33
+                                 Data Files Pruned: 0
+                                 Selected File Bytes: 43263
+               ->  Filter
+                     Filter: ((SUM(((event.quantity)::decimal(10, 0) * runtime value::decimal(1, 1))) > (scalar1)::decimal(32, 1)))
+                     ->  Scalar Subquery
+                           Subquery Name: scalar1
+                           ->  Aggregate
+                                 Aggregates: AVG(SUM(((event.quantity)::decimal(10, 0) * runtime value::decimal(1, 1))))
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                     ->  Aggregate
+                           Group Key: event.item_id
+                           Aggregates: SUM(((event.quantity)::decimal(10, 0) * runtime value::decimal(1, 1)))
+                           ->  Table Scan on event
+                                 Access Method: iceberg
+                                 Actual Input Batches: 33
+                                 Actual Input Rows: 33
+                                 Scan Tasks: 33
+                                 Data Files Selected: 33
+                                 Data Files Pruned: 0
+                                 Selected File Bytes: 43263
+(43 rows)
+
+WITH per_item AS MATERIALIZED (
+    SELECT item_id, sum(quantity * 0.5) AS value
+    FROM event
+    GROUP BY item_id
+)
+SELECT item_id, sum(quantity * 0.5) AS value
+FROM event
+GROUP BY item_id
+HAVING sum(quantity * 0.5) > (SELECT avg(value) FROM per_item)
+ORDER BY item_id;
+ item_id | value 
+---------+-------
+       1 | 216.0
+       2 | 229.5
+(2 rows)
 
 -- A CTE over a one-file table has no distributable stage: its pre-stage
 -- runs as one worker task while the main plan's tasks share the 33 files.

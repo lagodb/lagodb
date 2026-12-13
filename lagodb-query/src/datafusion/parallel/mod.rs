@@ -9,6 +9,7 @@ mod lifecycle;
 mod metrics;
 mod provider;
 mod run;
+mod scalar;
 mod scan_exec;
 mod scan_metrics;
 mod session;
@@ -26,6 +27,7 @@ pub use host::{
 pub(super) use provider::{ParallelTableProvider, ParallelTableScanBinding};
 pub use run::ParallelQueryOptions;
 pub(super) use run::{ParallelRun, PreparedParallelPlan};
+pub(in crate::datafusion) use scalar::{ScalarSlot, ScalarSlotUdf};
 pub(super) use scan_exec::ParallelTableScanExec;
 pub(in crate::datafusion) use session::ParallelSession;
 pub(in crate::datafusion) use transport::ParallelRuntime;

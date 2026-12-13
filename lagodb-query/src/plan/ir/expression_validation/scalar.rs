@@ -465,8 +465,8 @@ impl PlanExpressionValidator<'_> {
         }
     }
 
-    /// A `bpchar` comparison holds only between a `character(n)` column and a
-    /// value padded to that column's width.
+    /// A `bpchar` comparison holds only between a `character(n)` column or
+    /// output and a value padded to that type's width.
     fn validate_bpchar_comparison(
         semantics: ScalarSemantics,
         operator: PgComparisonOp,
@@ -474,14 +474,16 @@ impl PlanExpressionValidator<'_> {
         right: (&ExecutionExpr, ExprType),
     ) -> Result<(), QueryPlanError> {
         let ((column, padded), value) = match (left.0, right.0) {
-            (
-                ExecutionExpr::Column(_),
-                ExecutionExpr::BpcharValue { semantics, .. },
-            ) => ((left.1, *semantics), right.1),
-            (
-                ExecutionExpr::BpcharValue { semantics, .. },
-                ExecutionExpr::Column(_),
-            ) => ((right.1, *semantics), left.1),
+            (column, ExecutionExpr::BpcharValue { semantics, .. })
+                if column.is_simple_reference() =>
+            {
+                ((left.1, *semantics), right.1)
+            }
+            (ExecutionExpr::BpcharValue { semantics, .. }, column)
+                if column.is_simple_reference() =>
+            {
+                ((right.1, *semantics), left.1)
+            }
             _ => return Err(QueryPlanError::UnsupportedPredicate),
         };
         match semantics.bpchar_comparison(operator, column, value) {
@@ -490,15 +492,16 @@ impl PlanExpressionValidator<'_> {
         }
     }
 
-    /// A `bpchar` membership holds only between a `character(n)` column under
-    /// a deterministic collation and values padded to that column's width.
+    /// A `bpchar` membership holds only between a `character(n)` column or
+    /// output under a deterministic collation and values padded to that
+    /// type's width.
     fn validate_bpchar_in_list(
         (value, value_type): (&ExecutionExpr, ExprType),
         list: &[ExecutionExpr],
     ) -> Result<(), QueryPlanError> {
         let column = PgBpcharSemantics::for_type(value_type)
             .filter(|_| {
-                matches!(value, ExecutionExpr::Column(_))
+                value.is_simple_reference()
                     && unsafe {
                         PgTextComparisonSemantics::for_equality_collation(
                             value_type.collation,

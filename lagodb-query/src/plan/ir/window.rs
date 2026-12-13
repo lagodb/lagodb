@@ -40,25 +40,30 @@ const RANKING_TYPE: ExprType = ExprType {
 pub struct WindowOrderExpr {
     expression: ExecutionExpr,
     value_type: ExprType,
+    execution_type: ExprType,
     direction: SortDirection,
     nulls_first: bool,
 }
 
 impl WindowOrderExpr {
-    /// A key of PostgreSQL type `value_type`, whose order and peers the
-    /// engine's order matches as for an ordered aggregate's keys.
+    /// A key of PostgreSQL type `value_type` executing as `execution_type`,
+    /// whose order and peers the engine's order matches as for an ordered
+    /// aggregate's keys. Plan validation proves both types against the
+    /// input's facts, as for a grouping key ([`GroupExpr`](super::GroupExpr)).
     pub fn try_new(
         expression: ExecutionExpr,
         value_type: ExprType,
+        execution_type: ExprType,
         direction: SortDirection,
         nulls_first: bool,
     ) -> Result<Self, QueryPlanError> {
-        if !OrderingSemantics::supports_aggregate_order(value_type) {
+        if !OrderingSemantics::supports_aggregate_order(value_type, execution_type) {
             return Err(QueryPlanError::UnsupportedSortKey);
         }
         Ok(Self {
             expression,
             value_type,
+            execution_type,
             direction,
             nulls_first,
         })
@@ -72,6 +77,11 @@ impl WindowOrderExpr {
     #[inline]
     pub const fn value_type(&self) -> ExprType {
         self.value_type
+    }
+
+    #[inline]
+    pub const fn execution_type(&self) -> ExprType {
+        self.execution_type
     }
 
     #[inline]

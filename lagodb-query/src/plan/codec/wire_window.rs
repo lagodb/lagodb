@@ -60,6 +60,7 @@ impl QueryPlanData {
             writer.append_nested(|record| {
                 ExecutionExprCodec::encode(order.expression(), record);
                 order.value_type().encode_plan_data(record);
+                order.execution_type().encode_plan_data(record);
                 record
                     .append_bool(matches!(
                         order.direction(),
@@ -126,6 +127,7 @@ impl QueryPlanData {
                 let expression =
                     ExecutionExprCodec::decode(record, runtime_value_count)?;
                 let value_type = ExprType::decode_plan_data(record, ())?;
+                let execution_type = ExprType::decode_plan_data(record, ())?;
                 let direction = if record.read_bool()? {
                     SortDirection::Ascending
                 } else {
@@ -135,6 +137,7 @@ impl QueryPlanData {
                 WindowOrderExpr::try_new(
                     expression,
                     value_type,
+                    execution_type,
                     direction,
                     nulls_first,
                 )

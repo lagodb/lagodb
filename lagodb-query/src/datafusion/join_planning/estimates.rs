@@ -139,7 +139,12 @@ impl PlanEstimates {
                 }
                 return self.record(cte.input());
             }
+            // Each scalar subquery is a plan of its own, recorded for the
+            // joins inside it, as a CTE body is.
             QueryNode::Filter(filter) => {
+                for scalar in filter.scalars() {
+                    self.record(scalar.input());
+                }
                 let input = self.record(filter.input())?;
                 let estimate = RelationEstimate {
                     rows: filter.estimated_rows(),

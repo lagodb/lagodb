@@ -55,6 +55,33 @@ impl PgComparisonKind {
         }
     }
 
+    /// The comparison's identity in an encoded plan.
+    #[inline]
+    pub const fn wire_id(self) -> u8 {
+        match self {
+            Self::Equal => 1,
+            Self::NotEqual => 2,
+            Self::Less => 3,
+            Self::LessEqual => 4,
+            Self::Greater => 5,
+            Self::GreaterEqual => 6,
+        }
+    }
+
+    /// The comparison [`Self::wire_id`] identifies.
+    #[inline]
+    pub const fn from_wire_id(id: u8) -> Option<Self> {
+        Some(match id {
+            1 => Self::Equal,
+            2 => Self::NotEqual,
+            3 => Self::Less,
+            4 => Self::LessEqual,
+            5 => Self::Greater,
+            6 => Self::GreaterEqual,
+            _ => return None,
+        })
+    }
+
     /// Display symbol used by EXPLAIN output.
     #[inline]
     pub const fn explain_symbol(self) -> &'static str {

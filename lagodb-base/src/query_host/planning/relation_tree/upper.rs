@@ -25,10 +25,11 @@
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
-use lagodb_core::query_contract::OutputId;
+use lagodb_core::query_contract::{OutputId, ScalarId};
 use lagodb_query::plan::{ExecutionExpr, ProjectExpr};
 use pgrx::pg_sys;
 
+use super::node::HavingScalar;
 use super::subquery::{DerivedEstimate, DerivedExit};
 use super::{PlannedRelationTree, RelationNode, RelationTreePlanner};
 use crate::query_host::planning::aggregate_stage::AggregateStageBuilder;
@@ -350,7 +351,7 @@ impl RelationTreePlanner {
     }
 
     /// The Aggregate of the level's GROUP BY over `input`, with the Aggrefs
-    /// `reads` and its HAVING read, and the HAVING filter above it, over the
+    /// `reads` and its HAVING read, and the HAVING filter above it, with the
     /// scalar InitPlans the HAVING alone reads that the tree computes
     /// (`init_plan`).
     unsafe fn build_grouping_stage(
@@ -371,10 +372,10 @@ impl RelationTreePlanner {
         let mut stage =
             AggregateStageBuilder::new(root, &mut self.expressions, first_output);
         unsafe { stage.add_query_groups() }?;
-        let mut joined = Vec::with_capacity(init_plans.len());
+        let mut scalars = Vec::with_capacity(init_plans.len());
         for plan in init_plans {
+            scalars.push((plan.plan_id, plan.node, plan.value.output()));
             stage.add_scalar(plan.parameter, plan.value);
-            joined.push((plan.plan_id, plan.node));
         }
         for &expression in reads {
             unsafe { stage.add_referenced_aggregates(expression.cast()) }?;
@@ -391,14 +392,20 @@ impl RelationTreePlanner {
         let mut node = RelationNode::aggregate(input.node, parts, groups);
         if let Some(predicate) = having {
             let estimated_rows = unsafe { UpperStage::GroupAgg.rows(root) }?;
-            self.init_plans
-                .extend(joined.iter().map(|&(plan_id, _)| plan_id));
+            // A scalar's position among the InitPlans the tree computes
+            // identifies it across the fragment.
+            let scalars = scalars
+                .into_iter()
+                .map(|(plan_id, node, output)| {
+                    let id = ScalarId::from_index(self.init_plans.len());
+                    self.init_plans.push(plan_id);
+                    HavingScalar { id, node, output }
+                })
+                .collect();
             node = RelationNode::Having {
-                input: Box::new(Self::join_init_plans(
-                    node,
-                    joined.into_iter().map(|(_, plan)| plan),
-                )),
+                input: Box::new(node),
                 predicate,
+                scalars,
                 estimated_rows,
             };
         }

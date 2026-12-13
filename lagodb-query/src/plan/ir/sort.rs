@@ -10,23 +10,31 @@ use super::{QueryNode, QueryPlanError};
 pub struct SortExpr {
     output: OutputId,
     result_type: ExprType,
+    execution_type: ExprType,
     direction: SortDirection,
     nulls_first: bool,
 }
 
 impl SortExpr {
+    /// A key ordering `output`, of PostgreSQL type `result_type`, by its
+    /// engine values of `execution_type`. The output carries neither type,
+    /// which only the input's facts hold, so the key carries them as a
+    /// grouping key does ([`GroupExpr`](super::GroupExpr)), and plan
+    /// validation proves them against those facts.
     pub fn try_new(
         output: OutputId,
         result_type: ExprType,
+        execution_type: ExprType,
         direction: SortDirection,
         nulls_first: bool,
     ) -> Result<Self, QueryPlanError> {
-        if !OrderingSemantics::supports_query_sort(result_type) {
+        if !OrderingSemantics::supports_query_sort(result_type, execution_type) {
             return Err(QueryPlanError::UnsupportedSortKey);
         }
         Ok(Self {
             output,
             result_type,
+            execution_type,
             direction,
             nulls_first,
         })
@@ -40,6 +48,11 @@ impl SortExpr {
     #[inline]
     pub const fn result_type(self) -> ExprType {
         self.result_type
+    }
+
+    #[inline]
+    pub const fn execution_type(self) -> ExprType {
+        self.execution_type
     }
 
     #[inline]

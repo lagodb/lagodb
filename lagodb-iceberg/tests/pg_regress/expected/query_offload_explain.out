@@ -157,7 +157,7 @@ EXPLAIN (COSTS ON)
 SELECT count(*) FROM lhs WHERE id = 1;
                               QUERY PLAN                              
 ----------------------------------------------------------------------
- Custom Scan (LagoDB Query Offload)  (cost=0.00..1.00 rows=1 width=8)
+ Custom Scan (LagoDB Query Offload)  (cost=0.00..0.00 rows=1 width=8)
    Engine: DataFusion
    ->  Aggregate
          Aggregates: COUNT(*)
@@ -173,7 +173,7 @@ EXPLAIN (VERBOSE, COSTS ON)
 SELECT count(*) FROM lhs WHERE id = 1;
                               QUERY PLAN                              
 ----------------------------------------------------------------------
- Custom Scan (LagoDB Query Offload)  (cost=0.00..1.00 rows=1 width=8)
+ Custom Scan (LagoDB Query Offload)  (cost=0.00..0.00 rows=1 width=8)
    Output: (count(*))
    Engine: DataFusion
    Maximum Batch Rows: 2

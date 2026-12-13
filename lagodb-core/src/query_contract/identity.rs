@@ -149,3 +149,20 @@ impl CteId {
         self.0
     }
 }
+
+/// Zero-based identity of one scalar subquery inside a query fragment,
+/// unique across it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ScalarId(usize);
+
+impl ScalarId {
+    #[inline]
+    pub const fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}

@@ -4,9 +4,10 @@ use std::ffi::CStr;
 use std::fmt::{self, Write};
 
 use lagodb_core::expr::{ColumnRef, ExprType, PgComparisonSignature, RuntimeValueId};
+use lagodb_core::query_contract::ScalarId;
 use lagodb_query::plan::{
     AggCall, AggregateArguments, AggregateKind, ComparisonKind, CteDefinition,
-    DecimalRounding, ExecutionExpr, FixedDecimalType, OutputId,
+    DecimalBound, DecimalRounding, ExecutionExpr, FixedDecimalType, OutputId,
     PostgresExprVolatility, QueryNode, ScalarFunctionNotation, SetOperationNode,
     SortDirection, WindowCall, WindowFrame, WindowFunction,
 };
@@ -22,6 +23,11 @@ pub(super) struct ExpressionFormatter<'a> {
 }
 
 impl<'a> ExpressionFormatter<'a> {
+    /// The IR names no scalar subquery; EXPLAIN numbers them by ScalarId.
+    pub(super) fn scalar_name(id: ScalarId) -> String {
+        format!("scalar{}", id.index() + 1)
+    }
+
     pub(super) const fn new(
         scans: &'a [ScanExplainMetadata],
         ctes: &'a [CteDefinition],
@@ -311,7 +317,7 @@ impl fmt::Display for ExpressionExplain<'_, '_, '_> {
                 operand_type,
             } => {
                 write!(output, "({} {} ", nested(operand), Self::symbol(*kind))?;
-                self.write_decimal_value(output, *bound, *operand_type)?;
+                self.write_decimal_bound(output, *bound, *operand_type)?;
                 output.write_char(')')
             }
             ExecutionExpr::BpcharValue { value, semantics }
@@ -470,6 +476,28 @@ impl ExpressionExplain<'_, '_, '_> {
         }
     }
 
+    /// A NUMERIC bound, placed in `decimal_type`: a runtime value, or a
+    /// scalar subquery's output.
+    fn write_decimal_bound(
+        &self,
+        output: &mut fmt::Formatter<'_>,
+        bound: DecimalBound,
+        decimal_type: FixedDecimalType,
+    ) -> fmt::Result {
+        match bound {
+            DecimalBound::Runtime(value) => {
+                self.write_decimal_value(output, value, decimal_type)
+            }
+            DecimalBound::Scalar(scalar) => write!(
+                output,
+                "{}::decimal({}, {})",
+                self.formatter.output(self.output_source, scalar),
+                decimal_type.precision(),
+                decimal_type.scale()
+            ),
+        }
+    }
+
     fn write_decimal_value(
         &self,
         output: &mut fmt::Formatter<'_>,
@@ -601,8 +629,18 @@ impl ExpressionFormatter<'_> {
                     self.expression_from(expression.expression(), project.input())
                 )
             }
+            // A HAVING's scalar subquery, named where the filter reads it.
             QueryNode::Filter(filter) => {
-                self.write_output(target, filter.input(), output)
+                match filter
+                    .scalars()
+                    .iter()
+                    .find(|scalar| scalar.output() == output)
+                {
+                    Some(scalar) => {
+                        write!(target, "({})", Self::scalar_name(scalar.id()))
+                    }
+                    None => self.write_output(target, filter.input(), output),
+                }
             }
             QueryNode::Sort(sort) => self.write_output(target, sort.input(), output),
             QueryNode::Limit(limit) => {

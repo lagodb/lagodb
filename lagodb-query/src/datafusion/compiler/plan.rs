@@ -8,12 +8,14 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use lagodb_core::expr::RuntimeValue;
 use lagodb_core::query_contract::CteId;
 
-use crate::plan::{QueryFragment, QueryNode};
+use crate::plan::{Precomputed, QueryFragment, QueryNode};
 
 use super::DataFusionPlanError;
 use super::logical::DataFusionLogicalPlanCompiler;
 use super::runtime_value::LimitWindow;
-use crate::datafusion::parallel::{CteStore, CteWriteExec, ParallelTableProvider};
+use crate::datafusion::parallel::{
+    CteStore, CteWriteExec, ParallelTableProvider, ScalarSlot,
+};
 use crate::datafusion::physical_plan::CompiledPhysicalPlan;
 use crate::datafusion::postgres_eval::PgExprRuntime;
 use crate::datafusion::scan_binding::ScanBindings;
@@ -44,10 +46,12 @@ impl<'session> DataFusionPlanCompiler<'session> {
         self.compile_root(fragment, &logical, values).await
     }
 
-    /// The parallel plan and, before it, one pre-stage per CTE definition in
-    /// the order they must run (`parallel::cte`). Each pre-stage is planned
-    /// before the plans reading it, whose scans decode its runs with the
-    /// schema DataFusion planned it to write.
+    /// The parallel plan and, before it, one pre-stage per CTE definition and
+    /// per scalar subquery, each before the plans reading it
+    /// ([`QueryFragment::precomputed`]). Each pre-stage is planned before
+    /// those plans: a CTE's scans decode its runs with the schema DataFusion
+    /// planned it to write, and a scalar's readers return the type DataFusion
+    /// planned it to produce.
     pub(in crate::datafusion) async fn compile_parallel(
         &self,
         fragment: &QueryFragment,
@@ -58,21 +62,40 @@ impl<'session> DataFusionPlanCompiler<'session> {
         let ctes = Arc::new(CteStore::default());
         let mut logical =
             DataFusionLogicalPlanCompiler::new(&scans, values, self.postgres)
-                .with_staged_ctes(Arc::clone(&ctes));
-        let definitions = fragment.cte_definitions();
-        let mut pre_stages = Vec::with_capacity(definitions.len());
-        for (index, definition) in definitions.iter().enumerate() {
-            let cte = CteId::from_index(index);
-            let frame = DataFrame::new(
-                self.session.state(),
-                logical.cte_write(cte, definition)?,
-            );
-            let plan = frame.create_physical_plan().await?;
-            logical.stage_cte(CteWriteExec::written_schema(&plan)?)?;
-            pre_stages.push(CtePreStage {
-                cte,
-                plan: CompiledPhysicalPlan::try_new(plan)?,
-            });
+                .staged(Arc::clone(&ctes));
+        let precomputed = fragment.precomputed();
+        let mut pre_stages = Vec::with_capacity(precomputed.len());
+        for precomputed in precomputed {
+            let pre_stage = match precomputed {
+                Precomputed::Cte(cte, definition) => {
+                    let frame = DataFrame::new(
+                        self.session.state(),
+                        logical.cte_write(cte, definition)?,
+                    );
+                    let plan = frame.create_physical_plan().await?;
+                    logical.stage_cte(CteWriteExec::written_schema(&plan)?)?;
+                    PreStage {
+                        plan: CompiledPhysicalPlan::try_new(plan)?,
+                        output: PreStageOutput::Cte(cte),
+                    }
+                }
+                Precomputed::Scalar(scalar) => {
+                    let frame = DataFrame::new(
+                        self.session.state(),
+                        logical.scalar_body(scalar)?,
+                    );
+                    let plan = frame.create_physical_plan().await?;
+                    // The body is projected to its one value.
+                    let data_type = plan.schema().field(0).data_type().clone();
+                    let slot = ScalarSlot::new(scalar.id());
+                    logical.stage_scalar(slot.clone(), data_type)?;
+                    PreStage {
+                        plan: CompiledPhysicalPlan::try_new(plan)?,
+                        output: PreStageOutput::Scalar(slot),
+                    }
+                }
+            };
+            pre_stages.push(pre_stage);
         }
         let plan = self.compile_root(fragment, &logical, values).await?;
         Ok(CompiledParallelPlan {
@@ -111,17 +134,33 @@ impl<'session> DataFusionPlanCompiler<'session> {
     }
 }
 
-/// A CTE definition's pre-stage, writing its rows for its readers.
+/// A plan a parallel run finishes before the plans reading what it
+/// computes.
 #[derive(Clone)]
-pub(in crate::datafusion) struct CtePreStage {
-    pub(in crate::datafusion) cte: CteId,
+pub(in crate::datafusion) struct PreStage {
     pub(in crate::datafusion) plan: CompiledPhysicalPlan,
+    pub(in crate::datafusion) output: PreStageOutput,
 }
 
-/// A parallel plan with the pre-stages of its CTEs, which commit their rows
-/// to `ctes` before the plan runs.
+/// What a pre-stage computes for its readers.
+#[derive(Clone)]
+pub(in crate::datafusion) enum PreStageOutput {
+    /// A CTE's rows, which its tasks write as runs to the run's CteStore.
+    Cte(CteId),
+    /// A scalar subquery's value: its one row, streamed to the leader.
+    Scalar(ScalarSlot),
+}
+
+impl PreStageOutput {
+    pub(in crate::datafusion) const fn is_cte(&self) -> bool {
+        matches!(self, Self::Cte(_))
+    }
+}
+
+/// A parallel plan with its pre-stages, which commit their CTE rows to
+/// `ctes` and their scalar values to their slots before the plan runs.
 pub(in crate::datafusion) struct CompiledParallelPlan {
     pub(in crate::datafusion) plan: CompiledPhysicalPlan,
-    pub(in crate::datafusion) pre_stages: Box<[CtePreStage]>,
+    pub(in crate::datafusion) pre_stages: Box<[PreStage]>,
     pub(in crate::datafusion) ctes: Arc<CteStore>,
 }

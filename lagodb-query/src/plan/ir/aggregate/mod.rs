@@ -94,7 +94,11 @@ impl AggregateOrderExpr {
         let ExecutionExpr::Column(column) = &expression else {
             return Err(QueryPlanError::UnsupportedAggregate);
         };
-        if !OrderingSemantics::supports_aggregate_order(column.value_type) {
+        // A scan column executes in the type it declares.
+        if !OrderingSemantics::supports_aggregate_order(
+            column.value_type,
+            column.value_type,
+        ) {
             return Err(QueryPlanError::UnsupportedAggregate);
         }
         Ok(Self {

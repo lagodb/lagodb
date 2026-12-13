@@ -229,6 +229,40 @@ impl NumericScaledDomain {
         unsafe { NumericValue::read(datum, |value| self.bind(value, rounding)) }
     }
 
+    /// Place the fixed-point value `coefficient * 10^-scale`, the
+    /// coefficient as signed big-endian two's-complement bytes, in this
+    /// domain, rounding as [`Self::bind_datum`] does. An engine computes its
+    /// NUMERIC values in this form.
+    #[must_use]
+    pub fn bind_scaled(
+        self,
+        coefficient: [u8; I256_BYTES],
+        scale: u8,
+        rounding: NumericRounding,
+    ) -> NumericScaledValue {
+        let (negative, mut magnitude) =
+            Unsigned256::from_signed_be_bytes(coefficient);
+        // A finer scale truncates toward zero, as `scaled_magnitude` does.
+        let mut exact = true;
+        for _ in self.scale..scale {
+            exact &= magnitude.div_rem(10) == 0;
+        }
+        let limit = self.magnitude_limit(negative);
+        let mut fits = magnitude < limit;
+        for _ in scale..self.scale {
+            match magnitude.checked_mul_add(10, 0) {
+                Some(next) if fits && next < limit => magnitude = next,
+                _ => fits = false,
+            }
+        }
+        let scaled = if fits {
+            ScaledMagnitude::Fits { magnitude, exact }
+        } else {
+            ScaledMagnitude::TooLarge
+        };
+        self.place(negative, scaled, rounding)
+    }
+
     fn bind(
         self,
         value: NumericValue<'_>,
@@ -242,6 +276,19 @@ impl NumericScaledDomain {
             NumericValue::NegativeInfinity => return NumericScaledValue::Below,
         };
         let negative = value.negative();
+        let scaled =
+            value.scaled_magnitude(self.scale, self.magnitude_limit(negative));
+        self.place(negative, scaled, rounding)
+    }
+
+    /// Round a magnitude already at this domain's scale in the requested
+    /// direction, and sign it, or place it outside the domain.
+    fn place(
+        self,
+        negative: bool,
+        scaled: ScaledMagnitude,
+        rounding: NumericRounding,
+    ) -> NumericScaledValue {
         let outside = if negative {
             NumericScaledValue::Below
         } else {
@@ -251,7 +298,7 @@ impl NumericScaledDomain {
         let ScaledMagnitude::Fits {
             mut magnitude,
             exact,
-        } = value.scaled_magnitude(self.scale, limit)
+        } = scaled
         else {
             return outside;
         };

@@ -28,6 +28,7 @@
 //! every subquery nested in an omitted one (`add_rtes_to_flat_rtable`
 //! recursing, setrefs.c).
 
+use std::ffi::c_int;
 use std::ptr;
 
 use pgrx::pg_sys;
@@ -172,16 +173,28 @@ impl RelationTreePlanner {
         Some(columns)
     }
 
-    /// The columns of a derived relation read above it. The relation's
-    /// target holds exactly those, each a Var of the relation; a restriction
-    /// left on the relation may read others
+    /// The columns of a derived relation read above it, each once, in its
+    /// target's order: the Vars of the relation's target. The target holds
+    /// exactly those, except for the final scan/join relation of a level,
+    /// whose target PostgreSQL replaces with the level's scan/join target
+    /// (`apply_scanjoin_target_to_paths`, planner.c): there an expression
+    /// the level computes over them, such as `t.n * 2`, stands in their
+    /// place. A restriction left on the relation may read others
     /// ([`Self::restricted_read_columns`]).
     pub(super) unsafe fn read_columns(
         relation: *mut pg_sys::RelOptInfo,
     ) -> Option<Vec<*mut pg_sys::Var>> {
-        let read = unsafe { (*(*relation).reltarget).exprs };
+        let read = unsafe {
+            pg_sys::pull_var_clause(
+                (*(*relation).reltarget).exprs.cast(),
+                (pg_sys::PVC_INCLUDE_AGGREGATES
+                    | pg_sys::PVC_INCLUDE_WINDOWFUNCS
+                    | pg_sys::PVC_INCLUDE_PLACEHOLDERS) as c_int,
+            )
+        };
         let count = unsafe { pg_sys::list_length(read) };
         let mut columns = Vec::with_capacity(count as usize);
+        let mut seen: *mut pg_sys::Bitmapset = ptr::null_mut();
         for index in 0..count {
             let expression =
                 unsafe { pg_sys::list_nth(read, index) }.cast::<pg_sys::Expr>();
@@ -190,9 +203,14 @@ impl RelationTreePlanner {
                 return None;
             }
             let column = expression.cast::<pg_sys::Var>();
-            if unsafe { (*column).varattno } <= 0 {
+            let attno = unsafe { (*column).varattno };
+            if attno <= 0 {
                 return None;
             }
+            if unsafe { pg_sys::bms_is_member(i32::from(attno), seen) } {
+                continue;
+            }
+            seen = unsafe { pg_sys::bms_add_member(seen, i32::from(attno)) };
             columns.push(column);
         }
         Some(columns)
