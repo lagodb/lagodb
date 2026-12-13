@@ -23,7 +23,7 @@
 
 use lagodb_core::expr::ExprType;
 use lagodb_core::query_contract::OutputId;
-use lagodb_query::plan::{ExecutionExpr, ProjectExpr, SetOperationKind};
+use lagodb_query::plan::{BpcharWidth, ExecutionExpr, ProjectExpr, SetOperationKind};
 use pgrx::pg_sys;
 
 use super::subquery::{DerivedEstimate, DerivedExit};
@@ -69,6 +69,12 @@ impl RelationTreePlanner {
     }
 
     /// The UNION ALL appendrel `append` of `root`'s scope.
+    ///
+    /// Known boundary: when the outer query reads no columns from the Append
+    /// at all (for example `SELECT count(*) FROM (... UNION ALL ...) u`),
+    /// `read` is empty and the fragment declines at the non-empty output
+    /// contracts of `ProjectNode` / `SetOperationNode` rather than
+    /// synthesizing dummy columns.
     pub(super) unsafe fn build_append_relation(
         &mut self,
         root: *mut pg_sys::PlannerInfo,
@@ -147,50 +153,89 @@ impl RelationTreePlanner {
                     unsafe { self.build_scan_in_scope(root, binding, allow_mark) }?;
                 unsafe { self.project_rows(root, input, &targets, estimate) }
             }
-            // A leaf subquery: its columns are Vars of the member naming its
-            // targets. PostgreSQL pushes every member restriction it can into
-            // the subquery (`set_subquery_pathlist`).
-            None => {
-                let relation = unsafe { &*member.relation };
-                if relation.rtekind != pg_sys::RTEKind::RTE_SUBQUERY
-                    || relation.subroot.is_null()
-                    || !relation.lateral_relids.is_null()
-                    || !relation.baserestrictinfo.is_null()
+            // A leaf subquery: when it has no unpushed restrictions and every
+            // parent column reads one of its outputs directly, build its rows
+            // directly in column order; otherwise import the subquery columns
+            // referenced by `translated_vars` and its restrictions, filter, and
+            // project the pulled-up expressions.
+            Some(RelationBinding::Subquery(subquery)) => {
+                if unsafe { (*subquery.input_rel).baserestrictinfo }.is_null()
+                    && let Some(leaf_targets) = unsafe {
+                        Self::direct_subquery_member_targets(
+                            subquery,
+                            member.relid,
+                            &targets,
+                        )
+                    }
                 {
-                    return None;
+                    return unsafe {
+                        self.build_query_rows(
+                            subquery.subroot,
+                            &leaf_targets,
+                            estimate,
+                        )
+                    };
                 }
-                let target_list = unsafe { (*(*relation.subroot).parse).targetList };
-                let leaf_targets = targets
-                    .iter()
-                    .map(|&(_, expression)| {
-                        if unsafe { (*expression).type_ } != pg_sys::NodeTag::T_Var {
-                            return None;
-                        }
-                        let column = expression.cast::<pg_sys::Var>();
-                        let (varno, attno) =
-                            unsafe { ((*column).varno, (*column).varattno) };
-                        if varno as pg_sys::Index != member.relid || attno <= 0 {
-                            return None;
-                        }
-                        let target =
-                            unsafe { pg_sys::get_tle_by_resno(target_list, attno) };
-                        (!target.is_null())
-                            .then(|| (attno, unsafe { (*target).expr }))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                unsafe {
-                    self.build_query_rows(relation.subroot, &leaf_targets, estimate)
-                }
+                // `attnos` may be empty when `translated_vars` projects only
+                // constants and the member has no unpushed restrictions.
+                // Grouped, set-operation, and plain-scan subqueries preserve
+                // member row cardinality without reading columns; ungrouped
+                // scalar-aggregate subqueries (e.g. `SELECT count(*) FROM t`)
+                // have neither groups nor referenced aggregates and cleanly
+                // decline at `AggregateNode::new` (`EmptyAggregate`) rather
+                // than synthesizing a dummy aggregate.
+                let attnos = unsafe {
+                    Self::restricted_columns_for_expressions(
+                        subquery.input_rel,
+                        targets.iter().map(|&(_, expression)| expression),
+                        member.relid,
+                    )
+                }?;
+                let input = unsafe {
+                    self.import_subquery_columns(root, subquery, &attnos, allow_mark)
+                }?;
+                let input = unsafe {
+                    self.restrict_relation(
+                        root,
+                        subquery.input_rel,
+                        input,
+                        allow_mark,
+                    )
+                }?;
+                unsafe { self.project_rows(root, input, &targets, estimate) }
             }
             _ => None,
         }
+    }
+
+    unsafe fn direct_subquery_member_targets(
+        subquery: SubqueryRelation,
+        relid: pg_sys::Index,
+        targets: &[(pg_sys::AttrNumber, *mut pg_sys::Expr)],
+    ) -> Option<Vec<(pg_sys::AttrNumber, *mut pg_sys::Expr)>> {
+        let target_list = unsafe { (*(*subquery.subroot).parse).targetList };
+        targets
+            .iter()
+            .map(|&(_, expression)| {
+                if unsafe { (*expression).type_ } != pg_sys::NodeTag::T_Var {
+                    return None;
+                }
+                let column = expression.cast::<pg_sys::Var>();
+                let (varno, attno) = unsafe { ((*column).varno, (*column).varattno) };
+                if varno as pg_sys::Index != relid || attno <= 0 {
+                    return None;
+                }
+                let target = unsafe { pg_sys::get_tle_by_resno(target_list, attno) };
+                (!target.is_null()).then(|| (attno, unsafe { (*target).expr }))
+            })
+            .collect()
     }
 
     /// The set operation of `subroot`'s query level, read by a relation
     /// with PostgreSQL's `estimate`. The level is a scope with no relation
     /// of its own, so the InitPlans it holds, such as its CTEs', follow
     /// those of every level the CustomScan omits (`postgres_init_plans`).
-    unsafe fn build_set_operation_level(
+    pub(super) unsafe fn build_set_operation_level(
         &mut self,
         subroot: *mut pg_sys::PlannerInfo,
         estimate: DerivedEstimate,
@@ -310,11 +355,21 @@ impl RelationTreePlanner {
         for &(_, target) in targets {
             let value =
                 unsafe { self.expressions.lower_column_value(target, scope) }.ok()?;
-            let execution_type = self.expressions.execution_type(&value, scope)?;
             let value_type = QueryExpressionPlanner::expr_type(target);
             let output = self.allocate_output();
+            let column = if value_type.type_oid == pg_sys::BPCHAROID {
+                OutputValue::with_bpchar_width(
+                    output,
+                    value_type,
+                    self.expressions.bpchar_width(&value, scope),
+                )
+            } else {
+                let execution_type =
+                    self.expressions.execution_type(&value, scope)?;
+                OutputValue::new(output, value_type, execution_type)
+            };
             expressions.push(ProjectExpr::new(value, value_type, output, true));
-            columns.push(OutputValue::new(output, value_type, execution_type));
+            columns.push(column);
         }
         Some(DerivedRows {
             node: RelationNode::Project {
@@ -354,11 +409,7 @@ impl RelationTreePlanner {
                 output,
                 true,
             ));
-            columns.push(OutputValue::new(
-                output,
-                column.value_type(),
-                column.execution_type(),
-            ));
+            columns.push(column.rebound(output));
         }
         rows.node = RelationNode::Project {
             input: Box::new(rows.node),
@@ -370,7 +421,9 @@ impl RelationTreePlanner {
     }
 
     /// `inputs`, coerced to one type per column, combined by `kind`, with
-    /// one new output per column of `types`.
+    /// one new output per column of `types`. For `bpchar`, the output width is
+    /// merged across every input so NULL-only branches do not hide a proven
+    /// `character(n)` width regardless of branch position.
     fn combine(
         &mut self,
         kind: SetOperationKind,
@@ -378,16 +431,25 @@ impl RelationTreePlanner {
         inputs: Vec<DerivedRows>,
         estimate: DerivedEstimate,
     ) -> DerivedRows {
-        let columns = inputs[0]
-            .columns
+        let columns = types
             .iter()
-            .zip(types)
-            .map(|(first, &value_type)| {
-                OutputValue::new(
-                    self.allocate_output(),
-                    value_type,
-                    first.execution_type(),
-                )
+            .enumerate()
+            .map(|(index, &value_type)| {
+                let output = self.allocate_output();
+                if value_type.type_oid == pg_sys::BPCHAROID {
+                    let width = BpcharWidth::combine_all(
+                        inputs
+                            .iter()
+                            .map(|input| input.columns[index].bpchar_width()),
+                    );
+                    OutputValue::with_bpchar_width(output, value_type, width)
+                } else {
+                    OutputValue::new(
+                        output,
+                        value_type,
+                        inputs[0].columns[index].execution_type(),
+                    )
+                }
             })
             .collect::<Vec<_>>();
         DerivedRows {
@@ -412,10 +474,23 @@ impl RelationTreePlanner {
         relation: *mut pg_sys::RelOptInfo,
         rows: DerivedRows,
     ) -> Option<RelationNode> {
+        let attnos = unsafe { Self::restricted_read_columns(relation) }?;
+        self.import_derived_rows_attnos(root, rti, &attnos, rows)
+    }
+
+    /// Bind subquery or CTE RTI `rti` of `root`'s scope to `rows`' columns for
+    /// the explicit `attnos` list.
+    pub(super) fn import_derived_rows_attnos(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        rti: pg_sys::Index,
+        attnos: &[pg_sys::AttrNumber],
+        rows: DerivedRows,
+    ) -> Option<RelationNode> {
         let mut columns = rows.columns.into_iter().map(Some).collect::<Vec<_>>();
-        let outputs = unsafe { Self::restricted_read_columns(relation) }?
-            .into_iter()
-            .map(|attno| {
+        let outputs = attnos
+            .iter()
+            .map(|&attno| {
                 let value = columns
                     .get_mut(usize::try_from(attno).ok()?.checked_sub(1)?)?
                     .take()?;

@@ -6,10 +6,10 @@ use lagodb_core::expr::pg::{
     PgBooleanTest, PgConst, PgExprRef, PgFuncExpr, PgScalarArrayOpExpr,
 };
 use lagodb_core::expr::{
-    ExprType, PgComparisonKind, PgComparisonOp, PgIntegerWidening,
+    ExprType, PgBpcharSemantics, PgComparisonKind, PgComparisonOp, PgIntegerWidening,
 };
 use lagodb_query::plan::{
-    CaseWhen, ExecutionExpr, FixedDecimalType, ScalarFunctionKind,
+    BpcharWidth, CaseWhen, ExecutionExpr, FixedDecimalType, ScalarFunctionKind,
 };
 use pgrx::pg_sys;
 
@@ -139,6 +139,16 @@ impl QueryExpressionPlanner {
         if count == 0 {
             return Err(ExpressionDecline::InvalidShape);
         }
+        let declared_bpchar = if result_type.type_oid == pg_sys::BPCHAROID
+            && result_type.typmod != -1
+        {
+            Some(
+                PgBpcharSemantics::for_type(result_type)
+                    .ok_or(ExpressionDecline::UnsupportedSemantics)?,
+            )
+        } else {
+            None
+        };
         let mut when_then = Vec::with_capacity(count as usize);
         for index in 0..count {
             let branch =
@@ -147,23 +157,35 @@ impl QueryExpressionPlanner {
                 self.lower((*branch).expr.cast(), scope.with_predicate(domain))
             }?;
             let then_type = Self::expr_type(unsafe { (*branch).result });
-            if then_type != result_type {
+            if !Self::conditional_branch_compatible(then_type, result_type) {
                 return Err(ExpressionDecline::UnsupportedSemantics);
             }
             let then =
                 unsafe { self.lower((*branch).result.cast(), scope.as_scalar()) }?;
+            if let Some(expected) = declared_bpchar
+                && !self.matches_declared_bpchar(&then, expected, scope)
+            {
+                return Err(ExpressionDecline::UnsupportedSemantics);
+            }
             when_then.push(CaseWhen::new(when, then));
         }
         let else_node = unsafe { (*expression).defresult };
         let else_expr = if else_node.is_null() {
             None
         } else {
-            if Self::expr_type(else_node) != result_type {
+            if !Self::conditional_branch_compatible(
+                Self::expr_type(else_node),
+                result_type,
+            ) {
                 return Err(ExpressionDecline::UnsupportedSemantics);
             }
-            Some(Box::new(unsafe {
-                self.lower(else_node.cast(), scope.as_scalar())
-            }?))
+            let lowered = unsafe { self.lower(else_node.cast(), scope.as_scalar()) }?;
+            if let Some(expected) = declared_bpchar
+                && !self.matches_declared_bpchar(&lowered, expected, scope)
+            {
+                return Err(ExpressionDecline::UnsupportedSemantics);
+            }
+            Some(Box::new(lowered))
         };
         Ok(ExecutionExpr::Case {
             when_then: when_then.into_boxed_slice(),
@@ -178,15 +200,67 @@ impl QueryExpressionPlanner {
         scope: ExpressionScope<'_>,
     ) -> ExpressionPlanResult<ExecutionExpr> {
         let result_type = Self::expr_type(expression.cast());
-        let arguments = unsafe {
-            self.lower_arguments((*expression).args, scope, Some(result_type))
-        }?;
+        let arguments = if result_type.type_oid == pg_sys::BPCHAROID {
+            let declared = if result_type.typmod != -1 {
+                Some(
+                    PgBpcharSemantics::for_type(result_type)
+                        .ok_or(ExpressionDecline::UnsupportedSemantics)?,
+                )
+            } else {
+                None
+            };
+            let nodes = unsafe { Self::list_nodes((*expression).args) };
+            if nodes.is_empty()
+                || nodes.iter().any(|node| {
+                    !Self::conditional_branch_compatible(
+                        Self::expr_type((*node).cast()),
+                        result_type,
+                    )
+                })
+            {
+                return Err(ExpressionDecline::UnsupportedSemantics);
+            }
+            let mut lowered = Vec::with_capacity(nodes.len());
+            for node in nodes {
+                let argument = unsafe { self.lower(node, scope.as_scalar()) }?;
+                if let Some(expected) = declared
+                    && !self.matches_declared_bpchar(&argument, expected, scope)
+                {
+                    return Err(ExpressionDecline::UnsupportedSemantics);
+                }
+                lowered.push(argument);
+            }
+            lowered
+        } else {
+            unsafe {
+                self.lower_arguments((*expression).args, scope, Some(result_type))
+            }?
+        };
         Ok(ExecutionExpr::Function {
             kind: ScalarFunctionKind::Coalesce,
             arguments: arguments.into_boxed_slice(),
             input_collation: unsafe { (*expression).coalescecollid },
             result_type,
         })
+    }
+
+    fn conditional_branch_compatible(
+        branch_type: ExprType,
+        result_type: ExprType,
+    ) -> bool {
+        branch_type == result_type
+            || (result_type.type_oid == pg_sys::BPCHAROID
+                && branch_type.type_oid == pg_sys::BPCHAROID)
+    }
+
+    fn matches_declared_bpchar(
+        &self,
+        branch: &ExecutionExpr,
+        expected: PgBpcharSemantics,
+        scope: ExpressionScope<'_>,
+    ) -> bool {
+        let width = self.bpchar_width(branch, scope);
+        width == BpcharWidth::NullOnly || width == BpcharWidth::Known(expected)
     }
 
     unsafe fn lower_nullif(

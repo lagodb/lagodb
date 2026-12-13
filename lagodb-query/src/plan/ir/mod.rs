@@ -24,9 +24,9 @@ pub use aggregate::{
 pub use cte::{CteDefinition, CteNode, CteScanNode};
 pub use decimal::{DecimalOperator, DecimalRounding, FixedDecimalType};
 pub use expression::{
-    BooleanTestKind, CaseWhen, DecimalBound, ExecutionExpr, ExecutionScalarRepr,
-    PostgresEvalExpr, PostgresEvalInput, PostgresExprVolatility, ScalarFunctionKind,
-    ScalarFunctionNotation,
+    BooleanTestKind, BpcharWidth, CaseWhen, DecimalBound, ExecutionExpr,
+    ExecutionScalarRepr, PostgresEvalExpr, PostgresEvalInput, PostgresExprVolatility,
+    ScalarFunctionKind, ScalarFunctionNotation,
 };
 pub(in crate::plan) use expression_validation::PlanExpressionValidator;
 pub use join::{

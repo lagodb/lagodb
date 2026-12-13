@@ -79,17 +79,14 @@ impl RelationTreePlanner {
         };
         let definition = self.ctes.definitions.get(id.index())?;
         let estimated_width = definition.estimated_width;
-        let column_types = definition
-            .columns
-            .iter()
-            .map(|column| (column.value_type(), column.execution_type()))
-            .collect::<Vec<_>>();
-        let outputs = column_types
-            .into_iter()
-            .map(|(value_type, execution_type)| {
-                OutputValue::new(self.allocate_output(), value_type, execution_type)
-            })
-            .collect::<Vec<_>>();
+        let column_count = definition.columns.len();
+        let mut outputs = Vec::with_capacity(column_count);
+        for index in 0..column_count {
+            let output = self.allocate_output();
+            outputs.push(
+                self.ctes.definitions[id.index()].columns[index].rebound(output),
+            );
+        }
         let output_ids = outputs
             .iter()
             .map(OutputValue::output)

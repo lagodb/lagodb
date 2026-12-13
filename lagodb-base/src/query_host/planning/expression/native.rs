@@ -113,25 +113,47 @@ impl NativeScalarCall {
     }
 
     /// `concat(...)`, whose `"any"` arguments PostgreSQL leaves uncoerced:
-    /// each must be a string type whose output text is its stored value.
+    /// each must be a string type whose output text is its stored value, or an
+    /// untyped `unknown` literal/NULL constant normalized to `text` at planning
+    /// time.
     unsafe fn classify_concat(expression: *mut pg_sys::FuncExpr) -> Option<Self> {
-        let arguments = unsafe { Self::arguments((*expression).args) };
-        let argument_types = arguments
-            .iter()
-            .map(|argument| QueryExpressionPlanner::expr_type((*argument).cast()))
-            .collect::<Vec<_>>();
-        let input_collation = unsafe { (*expression).inputcollid };
+        let result_type = QueryExpressionPlanner::expr_type(expression.cast());
+        let mut arguments = unsafe { Self::arguments((*expression).args) };
+        let mut argument_types = Vec::with_capacity(arguments.len());
+        let mut all_unknown = !arguments.is_empty();
+        for argument in &mut arguments {
+            let argument_type = QueryExpressionPlanner::expr_type((*argument).cast());
+            if argument_type.type_oid == pg_sys::UNKNOWNOID {
+                let constant = PgConst::try_from_expr(
+                    unsafe { PgExprRef::from_raw((*argument).cast()) }
+                        .without_relabels(),
+                )?;
+                let coerced =
+                    unsafe { constant.unknown_as_text(result_type.collation) }?;
+                *argument = coerced.as_ptr().cast();
+                argument_types
+                    .push(QueryExpressionPlanner::expr_type(coerced.as_ptr()));
+            } else {
+                all_unknown = false;
+                argument_types.push(argument_type);
+            }
+        }
+        let raw_collation = unsafe { (*expression).inputcollid };
+        // When every argument is an untyped `unknown` literal, PostgreSQL
+        // leaves `inputcollid` as InvalidOid while assigning `funccollid` to
+        // the result collation (`assign_expr_collations`, parse_collate.c).
+        let input_collation = if all_unknown && raw_collation == pg_sys::InvalidOid {
+            result_type.collation
+        } else {
+            raw_collation
+        };
         let kind = ScalarFunctionKind::Concat;
-        kind.supports_signature(
-            &argument_types,
-            input_collation,
-            QueryExpressionPlanner::expr_type(expression.cast()),
-        )
-        .then_some(Self {
-            kind,
-            arguments,
-            input_collation,
-        })
+        kind.supports_signature(&argument_types, input_collation, result_type)
+            .then_some(Self {
+                kind,
+                arguments,
+                input_collation,
+            })
     }
 
     /// PostgreSQL evaluates an operator as a call of its function

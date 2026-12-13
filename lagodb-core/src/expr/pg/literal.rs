@@ -241,4 +241,42 @@ impl<'a> PgConst<'a> {
         };
         Some(unsafe { PgExprRef::from_raw(constant.cast()) })
     }
+
+    /// Materialize a `text` Const with `collation` from an untyped `unknown`
+    /// literal or NULL constant, matching PostgreSQL's `coerce_type` for
+    /// `UNKNOWNOID -> TEXTOID` (`parse_coerce.c`).
+    ///
+    /// # Safety
+    ///
+    /// The Const and its Datum must remain live in the current PostgreSQL
+    /// memory context. The returned Const is allocated in that context.
+    pub unsafe fn unknown_as_text(
+        self,
+        collation: pg_sys::Oid,
+    ) -> Option<PgExprRef<'a>> {
+        let (type_oid, _, datum, is_null) = self.parts();
+        if type_oid != pg_sys::UNKNOWNOID {
+            return None;
+        }
+        let constant = if is_null {
+            unsafe { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, collation) }
+        } else {
+            // SAFETY: a non-NULL UNKNOWNOID Const stores a live NUL-terminated
+            // cstring (`typlen = -2`) in the current planner memory context.
+            let text =
+                unsafe { pg_sys::cstring_to_text(datum.cast_mut_ptr::<c_char>()) };
+            unsafe {
+                pg_sys::makeConst(
+                    pg_sys::TEXTOID,
+                    -1,
+                    collation,
+                    -1,
+                    pg_sys::Datum::from(text),
+                    false,
+                    false,
+                )
+            }
+        };
+        Some(unsafe { PgExprRef::from_raw(constant.cast()) })
+    }
 }

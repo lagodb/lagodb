@@ -85,8 +85,8 @@ pub(super) struct RelationTreePlanner {
 }
 
 /// The relation-tree input an RTI of a scope stands for. The members of an
-/// appendrel are bound too: a pulled-up leaf as a scan, a leaf subquery not
-/// at all, since only the parent's columns are read above the Append.
+/// appendrel are bound too: a pulled-up leaf as a scan and a leaf subquery as
+/// a subquery relation so both share restriction and derived-relation admission.
 #[derive(Clone, Copy)]
 pub(super) enum RelationBinding {
     Scan(ScanBinding),
@@ -262,10 +262,7 @@ impl RelationTreePlanner {
                     let append =
                         unsafe { AppendRelation::inspect(relation, rti, rte) }?;
                     for member in unsafe { planner.append_members(rti) }? {
-                        if unsafe { pg_sys::is_dummy_rel(member.relation) }
-                            || unsafe { (*member.relation).rtekind }
-                                == pg_sys::RTEKind::RTE_SUBQUERY
-                        {
+                        if unsafe { pg_sys::is_dummy_rel(member.relation) } {
                             continue;
                         }
                         let member_rte = unsafe {
@@ -280,16 +277,27 @@ impl RelationTreePlanner {
                         {
                             return None;
                         }
-                        let relation = unsafe {
-                            ScannableRelation::inspect_append_member(
-                                member.relation,
-                                member.relid,
-                                member_rte,
-                                local_relids,
-                            )
-                        }?;
-                        let binding =
-                            Self::bind_scan(relation, &mut next_scan, mappings)?;
+                        let binding = if unsafe { (*member_rte).rtekind }
+                            == pg_sys::RTEKind::RTE_SUBQUERY
+                        {
+                            RelationBinding::Subquery(unsafe {
+                                SubqueryRelation::inspect_append_member(
+                                    member.relation,
+                                    member.relid,
+                                    member_rte,
+                                )
+                            }?)
+                        } else {
+                            let relation = unsafe {
+                                ScannableRelation::inspect_append_member(
+                                    member.relation,
+                                    member.relid,
+                                    member_rte,
+                                    local_relids,
+                                )
+                            }?;
+                            Self::bind_scan(relation, &mut next_scan, mappings)?
+                        };
                         relations_by_rti[member.relid as usize] = Some(binding);
                     }
                     RelationBinding::Append(append)

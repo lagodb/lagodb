@@ -188,7 +188,10 @@ impl<'a> ExpressionNormalizer<'a> {
                 })
             }
             PgPredicateLeafRef::Comparison { op, left, right } => {
-                if op.opno == pg_sys::Oid::from(pg_sys::OID_TEXT_LIKE_OP) {
+                if matches!(
+                    u32::from(op.opno),
+                    pg_sys::OID_TEXT_LIKE_OP | pg_sys::OID_BPCHAR_LIKE_OP
+                ) {
                     return unsafe {
                         self.normalize_like_prefix(op, left, right, bindings)
                     };

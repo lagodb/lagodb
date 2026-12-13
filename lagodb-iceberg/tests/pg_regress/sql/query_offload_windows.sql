@@ -18,6 +18,7 @@ DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
 CREATE EXTENSION lagodb_iceberg;
 CREATE SCHEMA query_offload_windows;
 SET search_path = query_offload_windows, public;
+\i include/explain_text.sql
 
 CREATE TABLE inventory (
     item_id integer,
@@ -208,10 +209,136 @@ ORDER BY total DESC, warehouse, item_id;
 DROP TABLE sale;
 
 -- ============================================================================
+-- character(n) CASE and UNION width propagation in window PARTITION BY.
+-- ============================================================================
+
+CREATE TABLE bpchar_win (
+    cat character(4),
+    sub character(4),
+    cat_c character(4) COLLATE "C",
+    wide character(8),
+    amount numeric(7, 2)
+) USING iceberg;
+
+INSERT INTO bpchar_win VALUES
+    ('c1',   's1', 'c1',   'c1',   10.00),
+    ('c1  ', 's2', 'c1  ', 'c1  ', 20.00),
+    ('c2',   's1', 'c2',   'c2',   15.00),
+    ('c2',   's2', 'c2',   'c2',    5.00);
+
+-- Window over ROLLUP partitioned by CASE WHEN ... THEN character(4) END (where
+-- PG erases typmod to -1), under both default and explicit C collations.
+EXPLAIN (COSTS OFF)
+SELECT cat, sub, sum(amount) AS total,
+       GROUPING(cat) + GROUPING(sub) AS lvl,
+       rank() OVER (
+           PARTITION BY GROUPING(cat) + GROUPING(sub),
+                        CASE WHEN GROUPING(sub) = 0 THEN cat END
+           ORDER BY sum(amount) DESC
+       ) AS rk
+FROM bpchar_win
+GROUP BY ROLLUP (cat, sub)
+ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+
+SELECT cat, sub, sum(amount) AS total,
+       GROUPING(cat) + GROUPING(sub) AS lvl,
+       rank() OVER (
+           PARTITION BY GROUPING(cat) + GROUPING(sub),
+                        CASE WHEN GROUPING(sub) = 0 THEN cat END
+           ORDER BY sum(amount) DESC
+       ) AS rk
+FROM bpchar_win
+GROUP BY ROLLUP (cat, sub)
+ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+
+EXPLAIN (COSTS OFF)
+SELECT cat_c, sub, sum(amount) AS total,
+       rank() OVER (
+           PARTITION BY CASE WHEN GROUPING(sub) = 0 THEN cat_c END
+           ORDER BY sum(amount) DESC
+       ) AS rk
+FROM bpchar_win
+GROUP BY ROLLUP (cat_c, sub)
+ORDER BY cat_c NULLS LAST, rk, sub NULLS LAST;
+
+SELECT cat_c, sub, sum(amount) AS total,
+       rank() OVER (
+           PARTITION BY CASE WHEN GROUPING(sub) = 0 THEN cat_c END
+           ORDER BY sum(amount) DESC
+       ) AS rk
+FROM bpchar_win
+GROUP BY ROLLUP (cat_c, sub)
+ORDER BY cat_c NULLS LAST, rk, sub NULLS LAST;
+
+-- Distinct UNION merging character(4) and NULL::bpchar feeds an outer WindowAgg
+-- partitioned by CASE over the derived bpchar(-1) output.
+EXPLAIN (COSTS OFF)
+SELECT cat, sub, total, lvl,
+       rank() OVER (
+           PARTITION BY lvl, CASE WHEN lvl = 0 THEN cat END
+           ORDER BY total DESC
+       ) AS rk
+FROM (
+    SELECT cat, sub, sum(amount) AS total, 0 AS lvl
+    FROM bpchar_win
+    GROUP BY cat, sub
+    UNION
+    SELECT cat, NULL::bpchar AS sub, sum(amount) AS total, 1 AS lvl
+    FROM bpchar_win
+    GROUP BY cat
+    UNION
+    SELECT NULL::bpchar AS cat, NULL::bpchar AS sub, sum(amount) AS total, 2 AS lvl
+    FROM bpchar_win
+) AS u
+ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+
+SELECT cat, sub, total, lvl,
+       rank() OVER (
+           PARTITION BY lvl, CASE WHEN lvl = 0 THEN cat END
+           ORDER BY total DESC
+       ) AS rk
+FROM (
+    SELECT cat, sub, sum(amount) AS total, 0 AS lvl
+    FROM bpchar_win
+    GROUP BY cat, sub
+    UNION
+    SELECT cat, NULL::bpchar AS sub, sum(amount) AS total, 1 AS lvl
+    FROM bpchar_win
+    GROUP BY cat
+    UNION
+    SELECT NULL::bpchar AS cat, NULL::bpchar AS sub, sum(amount) AS total, 2 AS lvl
+    FROM bpchar_win
+) AS u
+ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+
+-- Mixed-width CASE (character(4) vs. character(8)) has Unknown execution width
+-- and stays in PostgreSQL's WindowAgg.
+SELECT pg_temp.explain_text($$
+SELECT cat, amount,
+       rank() OVER (
+           PARTITION BY CASE WHEN amount >= 15 THEN cat ELSE wide END
+           ORDER BY amount DESC
+       ) AS rk
+FROM bpchar_win
+ORDER BY cat, amount DESC
+$$);
+
+SELECT cat, amount,
+       rank() OVER (
+           PARTITION BY CASE WHEN amount >= 15 THEN cat ELSE wide END
+           ORDER BY amount DESC
+       ) AS rk
+FROM bpchar_win
+ORDER BY cat, amount DESC;
+
+DROP TABLE bpchar_win;
+
+-- ============================================================================
 -- Cleanup
 -- ============================================================================
 
 RESET lagodb.query_offload_mode;
 RESET search_path;
+DROP FUNCTION pg_temp.explain_text(text, boolean, boolean, boolean, boolean, boolean);
 DROP SCHEMA query_offload_windows CASCADE;
 DROP EXTENSION lagodb_iceberg CASCADE;

@@ -3,13 +3,15 @@
 use std::ffi::CStr;
 use std::fmt::{self, Write};
 
-use lagodb_core::expr::{ColumnRef, ExprType, PgComparisonSignature, RuntimeValueId};
+use lagodb_core::expr::{
+    ColumnRef, ExprType, PgBpcharSemantics, PgComparisonSignature, RuntimeValueId,
+};
 use lagodb_core::query_contract::ScalarId;
 use lagodb_query::plan::{
     AggCall, AggregateArguments, AggregateKind, ComparisonKind, CteDefinition,
     DecimalBound, DecimalRounding, ExecutionExpr, FixedDecimalType, OutputId,
-    PostgresExprVolatility, QueryNode, ScalarFunctionNotation, SetOperationNode,
-    SortDirection, WindowCall, WindowFrame, WindowFunction,
+    PostgresExprVolatility, QueryNode, ScalarFunctionNotation, SortDirection,
+    WindowCall, WindowFrame, WindowFunction,
 };
 use pgrx::pg_sys;
 
@@ -271,6 +273,17 @@ impl fmt::Display for ExpressionExplain<'_, '_, '_> {
                 write!(output, "Runtime Binding {}", value.index() + 1)
             }
             ExecutionExpr::Value(_) => output.write_str("runtime value"),
+            ExecutionExpr::Null(value_type) => {
+                match PgBpcharSemantics::for_type(*value_type) {
+                    Some(semantics) => {
+                        write!(output, "NULL::bpchar({})", semantics.width())
+                    }
+                    None if value_type.type_oid == pg_sys::BPCHAROID => {
+                        output.write_str("NULL::bpchar")
+                    }
+                    None => output.write_str("NULL"),
+                }
+            }
             ExecutionExpr::DecimalValue {
                 value,
                 decimal_type,
@@ -658,17 +671,18 @@ impl ExpressionFormatter<'_> {
                 };
                 self.write_output(target, input, output)
             }
-            // A set operation's column reads as its first input's.
+            // A set operation merges rows across multiple branches whose
+            // expressions can differ (e.g. NULL::bpchar vs character(n), or
+            // distinct constants/aggregates), so name its output by operator
+            // and 1-based column position rather than the first branch's
+            // expression.
             QueryNode::SetOperation(operation) => {
                 let position = operation
                     .outputs()
                     .iter()
                     .position(|candidate| *candidate == output)
                     .expect("validated set operation output has a producer");
-                let first = &operation.inputs()[0];
-                let column = SetOperationNode::input_columns(first)
-                    .expect("validated set operation input has columns")[position];
-                self.write_output(target, first, column)
+                write!(target, "{}.column{}", operation.kind().name(), position + 1)
             }
             QueryNode::Window(window) => {
                 match window.calls().iter().find(|call| call.output() == output) {

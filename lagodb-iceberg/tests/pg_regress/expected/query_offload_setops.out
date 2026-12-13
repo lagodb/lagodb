@@ -2,8 +2,9 @@
 -- QUERY_OFFLOAD_SETOPS
 --
 -- UNION ALL, UNION, INTERSECT, and EXCEPT across flattened appendrels,
--- joined members, output-column coercions, and correlated-subquery boundaries
--- for managed Iceberg query offload.
+-- subquery members with computed projections, output-column coercions
+-- (including bpchar width merging and NULL::bpchar), and correlated-subquery
+-- boundaries for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_setops.sql covers set operations and output coercions on
@@ -83,15 +84,15 @@ FROM (
 ) AS s
 GROUP BY channel, item_id
 ORDER BY channel, item_id;
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Sort
-         Sort Key: runtime value ASC NULLS LAST, inventory.item_id ASC NULLS LAST
+         Sort Key: UNION ALL.column1 ASC NULLS LAST, UNION ALL.column2 ASC NULLS LAST
          ->  Aggregate
-               Group Key: runtime value, inventory.item_id
-               Aggregates: SUM(inventory.quantity), COUNT(*)
+               Group Key: UNION ALL.column1, UNION ALL.column2
+               Aggregates: SUM(UNION ALL.column3), COUNT(*)
                ->  UNION ALL
                      ->  Projection
                            ->  Table Scan on inventory
@@ -142,16 +143,16 @@ FROM (
 ) AS s
 JOIN item AS i ON i.item_id = s.item_id
 ORDER BY s.item_id, s.amount;
-                                              QUERY PLAN                                              
-------------------------------------------------------------------------------------------------------
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Sort
-         Sort Key: v.item_id ASC NULLS LAST, ((v.quantity)::decimal(10, 0) * it.price) ASC NULLS LAST
+         Sort Key: UNION ALL.column1 ASC NULLS LAST, UNION ALL.column2 ASC NULLS LAST
          ->  Projection
                ->  Hash Join
                      Join Type: Inner
-                     Hash Cond: v.item_id = i.item_id
+                     Hash Cond: UNION ALL.column1 = i.item_id
                      ->  UNION ALL
                            ->  Projection
                                  ->  Hash Join
@@ -218,7 +219,7 @@ ORDER BY 1;
            ->  Custom Scan (LagoDB Query Offload)
                  Engine: DataFusion
                  ->  Aggregate
-                       Aggregates: SUM(sale.amount)
+                       Aggregates: SUM(UNION ALL.column1)
                        ->  UNION ALL
                              ->  Projection
                                    ->  Table Scan on sale
@@ -269,7 +270,7 @@ ORDER BY i.item_id;
          ->  Projection
                ->  Hash Join
                      Join Type: Inner
-                     Hash Cond: i.item_id = inventory.item_id
+                     Hash Cond: i.item_id = UNION.column1
                      ->  Table Scan on item i
                            Access Method: iceberg
                      ->  UNION
@@ -313,15 +314,15 @@ FROM (SELECT i.item_id::bigint AS id, i.price AS measure
       FROM inventory AS v) AS u
 GROUP BY u.id
 ORDER BY u.id;
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
+                       QUERY PLAN                        
+---------------------------------------------------------
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Sort
-         Sort Key: (i.item_id)::bigint ASC NULLS LAST
+         Sort Key: UNION.column1 ASC NULLS LAST
          ->  Aggregate
-               Group Key: (i.item_id)::bigint
-               Aggregates: COUNT(*), SUM(((i.price)::numeric(12, 2))::numeric)
+               Group Key: UNION.column1
+               Aggregates: COUNT(*), SUM(UNION.column2)
                ->  UNION
                      ->  Projection
                            ->  Table Scan on item i
@@ -404,12 +405,12 @@ FROM (
     SELECT warehouse, quantity FROM inventory WHERE item_id = 3
 ) AS rest
 ORDER BY warehouse, quantity;
-                                       QUERY PLAN                                        
------------------------------------------------------------------------------------------
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Sort
-         Sort Key: inventory.warehouse ASC NULLS LAST, inventory.quantity ASC NULLS LAST
+         Sort Key: EXCEPT.column1 ASC NULLS LAST, EXCEPT.column2 ASC NULLS LAST
          ->  EXCEPT
                ->  Projection
                      ->  Table Scan on inventory
@@ -438,6 +439,525 @@ ORDER BY warehouse, quantity;
  west      |        8
 (6 rows)
 
+-- ============================================================================
+-- Append subquery members with computed projections and unpushed restrictions.
+-- ============================================================================
+CREATE TABLE branch_sale (
+    store_id character(4),
+    amount numeric(7, 2),
+    cost numeric(7, 2)
+) USING iceberg;
+INSERT INTO branch_sale VALUES
+    ('s1',   10.00, 2.00),
+    ('s1  ', 20.00, 5.00),
+    ('s2',   15.00, 3.00),
+    (NULL,    4.00, 1.00);
+-- UNION ALL appendrel whose members are grouped subqueries with pulled-up
+-- translated_vars expressions (unknown literals in concat(), character(4)
+-- columns, and derived numeric arithmetic), consumed by outer ROLLUP.
+EXPLAIN (COSTS OFF)
+SELECT channel, id, sum(sales) AS sales, sum(net) AS net
+FROM (
+    SELECT 'store' AS channel,
+           concat('st:', store_id) AS id,
+           sales,
+           sales - total_cost AS net
+    FROM (
+        SELECT store_id, sum(amount) AS sales, sum(cost) AS total_cost
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS s1
+    UNION ALL
+    SELECT 'web' AS channel,
+           concat('wb:', store_id) AS id,
+           sales,
+           sales - total_cost AS net
+    FROM (
+        SELECT store_id, sum(amount) AS sales, sum(cost) AS total_cost
+        FROM branch_sale
+        WHERE amount >= 10
+        GROUP BY store_id
+    ) AS s2
+) AS u
+GROUP BY ROLLUP (channel, id)
+ORDER BY channel NULLS LAST, id NULLS LAST;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: u.channel, u.id
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Grouping Sets: (), (UNION ALL.column1), (UNION ALL.column1, UNION ALL.column2)
+               Aggregates: SUM(UNION ALL.column3), SUM(UNION ALL.column4)
+               ->  UNION ALL
+                     ->  Projection
+                           ->  Aggregate
+                                 Group Key: branch_sale.store_id
+                                 Aggregates: SUM(branch_sale.amount), SUM(branch_sale.cost)
+                                 ->  Table Scan on branch_sale
+                                       Access Method: iceberg
+                     ->  Projection
+                           ->  Aggregate
+                                 Group Key: branch_sale.store_id
+                                 Aggregates: SUM(branch_sale.amount), SUM(branch_sale.cost)
+                                 ->  Table Scan on branch_sale
+                                       Access Method: iceberg
+                                       Filter: (amount >= '10'::numeric)
+                                       Pushed Filter: (amount >= '10'::numeric)
+(22 rows)
+
+SELECT channel, id, sum(sales) AS sales, sum(net) AS net
+FROM (
+    SELECT 'store' AS channel,
+           concat('st:', store_id) AS id,
+           sales,
+           sales - total_cost AS net
+    FROM (
+        SELECT store_id, sum(amount) AS sales, sum(cost) AS total_cost
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS s1
+    UNION ALL
+    SELECT 'web' AS channel,
+           concat('wb:', store_id) AS id,
+           sales,
+           sales - total_cost AS net
+    FROM (
+        SELECT store_id, sum(amount) AS sales, sum(cost) AS total_cost
+        FROM branch_sale
+        WHERE amount >= 10
+        GROUP BY store_id
+    ) AS s2
+) AS u
+GROUP BY ROLLUP (channel, id)
+ORDER BY channel NULLS LAST, id NULLS LAST;
+ channel |   id    | sales |  net  
+---------+---------+-------+-------
+ store   | st:     |  4.00 |  3.00
+ store   | st:s1   | 30.00 | 23.00
+ store   | st:s2   | 15.00 | 12.00
+ store   |         | 49.00 | 38.00
+ web     | wb:s1   | 30.00 | 23.00
+ web     | wb:s2   | 15.00 | 12.00
+ web     |         | 45.00 | 35.00
+         |         | 94.00 | 73.00
+(8 rows)
+
+-- Append subquery members reading one column twice in reordered positions,
+-- with an outer restriction distributed by PostgreSQL onto the window subquery
+-- member's baserestrictinfo (kept unpushed above its WindowAgg).
+EXPLAIN (COSTS OFF)
+SELECT a, b, total
+FROM (
+    SELECT store_id AS a, store_id AS b, total, total AS limit_total
+    FROM (
+        SELECT sum(amount) AS total, store_id
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS g
+    UNION ALL
+    SELECT store_id AS a, store_id AS b, total, grand_total AS limit_total
+    FROM (
+        SELECT store_id,
+               sum(amount) AS total,
+               sum(sum(amount)) OVER () AS grand_total
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS w
+) AS combined
+WHERE total * 2 > limit_total
+ORDER BY a NULLS LAST, b NULLS LAST, total;
+                                                             QUERY PLAN                                                              
+-------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: combined.a, combined.b, combined.total
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  UNION ALL
+               ->  Projection
+                     ->  Filter
+                           Filter: (((SUM(branch_sale.amount) * runtime value::decimal(1, 0)) > SUM(branch_sale.amount)))
+                           ->  Aggregate
+                                 Group Key: branch_sale.store_id
+                                 Aggregates: SUM(branch_sale.amount)
+                                 ->  Table Scan on branch_sale
+                                       Access Method: iceberg
+               ->  Projection
+                     ->  Filter
+                           Filter: ((SUM(branch_sale.amount) * runtime value::decimal(1, 0)) > SUM(SUM(branch_sale.amount)) OVER ())
+                           ->  WindowAgg
+                                 Window: SUM(SUM(branch_sale.amount)) OVER ()
+                                 ->  Aggregate
+                                       Group Key: branch_sale.store_id
+                                       Aggregates: SUM(branch_sale.amount)
+                                       ->  Table Scan on branch_sale
+                                             Access Method: iceberg
+(23 rows)
+
+SELECT a, b, total
+FROM (
+    SELECT store_id AS a, store_id AS b, total, total AS limit_total
+    FROM (
+        SELECT sum(amount) AS total, store_id
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS g
+    UNION ALL
+    SELECT store_id AS a, store_id AS b, total, grand_total AS limit_total
+    FROM (
+        SELECT store_id,
+               sum(amount) AS total,
+               sum(sum(amount)) OVER () AS grand_total
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS w
+) AS combined
+WHERE total * 2 > limit_total
+ORDER BY a NULLS LAST, b NULLS LAST, total;
+  a   |  b   | total 
+------+------+-------
+ s1   | s1   | 30.00
+ s1   | s1   | 30.00
+ s2   | s2   | 15.00
+      |      |  4.00
+(4 rows)
+
+-- Append subquery members projecting only constants (zero subquery columns
+-- referenced) preserve each member's row cardinality.
+EXPLAIN (COSTS OFF)
+SELECT channel, count(*) AS rows
+FROM (
+    SELECT 'store'::text AS channel
+    FROM (
+        SELECT store_id
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS s
+    UNION ALL
+    SELECT 'web'::text AS channel
+    FROM (
+        SELECT store_id
+        FROM branch_sale
+        WHERE amount >= 10
+        GROUP BY store_id
+    ) AS w
+) AS u
+GROUP BY channel
+ORDER BY channel;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Sort
+   Sort Key: u.channel
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Group Key: UNION ALL.column1
+               Aggregates: COUNT(*)
+               ->  UNION ALL
+                     ->  Projection
+                           ->  Aggregate
+                                 Group Key: branch_sale.store_id
+                                 ->  Table Scan on branch_sale
+                                       Access Method: iceberg
+                     ->  Projection
+                           ->  Aggregate
+                                 Group Key: branch_sale.store_id
+                                 ->  Table Scan on branch_sale
+                                       Access Method: iceberg
+                                       Filter: (amount >= '10'::numeric)
+                                       Pushed Filter: (amount >= '10'::numeric)
+(20 rows)
+
+SELECT channel, count(*) AS rows
+FROM (
+    SELECT 'store'::text AS channel
+    FROM (
+        SELECT store_id
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS s
+    UNION ALL
+    SELECT 'web'::text AS channel
+    FROM (
+        SELECT store_id
+        FROM branch_sale
+        WHERE amount >= 10
+        GROUP BY store_id
+    ) AS w
+) AS u
+GROUP BY channel
+ORDER BY channel;
+ channel | rows 
+---------+------
+ store   |    3
+ web     |    2
+(2 rows)
+
+-- ============================================================================
+-- character(n) width propagation, NULL::bpchar, and mixed-width boundaries.
+-- ============================================================================
+CREATE TABLE bpchar_set (
+    id integer,
+    c4 character(4),
+    c8 character(8)
+) USING iceberg;
+INSERT INTO bpchar_set VALUES
+    (1, 'ab',   'ab'),
+    (2, 'ab  ', 'ab  '),
+    (3, 'xy',   'xy'),
+    (4, NULL,   NULL);
+-- CTE read by three UNION ALL branches with NULL::bpchar in the first and last
+-- branches: width merging is order-independent, so outer GROUP BY and equality
+-- on the bpchar(-1) output still prove character(4).
+EXPLAIN (COSTS OFF)
+WITH base AS MATERIALIZED (
+    SELECT c4, count(*) AS cnt
+    FROM bpchar_set
+    GROUP BY c4
+)
+SELECT code, sum(cnt) AS total
+FROM (
+    SELECT NULL::bpchar AS code, sum(cnt) AS cnt FROM base
+    UNION ALL
+    SELECT c4 AS code, cnt FROM base
+    UNION ALL
+    SELECT NULL::bpchar AS code, count(*) AS cnt FROM base
+) AS u
+WHERE code = 'ab' OR code IS NULL
+GROUP BY code
+ORDER BY code NULLS LAST;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: u.code
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Aggregate
+                           Group Key: c4
+                           Aggregates: COUNT(*)
+                           ->  Table Scan on bpchar_set
+                                 Access Method: iceberg
+               ->  Aggregate
+                     Group Key: UNION ALL.column1
+                     Aggregates: SUM(UNION ALL.column2)
+                     ->  UNION ALL
+                           ->  Projection
+                                 ->  Aggregate
+                                       Aggregates: SUM(COUNT(*))
+                                       ->  CTE Scan
+                                             CTE Name: cte1
+                           ->  Projection
+                                 ->  Filter
+                                       Filter: ((c4 = runtime value::bpchar(4)) OR (c4 IS NULL))
+                                       ->  CTE Scan
+                                             CTE Name: cte1
+                           ->  Projection
+                                 ->  Aggregate
+                                       Aggregates: COUNT(*)
+                                       ->  CTE Scan
+                                             CTE Name: cte1
+(31 rows)
+
+WITH base AS MATERIALIZED (
+    SELECT c4, count(*) AS cnt
+    FROM bpchar_set
+    GROUP BY c4
+)
+SELECT code, sum(cnt) AS total
+FROM (
+    SELECT NULL::bpchar AS code, sum(cnt) AS cnt FROM base
+    UNION ALL
+    SELECT c4 AS code, cnt FROM base
+    UNION ALL
+    SELECT NULL::bpchar AS code, count(*) AS cnt FROM base
+) AS u
+WHERE code = 'ab' OR code IS NULL
+GROUP BY code
+ORDER BY code NULLS LAST;
+ code | total 
+------+-------
+ ab   |     2
+      |     8
+(2 rows)
+
+-- Distinct UNION combining character(4) with NULL::bpchar merges to width 4
+-- and deduplicates 'ab', 'ab  ', and NULLs natively in DataFusion.
+EXPLAIN (COSTS OFF)
+SELECT code
+FROM (
+    SELECT NULL::bpchar AS code FROM bpchar_set WHERE id = 1
+    UNION
+    SELECT c4 AS code FROM bpchar_set
+) AS u
+ORDER BY code NULLS LAST;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Sort
+   Sort Key: u.code
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  UNION
+               ->  Projection
+                     ->  Table Scan on bpchar_set
+                           Access Method: iceberg
+                           Filter: (id = 1)
+                           Pushed Filter: (id = 1)
+               ->  Projection
+                     ->  Table Scan on bpchar_set
+                           Access Method: iceberg
+(13 rows)
+
+SELECT code
+FROM (
+    SELECT NULL::bpchar AS code FROM bpchar_set WHERE id = 1
+    UNION
+    SELECT c4 AS code FROM bpchar_set
+) AS u
+ORDER BY code NULLS LAST;
+ code 
+------
+ ab  
+ xy  
+ 
+(3 rows)
+
+-- Mixed-width UNION ALL (character(4) vs. character(8)) keeps raw projection
+-- offload without forcing a common width.
+EXPLAIN (COSTS OFF)
+SELECT id, code
+FROM (
+    SELECT id, c4 AS code FROM bpchar_set WHERE id <= 2
+    UNION ALL
+    SELECT id + 10 AS id, c8 AS code FROM bpchar_set WHERE id <= 2
+) AS u
+ORDER BY id;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: UNION ALL.column1 ASC NULLS LAST
+         ->  UNION ALL
+               ->  Projection
+                     ->  Table Scan on bpchar_set
+                           Access Method: iceberg
+                           Filter: (id <= 2)
+                           Pushed Filter: (id <= 2)
+               ->  Projection
+                     ->  Table Scan on bpchar_set
+                           Access Method: iceberg
+                           Filter: (id <= 2)
+                           Pushed Filter: (id <= 2)
+(15 rows)
+
+SELECT id, code
+FROM (
+    SELECT id, c4 AS code FROM bpchar_set WHERE id <= 2
+    UNION ALL
+    SELECT id + 10 AS id, c8 AS code FROM bpchar_set WHERE id <= 2
+) AS u
+ORDER BY id;
+ id |   code   
+----+----------
+  1 | ab  
+  2 | ab  
+ 11 | ab      
+ 12 | ab      
+(4 rows)
+
+-- Mixed-width distinct UNION has no proven uniform padded width, so
+-- deduplication stays in PostgreSQL and collapses 'ab  ' with 'ab      '.
+EXPLAIN (COSTS OFF)
+SELECT code
+FROM (
+    SELECT c4 AS code FROM bpchar_set WHERE id <= 2
+    UNION
+    SELECT c8 AS code FROM bpchar_set WHERE id <= 2
+) AS u
+ORDER BY code;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: bpchar_set.c4
+         ->  Append
+               ->  Custom Scan (lagodb-iceberg) on bpchar_set
+                     Pushed Filter: (id <= 2)
+               ->  Custom Scan (lagodb-iceberg) on bpchar_set bpchar_set_1
+                     Pushed Filter: (id <= 2)
+(8 rows)
+
+SELECT code
+FROM (
+    SELECT c4 AS code FROM bpchar_set WHERE id <= 2
+    UNION
+    SELECT c8 AS code FROM bpchar_set WHERE id <= 2
+) AS u
+ORDER BY code;
+ code 
+------
+ ab  
+(1 row)
+
+-- A derived UNION ALL output whose merged execution width is character(4) joins
+-- a character(4) table via hash JoinKey.
+EXPLAIN (COSTS OFF)
+SELECT b.id, count(*) AS matches
+FROM bpchar_set AS b
+JOIN (
+    SELECT c4 AS code FROM bpchar_set WHERE id = 1
+    UNION ALL
+    SELECT NULL::bpchar AS code FROM bpchar_set WHERE id = 4
+) AS u ON u.code = b.c4
+GROUP BY b.id
+ORDER BY b.id;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: b.id ASC NULLS LAST
+         ->  Aggregate
+               Group Key: b.id
+               Aggregates: COUNT(*)
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: UNION ALL.column1 = b.c4
+                     ->  UNION ALL
+                           ->  Projection
+                                 ->  Table Scan on bpchar_set
+                                       Access Method: iceberg
+                                       Filter: (id = 1)
+                                       Pushed Filter: (id = 1)
+                           ->  Projection
+                                 ->  Table Scan on bpchar_set
+                                       Access Method: iceberg
+                                       Filter: (id = 4)
+                                       Pushed Filter: (id = 4)
+                     ->  Table Scan on bpchar_set b
+                           Access Method: iceberg
+(23 rows)
+
+SELECT b.id, count(*) AS matches
+FROM bpchar_set AS b
+JOIN (
+    SELECT c4 AS code FROM bpchar_set WHERE id = 1
+    UNION ALL
+    SELECT NULL::bpchar AS code FROM bpchar_set WHERE id = 4
+) AS u ON u.code = b.c4
+GROUP BY b.id
+ORDER BY b.id;
+ id | matches 
+----+---------
+  1 |       1
+  2 |       1
+(2 rows)
+
+DROP TABLE bpchar_set, branch_sale;
 -- ============================================================================
 -- Cleanup
 -- ============================================================================

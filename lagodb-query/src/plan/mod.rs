@@ -18,8 +18,8 @@ pub use explain::{
 };
 pub use ir::{
     AggCall, AggregateArguments, AggregateKind, AggregateNode, AggregateOrderExpr,
-    BooleanTestKind, CaseWhen, ComparisonKind, CteDefinition, CteNode, CteScanNode,
-    Decimal128Semantics, DecimalBound, DecimalOperator, DecimalRounding,
+    BooleanTestKind, BpcharWidth, CaseWhen, ComparisonKind, CteDefinition, CteNode,
+    CteScanNode, Decimal128Semantics, DecimalBound, DecimalOperator, DecimalRounding,
     ExecutionExpr, ExecutionScalarRepr, FilterNode, FixedDecimalType, GroupExpr,
     GroupingCall, GroupingSets, JoinKey, JoinNode, JoinType, LimitEstimate,
     LimitNode, MarkFilter, NullSensitiveAntiMode, NumericRepr, PostgresEvalExpr,

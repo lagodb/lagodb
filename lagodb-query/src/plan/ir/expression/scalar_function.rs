@@ -184,8 +184,14 @@ impl ScalarFunctionKind {
                 has_oids(&[pg_sys::TEXTOID, pg_sys::INT4OID]) && text_result()
             }
             Self::StartsWith | Self::Like => {
-                has_oids(&[pg_sys::TEXTOID, pg_sys::TEXTOID])
-                    && scalar_result(pg_sys::BOOLOID)
+                matches!(
+                    arguments,
+                    [value, pattern]
+                        if matches!(
+                            value.type_oid,
+                            pg_sys::TEXTOID | pg_sys::BPCHAROID
+                        ) && pattern.type_oid == pg_sys::TEXTOID
+                ) && scalar_result(pg_sys::BOOLOID)
                     && Self::is_deterministic_collation(input_collation)
             }
             Self::Replace => {

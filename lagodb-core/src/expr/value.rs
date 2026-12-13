@@ -38,13 +38,26 @@ impl ColumnRef {
     /// value transformation.
     #[inline]
     pub fn has_binary_compatible_value(self) -> bool {
-        self.declared_type.type_oid == self.value_type.type_oid
+        let oid_compatible = self.declared_type.type_oid == self.value_type.type_oid
             || unsafe {
                 pg_sys::IsBinaryCoercible(
                     self.declared_type.type_oid,
                     self.value_type.type_oid,
                 )
-            }
+            };
+        if !oid_compatible {
+            return false;
+        }
+        // A binary-compatible relabel never blank-pads a value to a fixed
+        // character(n) width; any fixed bpchar typmod on `value_type` must
+        // come from the declared storage column itself.
+        if self.value_type.type_oid == pg_sys::BPCHAROID
+            && self.value_type.typmod != -1
+        {
+            return self.declared_type.type_oid == pg_sys::BPCHAROID
+                && self.declared_type.typmod == self.value_type.typmod;
+        }
+        true
     }
 }
 

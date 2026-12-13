@@ -44,6 +44,7 @@ const DECIMAL_BOUND_COMPARISON: i32 = 23;
 const DECIMAL_OUTPUT: i32 = 24;
 const DECIMAL_ROUND: i32 = 25;
 const DECIMAL_TO_INTEGER: i32 = 26;
+const NULL: i32 = 27;
 const IMMUTABLE: i32 = 1;
 const STABLE: i32 = 2;
 const VOLATILE: i32 = 3;
@@ -70,6 +71,10 @@ impl ExecutionExprCodec {
             ExecutionExpr::Value(value) => {
                 writer.append_i32(SCALAR);
                 ExecutionLeafCodec::encode_value(*value, writer);
+            }
+            ExecutionExpr::Null(value_type) => {
+                writer.append_i32(NULL);
+                value_type.encode_plan_data(writer);
             }
             ExecutionExpr::DecimalValue {
                 value,
@@ -523,6 +528,7 @@ impl ExecutionExprCodec {
                     .ok_or(QueryPlanError::UnsupportedRuntimeValueType)?;
                 ExecutionExpr::BpcharValue { value, semantics }
             }
+            NULL => ExecutionExpr::Null(ExprType::decode_plan_data(reader, ())?),
             FUNCTION => {
                 let raw_kind = reader.read_i32()?;
                 let kind = ScalarFunctionKind::from_wire_id(raw_kind).ok_or(

@@ -6,7 +6,7 @@ use std::ptr;
 
 use lagodb_core::expr::ExprType;
 use lagodb_core::query_contract::OutputId;
-use lagodb_query::plan::ExecutionExpr;
+use lagodb_query::plan::{BpcharWidth, ExecutionExpr};
 use pgrx::pg_sys;
 
 use super::expression::{
@@ -185,5 +185,9 @@ impl OutputCatalog for UpperOutputCatalog {
 
     fn output_execution_type(&self, output: OutputId) -> Option<ExprType> {
         self.output_value(output).map(OutputValue::execution_type)
+    }
+
+    fn output_bpchar_width(&self, output: OutputId) -> Option<BpcharWidth> {
+        self.output_value(output).map(OutputValue::bpchar_width)
     }
 }

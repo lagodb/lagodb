@@ -4,16 +4,13 @@
 //! the facts of the outputs and columns it reads, in the semantics of the
 //! context evaluating it: an exact predicate, a HAVING, or a projection.
 
-use lagodb_core::expr::{
-    ExprType, PgBpcharSemantics, PgComparisonOp, PgIntegerWidening,
-    PgTextComparisonSemantics,
-};
+use lagodb_core::expr::{ExprType, PgBpcharSemantics, PgIntegerWidening};
 use pgrx::pg_sys;
 
 use super::{NodeFacts, PlanExpressionValidator};
 use crate::plan::ir::{
-    CaseWhen, ExecutionExpr, ExecutionScalarRepr, FixedDecimalType, NumericRepr,
-    QueryPlanError, ScalarFunctionKind, ScalarSemantics,
+    BpcharWidth, CaseWhen, ExecutionExpr, ExecutionScalarRepr, FixedDecimalType,
+    NumericRepr, QueryPlanError, ScalarFunctionKind, ScalarSemantics,
 };
 
 impl PlanExpressionValidator<'_> {
@@ -57,6 +54,9 @@ impl PlanExpressionValidator<'_> {
                 ExecutionScalarRepr::for_runtime_value(value_type)
                     .ok_or(QueryPlanError::UnsupportedRuntimeValueType)?;
                 Ok(value_type)
+            }
+            ExecutionExpr::Null(value_type) => {
+                Self::validate_bpchar_null(*value_type)
             }
             ExecutionExpr::DecimalValue {
                 value,
@@ -168,11 +168,12 @@ impl PlanExpressionValidator<'_> {
                     return Ok(Self::boolean_type());
                 }
                 if left.type_oid == pg_sys::BPCHAROID {
-                    Self::validate_bpchar_comparison(
+                    self.validate_bpchar_comparison(
                         domain,
                         *operator,
                         (left_expression, left),
                         (right_expression, right),
+                        facts,
                     )?;
                     return Ok(Self::boolean_type());
                 }
@@ -198,20 +199,22 @@ impl PlanExpressionValidator<'_> {
                 Ok(Self::boolean_type())
             }
             ExecutionExpr::StrictTrue(value) | ExecutionExpr::StrictFalse(value) => {
-                if !matches!(value.as_ref(), ExecutionExpr::Column(_)) {
+                if !value.is_simple_reference() {
                     return Err(QueryPlanError::UnsupportedPredicate);
                 }
                 let value_type = self.expression_type(value, facts, domain)?;
                 // Exactly the planner's producers: NaN comparisons over floats,
                 // date/timestamp comparisons that no date can satisfy, and
-                // character(n) equality with a constant wider than the column.
+                // character(n) equality with a constant wider than the column
+                // or derived output.
                 let produced = match value_type.type_oid {
                     pg_sys::FLOAT4OID | pg_sys::FLOAT8OID | pg_sys::DATEOID => {
-                        value_type.typmod == -1
+                        matches!(value.as_ref(), ExecutionExpr::Column(_))
+                            && value_type.typmod == -1
                             && value_type.collation == pg_sys::InvalidOid
                     }
                     pg_sys::BPCHAROID => {
-                        PgBpcharSemantics::for_type(value_type).is_some()
+                        self.bpchar_width(value, facts).semantics().is_some()
                     }
                     _ => false,
                 };
@@ -246,6 +249,18 @@ impl PlanExpressionValidator<'_> {
                     )
                 } {
                     return Err(QueryPlanError::UnsupportedPredicate);
+                }
+                if result_type.type_oid == pg_sys::BPCHAROID
+                    && result_type.typmod != -1
+                {
+                    let expected = PgBpcharSemantics::for_type(*result_type)
+                        .ok_or(QueryPlanError::UnsupportedPredicate)?;
+                    let width = self.bpchar_width(value, facts);
+                    if width != BpcharWidth::NullOnly
+                        && width != BpcharWidth::Known(expected)
+                    {
+                        return Err(QueryPlanError::UnsupportedPredicate);
+                    }
                 }
                 Ok(*result_type)
             }
@@ -293,6 +308,21 @@ impl PlanExpressionValidator<'_> {
                     )?;
                     return Ok(*result_type);
                 }
+                if result_type.type_oid == pg_sys::BPCHAROID {
+                    for branch in when_then {
+                        self.validate_boolean(branch.when(), facts, domain)?;
+                    }
+                    self.validate_bpchar_branches(
+                        when_then
+                            .iter()
+                            .map(CaseWhen::then)
+                            .chain(else_expr.as_deref()),
+                        *result_type,
+                        facts,
+                        domain,
+                    )?;
+                    return Ok(*result_type);
+                }
                 for branch in when_then {
                     self.validate_boolean(branch.when(), facts, domain)?;
                     if self.expression_type(branch.then(), facts, domain)?
@@ -317,7 +347,7 @@ impl PlanExpressionValidator<'_> {
                     for item in list {
                         self.expression_type(item, facts, domain)?;
                     }
-                    Self::validate_bpchar_in_list((value, value_type), list)?;
+                    self.validate_bpchar_in_list((value, value_type), list, facts)?;
                     return Ok(Self::boolean_type());
                 }
                 // An integer NUMERIC value matches integers: int4 values bound
@@ -405,6 +435,22 @@ impl PlanExpressionValidator<'_> {
                     )?;
                     return Ok(*result_type);
                 }
+                if *kind == ScalarFunctionKind::Coalesce
+                    && result_type.type_oid == pg_sys::BPCHAROID
+                {
+                    if arguments.is_empty()
+                        || *input_collation != result_type.collation
+                    {
+                        return Err(QueryPlanError::UnsupportedPredicate);
+                    }
+                    self.validate_bpchar_branches(
+                        arguments.iter(),
+                        *result_type,
+                        facts,
+                        domain,
+                    )?;
+                    return Ok(*result_type);
+                }
                 let mut argument_types = Vec::with_capacity(arguments.len());
                 for argument in arguments {
                     argument_types
@@ -462,63 +508,6 @@ impl PlanExpressionValidator<'_> {
             type_oid: pg_sys::BOOLOID,
             typmod: -1,
             collation: pg_sys::InvalidOid,
-        }
-    }
-
-    /// A `bpchar` comparison holds only between a `character(n)` column or
-    /// output and a value padded to that type's width.
-    fn validate_bpchar_comparison(
-        semantics: ScalarSemantics,
-        operator: PgComparisonOp,
-        left: (&ExecutionExpr, ExprType),
-        right: (&ExecutionExpr, ExprType),
-    ) -> Result<(), QueryPlanError> {
-        let ((column, padded), value) = match (left.0, right.0) {
-            (column, ExecutionExpr::BpcharValue { semantics, .. })
-                if column.is_simple_reference() =>
-            {
-                ((left.1, *semantics), right.1)
-            }
-            (ExecutionExpr::BpcharValue { semantics, .. }, column)
-                if column.is_simple_reference() =>
-            {
-                ((right.1, *semantics), left.1)
-            }
-            _ => return Err(QueryPlanError::UnsupportedPredicate),
-        };
-        match semantics.bpchar_comparison(operator, column, value) {
-            Some((_, proven)) if proven == padded => Ok(()),
-            _ => Err(QueryPlanError::UnsupportedPredicate),
-        }
-    }
-
-    /// A `bpchar` membership holds only between a `character(n)` column or
-    /// output under a deterministic collation and values padded to that
-    /// type's width.
-    fn validate_bpchar_in_list(
-        (value, value_type): (&ExecutionExpr, ExprType),
-        list: &[ExecutionExpr],
-    ) -> Result<(), QueryPlanError> {
-        let column = PgBpcharSemantics::for_type(value_type)
-            .filter(|_| {
-                value.is_simple_reference()
-                    && unsafe {
-                        PgTextComparisonSemantics::for_equality_collation(
-                            value_type.collation,
-                        )
-                    }
-                    .is_some()
-            })
-            .ok_or(QueryPlanError::UnsupportedPredicate)?;
-        if list.iter().all(|item| {
-            matches!(
-                item,
-                ExecutionExpr::BpcharValue { semantics, .. } if *semantics == column
-            )
-        }) {
-            Ok(())
-        } else {
-            Err(QueryPlanError::UnsupportedPredicate)
         }
     }
 }

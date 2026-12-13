@@ -264,6 +264,35 @@ EXPLAIN (COSTS OFF)
 SELECT id FROM text_lake WHERE raw = 'ab' ORDER BY id;
 SELECT id FROM text_lake WHERE raw = 'ab' ORDER BY id;
 
+-- bpchar LIKE matches raw stored bytes without stripping trailing blanks
+-- (`bpcharlike` binds to `textlike`). Pure-prefix LIKE pushes down for both
+-- character(n) and unconstrained bpchar; a non-wildcard pattern keeps blanks.
+EXPLAIN (COSTS OFF)
+SELECT id FROM text_lake WHERE code LIKE 'ab%' ORDER BY id;
+SELECT id FROM text_lake WHERE code LIKE 'ab%' ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM text_lake WHERE code LIKE 'ab' ORDER BY id;
+SELECT id FROM text_lake WHERE code LIKE 'ab' ORDER BY id;
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM text_lake WHERE raw LIKE 'ab%' ORDER BY id;
+SELECT id FROM text_lake WHERE raw LIKE 'ab%' ORDER BY id;
+
+-- varchar columns relabel to text for LIKE and keep pure-prefix pushdown.
+CREATE TABLE varchar_lake (
+    id integer,
+    vlabel varchar(16)
+) USING iceberg;
+INSERT INTO varchar_lake VALUES (1, 'alpha'), (2, 'banana');
+INSERT INTO varchar_lake VALUES (3, 'alps'), (4, NULL);
+
+EXPLAIN (COSTS OFF)
+SELECT id, vlabel FROM varchar_lake WHERE vlabel LIKE 'al%' ORDER BY id;
+SELECT id, vlabel FROM varchar_lake WHERE vlabel LIKE 'al%' ORDER BY id;
+
+DROP TABLE varchar_lake;
+
 --
 -- Numeric, float (-0 / NaN / DoubleOnFloat), boolean, uuid, and bytea
 --

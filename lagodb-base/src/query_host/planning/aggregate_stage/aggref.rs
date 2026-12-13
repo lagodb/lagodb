@@ -41,13 +41,12 @@ impl AggregateStageBuilder<'_> {
                 return None;
             };
             let expression = unsafe { (*value).expr };
-            let value = unsafe {
-                self.expressions
-                    .lower(expression.cast(), ExpressionScope::scalar(self.root))
-            }
-            .ok()?;
-            let argument_type =
-                QueryExpressionPlanner::aggregate_argument_type(expression, &value);
+            let scope = ExpressionScope::scalar(self.root);
+            let value =
+                unsafe { self.expressions.lower(expression.cast(), scope) }.ok()?;
+            let argument_type = self
+                .expressions
+                .aggregate_argument_type(expression, &value, scope);
             let delimiter = unsafe { Self::string_agg_delimiter((*delimiter).expr) }?;
             (
                 AggregateArguments::StringAgg { value, delimiter },
@@ -58,13 +57,12 @@ impl AggregateStageBuilder<'_> {
                 return None;
             };
             let expression = unsafe { (*target).expr };
-            let value = unsafe {
-                self.expressions
-                    .lower(expression.cast(), ExpressionScope::scalar(self.root))
-            }
-            .ok()?;
-            let argument_type =
-                QueryExpressionPlanner::aggregate_argument_type(expression, &value);
+            let scope = ExpressionScope::scalar(self.root);
+            let value =
+                unsafe { self.expressions.lower(expression.cast(), scope) }.ok()?;
+            let argument_type = self
+                .expressions
+                .aggregate_argument_type(expression, &value, scope);
             (AggregateArguments::Unary(value), Some(argument_type))
         };
         let distinct = !aggregate.aggdistinct.is_null();

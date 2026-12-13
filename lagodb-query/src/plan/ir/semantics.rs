@@ -212,8 +212,8 @@ impl ScalarSemantics {
             .then(|| signature.kind())
     }
 
-    /// Resolve a `bpchar` comparison between a `character(n)` column and a
-    /// value padded to the column width at execution
+    /// Resolve a `bpchar` comparison between a proven `character(n)`
+    /// expression and a constant padded to that width at execution
     /// ([`ExecutionExpr::BpcharValue`](super::ExecutionExpr::BpcharValue)).
     /// Only `=` / `<>` under a deterministic collation reduce to byte
     /// equality over the padded values.
@@ -223,13 +223,42 @@ impl ScalarSemantics {
         column: ExprType,
         value: ExprType,
     ) -> Option<(ComparisonKind, PgBpcharSemantics)> {
-        if self != Self::Exact || value.type_oid != pg_sys::BPCHAROID {
+        if value.type_oid != pg_sys::BPCHAROID {
+            return None;
+        }
+        let semantics = PgBpcharSemantics::for_type(column)?;
+        let kind = self.bpchar_operator(operator, semantics)?;
+        Some((kind, semantics))
+    }
+
+    /// Resolve a `bpchar` `=` / `<>` comparison between two expressions whose
+    /// execution types both prove the same `character(n)` width under a
+    /// deterministic collation.
+    pub fn bpchar_equal_width_comparison(
+        self,
+        operator: PgComparisonOp,
+        left: ExprType,
+        right: ExprType,
+    ) -> Option<(ComparisonKind, PgBpcharSemantics)> {
+        let left = PgBpcharSemantics::for_type(left)?;
+        let right = PgBpcharSemantics::for_type(right)?;
+        if left != right {
+            return None;
+        }
+        let kind = self.bpchar_operator(operator, left)?;
+        Some((kind, left))
+    }
+
+    fn bpchar_operator(
+        self,
+        operator: PgComparisonOp,
+        semantics: PgBpcharSemantics,
+    ) -> Option<ComparisonKind> {
+        if self != Self::Exact {
             return None;
         }
         operator.builtin_signature()?;
-        let semantics = PgBpcharSemantics::for_type(column)?;
-        let kind = unsafe { semantics.comparison(operator.identity()) }?;
-        Some((kind, semantics))
+        unsafe { semantics.comparison(operator.identity()) }
     }
 
     pub fn comparison(

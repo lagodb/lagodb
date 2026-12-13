@@ -142,14 +142,45 @@ impl SubqueryRelation {
         range_table_index: pg_sys::Index,
         range_table_entry: *mut pg_sys::RangeTblEntry,
     ) -> Option<Self> {
+        if unsafe { (*input_rel).reloptkind } != pg_sys::RelOptKind::RELOPT_BASEREL {
+            return None;
+        }
+        unsafe {
+            Self::inspect_subquery(input_rel, range_table_index, range_table_entry)
+        }
+    }
+
+    /// A leaf subquery of a flattened UNION ALL appendrel
+    /// (`pull_up_simple_union_all`).
+    pub(super) unsafe fn inspect_append_member(
+        input_rel: *mut pg_sys::RelOptInfo,
+        range_table_index: pg_sys::Index,
+        range_table_entry: *mut pg_sys::RangeTblEntry,
+    ) -> Option<Self> {
+        if unsafe { (*input_rel).reloptkind }
+            != pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL
+        {
+            return None;
+        }
+        unsafe {
+            Self::inspect_subquery(input_rel, range_table_index, range_table_entry)
+        }
+    }
+
+    unsafe fn inspect_subquery(
+        input_rel: *mut pg_sys::RelOptInfo,
+        range_table_index: pg_sys::Index,
+        range_table_entry: *mut pg_sys::RangeTblEntry,
+    ) -> Option<Self> {
         let relation = unsafe { &*input_rel };
         let range_table_entry = unsafe { &*range_table_entry };
         // PostgreSQL pushes every restriction it can into the subquery's
         // WHERE or HAVING (`set_subquery_pathlist`); one left on the relation
         // is one it judged unsafe to evaluate below the subquery's output,
         // and the relation tree applies it above the derived relation.
-        if relation.reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
-            || unsafe { pg_sys::is_dummy_rel(input_rel) }
+        // Every non-dummy RTE_SUBQUERY has a populated `subroot` before
+        // `set_subquery_pathlist` returns (`allpaths.c`).
+        if unsafe { pg_sys::is_dummy_rel(input_rel) }
             || range_table_entry.rtekind != pg_sys::RTEKind::RTE_SUBQUERY
             || range_table_entry.inh
             || !relation.lateral_relids.is_null()

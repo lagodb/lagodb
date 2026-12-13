@@ -182,7 +182,8 @@ unsafe extern "C-unwind" fn dependency_walker(
         pg_sys::NodeTag::T_SubPlan
         | pg_sys::NodeTag::T_AlternativeSubPlan
         | pg_sys::NodeTag::T_WindowFunc
-        | pg_sys::NodeTag::T_GroupingFunc => {
+        | pg_sys::NodeTag::T_GroupingFunc
+        | pg_sys::NodeTag::T_PlaceHolderVar => {
             collector.invalid = true;
             return true;
         }
@@ -272,7 +273,8 @@ unsafe extern "C-unwind" fn rewritten_expression_walker(
         | pg_sys::NodeTag::T_SubPlan
         | pg_sys::NodeTag::T_AlternativeSubPlan
         | pg_sys::NodeTag::T_WindowFunc
-        | pg_sys::NodeTag::T_GroupingFunc => {
+        | pg_sys::NodeTag::T_GroupingFunc
+        | pg_sys::NodeTag::T_PlaceHolderVar => {
             validator.valid = false;
             true
         }

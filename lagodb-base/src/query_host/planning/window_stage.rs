@@ -277,11 +277,11 @@ impl<'a> WindowStageBuilder<'a> {
                         unsafe { pg_sys::list_nth(function.args, 0) }.cast();
                     let value =
                         unsafe { expressions.lower(expression, scope) }.ok()?;
-                    let argument_type =
-                        QueryExpressionPlanner::aggregate_argument_type(
-                            expression.cast(),
-                            &value,
-                        );
+                    let argument_type = expressions.aggregate_argument_type(
+                        expression.cast(),
+                        &value,
+                        scope,
+                    );
                     (AggregateArguments::Unary(value), Some(argument_type))
                 }
                 _ => return None,
@@ -345,8 +345,14 @@ impl<'a> WindowStageBuilder<'a> {
             ) {
                 return None;
             }
-            partition_by
-                .push(unsafe { expressions.lower(expression.cast(), scope) }.ok()?);
+            let partition_expr =
+                unsafe { expressions.lower(expression.cast(), scope) }.ok()?;
+            let execution_type =
+                expressions.execution_type(&partition_expr, scope)?;
+            if !ScalarSemantics::Exact.supports_hash_group_key(execution_type) {
+                return None;
+            }
+            partition_by.push(partition_expr);
         }
         let mut order_by = Vec::new();
         for index in 0..unsafe { pg_sys::list_length(clause.orderClause) } {

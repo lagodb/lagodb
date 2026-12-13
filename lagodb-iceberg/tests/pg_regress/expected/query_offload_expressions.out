@@ -220,6 +220,31 @@ WHERE value_text NOT LIKE 'al%';
     2
 (1 row)
 
+-- varchar -> text relabel keeps pure-prefix LIKE lowering and scan pruning.
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows
+FROM expression_basic
+WHERE value_varchar LIKE 'al%';
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(*)
+         ->  Table Scan on expression_basic
+               Access Method: iceberg
+               Filter: ((value_varchar)::text ~~ 'al%'::text)
+               Pushed Filter: ((value_varchar)::text ~~ 'al%'::text)
+(8 rows)
+
+SELECT count(*) AS rows
+FROM expression_basic
+WHERE value_varchar LIKE 'al%';
+ rows 
+------
+    2
+(1 row)
+
 -- A volatile subtree blocks pruning of the complete OR clause. Forced serial
 -- query offload still evaluates the complete expression through PostgreSQL.
 EXPLAIN (COSTS OFF)
@@ -988,6 +1013,303 @@ ORDER BY id;
 (2 rows)
 
 DROP TABLE numeric38_initplan;
+-- ============================================================================
+-- character(n) / bpchar LIKE, equal-width comparisons, width propagation, and concat.
+-- ============================================================================
+CREATE TABLE expression_bpchar (
+    id integer,
+    code character(4),
+    alt character(4),
+    wide character(8),
+    raw bpchar
+) USING iceberg;
+INSERT INTO expression_bpchar VALUES
+    (1, 'ab',   'ab  ', 'ab',   'ab'),
+    (2, 'ab  ', 'xy',   'ab  ', 'ab  '),
+    (3, '   ',  '    ', '   ',  '   '),
+    (4, 'é',    'é   ', 'é',    'é'),
+    (5, 'xy',   'xy',   'xy',   'xy'),
+    (6, NULL,   'ab',   NULL,   NULL);
+-- bpchar LIKE matches raw blank-padded bytes without stripping trailing spaces:
+-- pure-prefix LIKE lowers to starts_with with scan pruning, 'ab' matches no
+-- padded 'ab  ' row, '%b %' matches padded rows, NOT LIKE runs natively without
+-- pruning, and unconstrained bpchar needs no declared width.
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows FROM expression_bpchar WHERE code LIKE 'ab%';
+                     QUERY PLAN                     
+----------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(*)
+         ->  Table Scan on expression_bpchar
+               Access Method: iceberg
+               Filter: (code ~~ 'ab%'::text)
+               Pushed Filter: (code ~~ 'ab%'::text)
+(8 rows)
+
+SELECT count(*) AS rows FROM expression_bpchar WHERE code LIKE 'ab%';
+ rows 
+------
+    2
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) FILTER (WHERE code LIKE 'ab') AS exact_short,
+       count(*) FILTER (WHERE code LIKE '%b %') AS padded_match,
+       count(*) FILTER (WHERE code NOT LIKE 'ab%') AS not_prefix,
+       count(*) FILTER (WHERE raw LIKE 'ab%') AS raw_prefix
+FROM expression_bpchar;
+                                                                                                              QUERY PLAN                                                                                                              
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(*) FILTER (WHERE (code ~~ runtime value)), COUNT(*) FILTER (WHERE (code ~~ runtime value)), COUNT(*) FILTER (WHERE NOT ((code ~~ runtime value))), COUNT(*) FILTER (WHERE starts_with(raw, runtime value))
+         ->  Table Scan on expression_bpchar
+               Access Method: iceberg
+(6 rows)
+
+SELECT count(*) FILTER (WHERE code LIKE 'ab') AS exact_short,
+       count(*) FILTER (WHERE code LIKE '%b %') AS padded_match,
+       count(*) FILTER (WHERE code NOT LIKE 'ab%') AS not_prefix,
+       count(*) FILTER (WHERE raw LIKE 'ab%') AS raw_prefix
+FROM expression_bpchar;
+ exact_short | padded_match | not_prefix | raw_prefix 
+-------------+--------------+------------+------------
+           0 |            2 |          3 |          2
+(1 row)
+
+-- A LIKE pattern ending in the escape character stays out of offload and raises
+-- PostgreSQL's error.
+SELECT count(*) FROM expression_bpchar WHERE code LIKE 'ab\';
+ERROR:  LIKE pattern must not end with escape character
+-- Equal-width character(4) expressions compare bytewise for = and <> (handling
+-- trailing blanks, all-blank values, multibyte padding, and NULLs).
+EXPLAIN (COSTS OFF)
+SELECT count(*) FILTER (WHERE code = alt) AS eq_rows,
+       count(*) FILTER (WHERE code <> alt) AS ne_rows
+FROM expression_bpchar;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(*) FILTER (WHERE (code = alt)), COUNT(*) FILTER (WHERE (code <> alt))
+         ->  Table Scan on expression_bpchar
+               Access Method: iceberg
+(6 rows)
+
+SELECT count(*) FILTER (WHERE code = alt) AS eq_rows,
+       count(*) FILTER (WHERE code <> alt) AS ne_rows
+FROM expression_bpchar;
+ eq_rows | ne_rows 
+---------+---------
+       4 |       1
+(1 row)
+
+-- Mixed character(n) widths and unconstrained bpchar comparisons stay in PG.
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM expression_bpchar WHERE code = wide;
+             QUERY PLAN              
+-------------------------------------
+ Aggregate
+   ->  Seq Scan on expression_bpchar
+         Filter: (code = wide)
+(3 rows)
+
+SELECT count(*) FROM expression_bpchar WHERE code = wide;
+ count 
+-------
+     5
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM expression_bpchar WHERE code = raw;
+             QUERY PLAN              
+-------------------------------------
+ Aggregate
+   ->  Seq Scan on expression_bpchar
+         Filter: (code = raw)
+(3 rows)
+
+SELECT count(*) FROM expression_bpchar WHERE code = raw;
+ count 
+-------
+     5
+(1 row)
+
+-- Proven character(4) width propagates through derived Output, CASE with
+-- implicit NULL::bpchar (erased typmod -1), and COALESCE(NULL::bpchar, code)
+-- into =, IN, over-width StrictTrue/StrictFalse folding, and compound GROUP BY.
+EXPLAIN (COSTS OFF)
+SELECT CASE WHEN d.id <= 4 THEN d.maybe_code END AS bucket,
+       count(*) AS rows,
+       count(*) FILTER (WHERE d.code = 'abcdef') AS over_eq,
+       count(*) FILTER (WHERE d.code <> 'abcdef') AS over_ne,
+       count(*) FILTER (WHERE d.maybe_code = 'ab') AS case_eq,
+       count(*) FILTER (WHERE d.maybe_code IN ('ab', 'abcdef')) AS case_in
+FROM (
+    SELECT id, code, CASE WHEN id <= 4 THEN code END AS maybe_code
+    FROM expression_bpchar
+    GROUP BY id, code
+) AS d
+GROUP BY CASE WHEN d.id <= 4 THEN d.maybe_code END
+ORDER BY bucket NULLS LAST;
+                                                                                                                                                                          QUERY PLAN                                                                                                                                                                           
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: (CASE WHEN (d.id <= 4) THEN d.maybe_code ELSE NULL::bpchar END)
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Group Key: CASE WHEN (id <= runtime value) THEN CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END ELSE NULL::bpchar END
+               Aggregates: COUNT(*), COUNT(*) FILTER (WHERE (code > code)), COUNT(*) FILTER (WHERE (code = code)), COUNT(*) FILTER (WHERE (CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END = runtime value::bpchar(4))), COUNT(*) FILTER (WHERE CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END IN (runtime value::bpchar(4)))
+               ->  Projection
+                     ->  Aggregate
+                           Group Key: id, code
+                           ->  Table Scan on expression_bpchar
+                                 Access Method: iceberg
+(12 rows)
+
+SELECT CASE WHEN d.id <= 4 THEN d.maybe_code END AS bucket,
+       count(*) AS rows,
+       count(*) FILTER (WHERE d.code = 'abcdef') AS over_eq,
+       count(*) FILTER (WHERE d.code <> 'abcdef') AS over_ne,
+       count(*) FILTER (WHERE d.maybe_code = 'ab') AS case_eq,
+       count(*) FILTER (WHERE d.maybe_code IN ('ab', 'abcdef')) AS case_in
+FROM (
+    SELECT id, code, CASE WHEN id <= 4 THEN code END AS maybe_code
+    FROM expression_bpchar
+    GROUP BY id, code
+) AS d
+GROUP BY CASE WHEN d.id <= 4 THEN d.maybe_code END
+ORDER BY bucket NULLS LAST;
+ bucket | rows | over_eq | over_ne | case_eq | case_in 
+--------+------+---------+---------+---------+---------
+        |    1 |       0 |       1 |       0 |       0
+ ab     |    2 |       0 |       2 |       2 |       2
+ é      |    1 |       0 |       1 |       0 |       0
+        |    2 |       0 |       1 |       0 |       0
+(4 rows)
+
+-- Multi-branch COALESCE where the first branch is a CASE with erased typmod -1
+-- retains the common character(4) width across both runtime branches.
+EXPLAIN (COSTS OFF)
+SELECT coalesce(CASE WHEN id <= 4 THEN code END, alt) AS kept, count(*) AS rows
+FROM expression_bpchar
+GROUP BY 1
+ORDER BY kept NULLS LAST;
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: (COALESCE(CASE WHEN (id <= 4) THEN code ELSE NULL::bpchar END, alt))
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Group Key: coalesce(CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END, alt)
+               Aggregates: COUNT(*)
+               ->  Table Scan on expression_bpchar
+                     Access Method: iceberg
+(9 rows)
+
+SELECT coalesce(CASE WHEN id <= 4 THEN code END, alt) AS kept, count(*) AS rows
+FROM expression_bpchar
+GROUP BY 1
+ORDER BY kept NULLS LAST;
+ kept | rows 
+------+------
+      |    1
+ ab   |    3
+ xy   |    1
+ é    |    1
+(4 rows)
+
+-- Proven character(4) width propagates into DISTINCT aggregates, while mixed
+-- widths stay in PostgreSQL.
+EXPLAIN (COSTS OFF)
+SELECT count(DISTINCT CASE WHEN id <= 4 THEN code END) AS distinct_c4
+FROM expression_bpchar;
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(DISTINCT CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END)
+         ->  Table Scan on expression_bpchar
+               Access Method: iceberg
+(6 rows)
+
+SELECT count(DISTINCT CASE WHEN id <= 4 THEN code END) AS distinct_c4
+FROM expression_bpchar;
+ distinct_c4 
+-------------
+           3
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT count(DISTINCT CASE WHEN id <= 4 THEN code ELSE wide END) AS mixed_distinct
+FROM expression_bpchar;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Aggregate
+   ->  Sort
+         Sort Key: (CASE WHEN (id <= 4) THEN code ELSE wide END)
+         ->  Seq Scan on expression_bpchar
+(4 rows)
+
+SELECT count(DISTINCT CASE WHEN id <= 4 THEN code ELSE wide END) AS mixed_distinct
+FROM expression_bpchar;
+ mixed_distinct 
+----------------
+              4
+(1 row)
+
+-- concat() normalizes untyped unknown literals to text at planning time, skips
+-- NULLs (returning '' rather than NULL for concat(NULL)), keeps character(n)
+-- padding bytes, and evaluates natively inside GROUP BY.
+EXPLAIN (COSTS OFF)
+SELECT concat('p:', code, NULL, '!') AS tag,
+       octet_length(concat('p:', code, NULL, '!')) AS tag_bytes,
+       concat('a', 'b') AS literals_only,
+       concat(NULL) IS NULL AS null_only_is_null,
+       octet_length(concat(NULL)) AS null_only_bytes,
+       count(*) AS rows
+FROM expression_bpchar
+GROUP BY 1, 2, 3, 4, 5
+ORDER BY tag;
+                                                                                                                               QUERY PLAN                                                                                                                                
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: (concat('p:', code, NULL::unknown, '!'))
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Group Key: concat(runtime value, code, runtime value, runtime value), octet_length(concat(runtime value, code, runtime value, runtime value)), concat(runtime value, runtime value), (concat(runtime value) IS NULL), octet_length(concat(runtime value))
+               Aggregates: COUNT(*)
+               ->  Table Scan on expression_bpchar
+                     Access Method: iceberg
+(9 rows)
+
+SELECT concat('p:', code, NULL, '!') AS tag,
+       octet_length(concat('p:', code, NULL, '!')) AS tag_bytes,
+       concat('a', 'b') AS literals_only,
+       concat(NULL) IS NULL AS null_only_is_null,
+       octet_length(concat(NULL)) AS null_only_bytes,
+       count(*) AS rows
+FROM expression_bpchar
+GROUP BY 1, 2, 3, 4, 5
+ORDER BY tag;
+   tag   | tag_bytes | literals_only | null_only_is_null | null_only_bytes | rows 
+---------+-----------+---------------+-------------------+-----------------+------
+ p:    ! |         7 | ab            | f                 |               0 |    1
+ p:!     |         3 | ab            | f                 |               0 |    1
+ p:ab  ! |         7 | ab            | f                 |               0 |    2
+ p:xy  ! |         7 | ab            | f                 |               0 |    1
+ p:é   ! |         8 | ab            | f                 |               0 |    1
+(5 rows)
+
+DROP TABLE expression_bpchar;
 RESET lagodb.query_batch_rows;
 RESET lagodb.query_offload_mode;
 RESET lagodb.customscan_mode;

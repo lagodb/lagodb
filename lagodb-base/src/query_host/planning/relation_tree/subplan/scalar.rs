@@ -246,11 +246,15 @@ impl RelationTreePlanner {
                     unsafe { stage.add_group(correlation.inner, opno, hashable) }?
                 }
             };
-            let value_type = stage.group(output)?.result_type();
+            let group = stage.group(output)?;
             keys.push(
                 JoinKey::try_new(
                     correlation.outer,
-                    RelationValueRef::Output { output, value_type },
+                    RelationValueRef::Output {
+                        output,
+                        value_type: group.result_type(),
+                        execution_type: group.execution_type(),
+                    },
                     correlation.comparison,
                 )
                 .ok()?,
@@ -259,7 +263,9 @@ impl RelationTreePlanner {
         let references = unsafe {
             pg_sys::pull_var_clause(
                 target.cast(),
-                pg_sys::PVC_INCLUDE_AGGREGATES as c_int,
+                (pg_sys::PVC_INCLUDE_AGGREGATES
+                    | pg_sys::PVC_INCLUDE_WINDOWFUNCS
+                    | pg_sys::PVC_INCLUDE_PLACEHOLDERS) as c_int,
             )
         };
         for index in 0..unsafe { pg_sys::list_length(references) } {

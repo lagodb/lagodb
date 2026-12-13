@@ -137,8 +137,10 @@ impl ExpressionNormalizer<'_> {
         pattern: PgExprRef<'_>,
         bindings: &mut Vec<RuntimeValueExpr>,
     ) -> Option<PredicateExpr> {
-        if op.opfuncid != pg_sys::Oid::from(pg_sys::F_TEXTLIKE)
-            || op.opresulttype != pg_sys::BOOLOID
+        if !matches!(
+            u32::from(op.opfuncid),
+            pg_sys::F_TEXTLIKE | pg_sys::F_BPCHARLIKE
+        ) || op.opresulttype != pg_sys::BOOLOID
             || op.opcollid != pg_sys::Oid::INVALID
         {
             return None;

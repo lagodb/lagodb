@@ -35,7 +35,10 @@ impl QueryExpressionPlanner {
             PgPredicateLeafRef::Comparison { op, left, right } => {
                 if matches!(
                     u32::from(op.opfuncid),
-                    pg_sys::F_TEXTLIKE | pg_sys::F_TEXTNLIKE
+                    pg_sys::F_TEXTLIKE
+                        | pg_sys::F_TEXTNLIKE
+                        | pg_sys::F_BPCHARLIKE
+                        | pg_sys::F_BPCHARNLIKE
                 ) {
                     return unsafe { self.lower_like(op, left, right, scope) };
                 }
@@ -286,7 +289,10 @@ impl QueryExpressionPlanner {
         let pattern = pattern.without_relabels();
         let constant = PgConst::try_from_expr(pattern)
             .ok_or(ExpressionDecline::UnsupportedSemantics)?;
-        let negated = u32::from(op.opfuncid) == pg_sys::F_TEXTNLIKE;
+        let negated = matches!(
+            u32::from(op.opfuncid),
+            pg_sys::F_TEXTNLIKE | pg_sys::F_BPCHARNLIKE
+        );
         let prefix = if negated {
             None
         } else {

@@ -34,7 +34,8 @@ use std::ptr;
 use pgrx::pg_sys;
 
 use super::{RelationNode, RelationTreePlanner};
-use crate::query_host::planning::candidate::SubqueryRelation;
+use crate::query_host::planning::candidate::{DerivedQueryKind, SubqueryRelation};
+use crate::query_host::planning::expression::QueryExpressionPlanner;
 
 /// When a derived relation has an exit projection.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,7 +84,51 @@ impl RelationTreePlanner {
         subquery: SubqueryRelation,
         allow_mark: bool,
     ) -> Option<RelationNode> {
-        let targets = unsafe { Self::read_targets(subquery) }?;
+        let attnos = unsafe { Self::restricted_read_columns(subquery.input_rel) }?;
+        unsafe {
+            self.import_upper_subquery_columns(root, subquery, &attnos, allow_mark)
+        }
+    }
+
+    /// Import `subquery` of `root`'s scope (query or set operation) exposing
+    /// the columns listed in `attnos`, and bind those outputs to
+    /// `subquery.range_table_index` in `root`.
+    pub(super) unsafe fn import_subquery_columns(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        subquery: SubqueryRelation,
+        attnos: &[pg_sys::AttrNumber],
+        allow_mark: bool,
+    ) -> Option<RelationNode> {
+        match subquery.kind {
+            DerivedQueryKind::Query => unsafe {
+                self.import_upper_subquery_columns(root, subquery, attnos, allow_mark)
+            },
+            DerivedQueryKind::SetOperation => {
+                let rows = unsafe {
+                    self.build_set_operation_level(
+                        subquery.subroot,
+                        DerivedEstimate::of_subquery(subquery.input_rel),
+                    )
+                }?;
+                self.import_derived_rows_attnos(
+                    root,
+                    subquery.range_table_index,
+                    attnos,
+                    rows,
+                )
+            }
+        }
+    }
+
+    unsafe fn import_upper_subquery_columns(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        subquery: SubqueryRelation,
+        attnos: &[pg_sys::AttrNumber],
+        allow_mark: bool,
+    ) -> Option<RelationNode> {
+        let targets = unsafe { Self::subquery_targets(subquery, attnos) }?;
         let estimate = unsafe { DerivedEstimate::of_subquery(subquery.input_rel) };
         let (input, outputs) = unsafe {
             self.build_upper_relation(
@@ -106,15 +151,15 @@ impl RelationTreePlanner {
         })
     }
 
-    /// The target each subquery column the outer query reads stands for, by
-    /// attno.
-    unsafe fn read_targets(
+    /// The target each subquery column in `attnos` stands for, by attno.
+    unsafe fn subquery_targets(
         subquery: SubqueryRelation,
+        attnos: &[pg_sys::AttrNumber],
     ) -> Option<Vec<(pg_sys::AttrNumber, *mut pg_sys::Expr)>> {
         let target_list = unsafe { (*(*subquery.subroot).parse).targetList };
-        unsafe { Self::restricted_read_columns(subquery.input_rel) }?
-            .into_iter()
-            .map(|attno| {
+        attnos
+            .iter()
+            .map(|&attno| {
                 let target = unsafe { pg_sys::get_tle_by_resno(target_list, attno) };
                 (!target.is_null()).then(|| (attno, unsafe { (*target).expr }))
             })
@@ -130,7 +175,39 @@ impl RelationTreePlanner {
     pub(super) unsafe fn restricted_read_columns(
         relation: *mut pg_sys::RelOptInfo,
     ) -> Option<Vec<pg_sys::AttrNumber>> {
-        let mut columns = unsafe { Self::read_columns(relation) }?
+        let read = unsafe { Self::read_columns(relation) }?;
+        unsafe { Self::restricted_columns_from(relation, read) }
+    }
+
+    /// The attnos of `relation` (`expected_varno`) referenced by `expressions`
+    /// (for example an appendrel member's `translated_vars`) and by any
+    /// restrictions left on `relation`. Rejects any Var belonging to another
+    /// relation, whole-row Vars, or complex PlaceHolderVars.
+    pub(super) unsafe fn restricted_columns_for_expressions(
+        relation: *mut pg_sys::RelOptInfo,
+        expressions: impl IntoIterator<Item = *mut pg_sys::Expr>,
+        expected_varno: pg_sys::Index,
+    ) -> Option<Vec<pg_sys::AttrNumber>> {
+        let mut columns = Vec::new();
+        let mut seen: *mut pg_sys::Bitmapset = ptr::null_mut();
+        for expression in expressions {
+            unsafe {
+                Self::append_direct_columns_from_node(
+                    expression.cast(),
+                    Some(expected_varno),
+                    &mut seen,
+                    &mut columns,
+                )
+            }?;
+        }
+        unsafe { Self::restricted_columns_from(relation, columns) }
+    }
+
+    unsafe fn restricted_columns_from(
+        relation: *mut pg_sys::RelOptInfo,
+        read: Vec<*mut pg_sys::Var>,
+    ) -> Option<Vec<pg_sys::AttrNumber>> {
+        let mut columns = read
             .into_iter()
             .map(|column| unsafe { (*column).varattno })
             .collect::<Vec<_>>();
@@ -181,38 +258,60 @@ impl RelationTreePlanner {
     /// the level computes over them, such as `t.n * 2`, stands in their
     /// place. A restriction left on the relation may read others
     /// ([`Self::restricted_read_columns`]).
+    ///
+    /// A scan/join-level no-op `PlaceHolderVar` wrapping a direct column `Var`
+    /// (created by `pull_up_simple_subquery` when the enclosing query uses
+    /// grouping sets) is unwrapped via [`QueryExpressionPlanner::direct_column_var`];
+    /// any complex `PlaceHolderVar` or whole-row `Var` declines.
     pub(super) unsafe fn read_columns(
         relation: *mut pg_sys::RelOptInfo,
     ) -> Option<Vec<*mut pg_sys::Var>> {
+        let mut columns = Vec::new();
+        let mut seen: *mut pg_sys::Bitmapset = ptr::null_mut();
+        unsafe {
+            Self::append_direct_columns_from_node(
+                (*(*relation).reltarget).exprs.cast(),
+                None,
+                &mut seen,
+                &mut columns,
+            )
+        }?;
+        Some(columns)
+    }
+
+    unsafe fn append_direct_columns_from_node(
+        node: *mut pg_sys::Node,
+        expected_varno: Option<pg_sys::Index>,
+        seen: &mut *mut pg_sys::Bitmapset,
+        columns: &mut Vec<*mut pg_sys::Var>,
+    ) -> Option<()> {
         let read = unsafe {
             pg_sys::pull_var_clause(
-                (*(*relation).reltarget).exprs.cast(),
+                node,
                 (pg_sys::PVC_INCLUDE_AGGREGATES
                     | pg_sys::PVC_INCLUDE_WINDOWFUNCS
                     | pg_sys::PVC_INCLUDE_PLACEHOLDERS) as c_int,
             )
         };
         let count = unsafe { pg_sys::list_length(read) };
-        let mut columns = Vec::with_capacity(count as usize);
-        let mut seen: *mut pg_sys::Bitmapset = ptr::null_mut();
         for index in 0..count {
-            let expression =
+            let leaf =
                 unsafe { pg_sys::list_nth(read, index) }.cast::<pg_sys::Expr>();
-            // A PlaceHolderVar or a whole-row Var reads no single output.
-            if unsafe { (*expression).type_ } != pg_sys::NodeTag::T_Var {
+            // A complex/nullable PlaceHolderVar or whole-row Var reads no
+            // single output.
+            let column = unsafe { QueryExpressionPlanner::direct_column_var(leaf) }?;
+            if let Some(varno) = expected_varno
+                && unsafe { (*column).varno } as pg_sys::Index != varno
+            {
                 return None;
             }
-            let column = expression.cast::<pg_sys::Var>();
             let attno = unsafe { (*column).varattno };
-            if attno <= 0 {
-                return None;
-            }
-            if unsafe { pg_sys::bms_is_member(i32::from(attno), seen) } {
+            if unsafe { pg_sys::bms_is_member(i32::from(attno), *seen) } {
                 continue;
             }
-            seen = unsafe { pg_sys::bms_add_member(seen, i32::from(attno)) };
+            *seen = unsafe { pg_sys::bms_add_member(*seen, i32::from(attno)) };
             columns.push(column);
         }
-        Some(columns)
+        Some(())
     }
 }

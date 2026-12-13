@@ -112,24 +112,87 @@ pub enum NullSensitiveAntiMode {
     NullOrNotIn,
 }
 
-/// A value one join input emits: a storage column, or a grouping output of
-/// an aggregate input. An output carries its value type, which only the
-/// aggregate node's facts otherwise hold.
+/// A value one join input emits: a storage column, or a grouping/derived output
+/// of an input node. An output carries both its PostgreSQL value type and its
+/// engine execution type (which may refine an unconstrained `bpchar` output to
+/// a proven `character(n)` width), both validated against the input's facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelationValueRef {
     Column(ColumnRef),
     Output {
         output: OutputId,
         value_type: ExprType,
+        execution_type: ExprType,
     },
 }
 
 impl RelationValueRef {
+    /// Resolve an output `RelationValueRef` read as `read_type` from a
+    /// producer emitting `(producer_value, producer_execution)`: either an
+    /// exact value-type match, or PostgreSQL's byte-preserving
+    /// `varchar`/`text` -> unconstrained `text` relabel used by `texteq`.
+    /// `BPCHAR` and `NUMERIC` never gain width or scale by relabeling.
+    pub fn for_output(
+        output: OutputId,
+        producer_value: ExprType,
+        producer_execution: ExprType,
+        read_type: ExprType,
+    ) -> Option<Self> {
+        if producer_value == read_type {
+            return Some(Self::Output {
+                output,
+                value_type: producer_value,
+                execution_type: producer_execution,
+            });
+        }
+        if producer_value == producer_execution
+            && matches!(
+                producer_value.type_oid,
+                pg_sys::VARCHAROID | pg_sys::TEXTOID
+            )
+            && read_type.type_oid == pg_sys::TEXTOID
+            && read_type.typmod == -1
+        {
+            return Some(Self::Output {
+                output,
+                value_type: read_type,
+                execution_type: read_type,
+            });
+        }
+        None
+    }
+
     #[inline]
     pub const fn value_type(self) -> ExprType {
         match self {
             Self::Column(column) => column.value_type,
             Self::Output { value_type, .. } => value_type,
+        }
+    }
+
+    #[inline]
+    pub const fn execution_type(self) -> ExprType {
+        match self {
+            Self::Column(column) => column.value_type,
+            Self::Output { execution_type, .. } => execution_type,
+        }
+    }
+
+    fn has_valid_execution_type(self) -> bool {
+        match self {
+            Self::Column(_) => true,
+            Self::Output {
+                value_type,
+                execution_type,
+                ..
+            } => {
+                value_type == execution_type
+                    || (value_type.type_oid == pg_sys::BPCHAROID
+                        && value_type.typmod == -1
+                        && execution_type.type_oid == pg_sys::BPCHAROID
+                        && execution_type.collation == value_type.collation
+                        && PgBpcharSemantics::for_type(execution_type).is_some())
+            }
         }
     }
 
@@ -189,20 +252,24 @@ impl JoinKey {
     }
 
     pub(crate) fn validate_semantics(self) -> Result<ExprType, QueryPlanError> {
-        let left = self.left.value_type();
-        let right = self.right.value_type();
-        // Keep the complete type contract, including NUMERIC typmod. Decimal
-        // coefficients use each column's declared scale, so comparing
-        // differently scaled coefficients without coercion is not PostgreSQL
-        // numeric equality. Decline that shape until key coercion owns a common
-        // representation.
+        if !self.left.has_valid_execution_type()
+            || !self.right.has_valid_execution_type()
+        {
+            return Err(QueryPlanError::UnsupportedJoinKey);
+        }
+        let left = self.left.execution_type();
+        let right = self.right.execution_type();
+        // Keep the complete execution type contract, including NUMERIC typmod
+        // and proven character(n) width. Decimal coefficients use each column's
+        // declared scale, so comparing differently scaled coefficients without
+        // coercion is not PostgreSQL numeric equality.
         if left != right
             || !Self::supports_type(left)
             || !Self::supports_operator_semantics(left, self.operator)
             || PgComparisonSignature::for_operator(self.operator.opno)
                 .filter(|signature| {
-                    signature.left_type() == left.type_oid
-                        && signature.right_type() == right.type_oid
+                    signature.left_type() == self.left.value_type().type_oid
+                        && signature.right_type() == self.right.value_type().type_oid
                 })
                 .map(PgComparisonSignature::kind)
                 != Some(PgComparisonKind::Equal)

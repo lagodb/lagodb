@@ -89,6 +89,16 @@ SELECT count(*) AS rows
 FROM expression_basic
 WHERE value_text NOT LIKE 'al%';
 
+-- varchar -> text relabel keeps pure-prefix LIKE lowering and scan pruning.
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows
+FROM expression_basic
+WHERE value_varchar LIKE 'al%';
+
+SELECT count(*) AS rows
+FROM expression_basic
+WHERE value_varchar LIKE 'al%';
+
 -- A volatile subtree blocks pruning of the complete OR clause. Forced serial
 -- query offload still evaluates the complete expression through PostgreSQL.
 EXPLAIN (COSTS OFF)
@@ -561,6 +571,158 @@ WHERE amount < (SELECT max(value) FROM (VALUES (1e38)) AS input(value))
 GROUP BY id
 ORDER BY id;
 DROP TABLE numeric38_initplan;
+
+-- ============================================================================
+-- character(n) / bpchar LIKE, equal-width comparisons, width propagation, and concat.
+-- ============================================================================
+
+CREATE TABLE expression_bpchar (
+    id integer,
+    code character(4),
+    alt character(4),
+    wide character(8),
+    raw bpchar
+) USING iceberg;
+
+INSERT INTO expression_bpchar VALUES
+    (1, 'ab',   'ab  ', 'ab',   'ab'),
+    (2, 'ab  ', 'xy',   'ab  ', 'ab  '),
+    (3, '   ',  '    ', '   ',  '   '),
+    (4, 'é',    'é   ', 'é',    'é'),
+    (5, 'xy',   'xy',   'xy',   'xy'),
+    (6, NULL,   'ab',   NULL,   NULL);
+
+-- bpchar LIKE matches raw blank-padded bytes without stripping trailing spaces:
+-- pure-prefix LIKE lowers to starts_with with scan pruning, 'ab' matches no
+-- padded 'ab  ' row, '%b %' matches padded rows, NOT LIKE runs natively without
+-- pruning, and unconstrained bpchar needs no declared width.
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows FROM expression_bpchar WHERE code LIKE 'ab%';
+SELECT count(*) AS rows FROM expression_bpchar WHERE code LIKE 'ab%';
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) FILTER (WHERE code LIKE 'ab') AS exact_short,
+       count(*) FILTER (WHERE code LIKE '%b %') AS padded_match,
+       count(*) FILTER (WHERE code NOT LIKE 'ab%') AS not_prefix,
+       count(*) FILTER (WHERE raw LIKE 'ab%') AS raw_prefix
+FROM expression_bpchar;
+
+SELECT count(*) FILTER (WHERE code LIKE 'ab') AS exact_short,
+       count(*) FILTER (WHERE code LIKE '%b %') AS padded_match,
+       count(*) FILTER (WHERE code NOT LIKE 'ab%') AS not_prefix,
+       count(*) FILTER (WHERE raw LIKE 'ab%') AS raw_prefix
+FROM expression_bpchar;
+
+-- A LIKE pattern ending in the escape character stays out of offload and raises
+-- PostgreSQL's error.
+SELECT count(*) FROM expression_bpchar WHERE code LIKE 'ab\';
+
+-- Equal-width character(4) expressions compare bytewise for = and <> (handling
+-- trailing blanks, all-blank values, multibyte padding, and NULLs).
+EXPLAIN (COSTS OFF)
+SELECT count(*) FILTER (WHERE code = alt) AS eq_rows,
+       count(*) FILTER (WHERE code <> alt) AS ne_rows
+FROM expression_bpchar;
+
+SELECT count(*) FILTER (WHERE code = alt) AS eq_rows,
+       count(*) FILTER (WHERE code <> alt) AS ne_rows
+FROM expression_bpchar;
+
+-- Mixed character(n) widths and unconstrained bpchar comparisons stay in PG.
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM expression_bpchar WHERE code = wide;
+SELECT count(*) FROM expression_bpchar WHERE code = wide;
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM expression_bpchar WHERE code = raw;
+SELECT count(*) FROM expression_bpchar WHERE code = raw;
+
+-- Proven character(4) width propagates through derived Output, CASE with
+-- implicit NULL::bpchar (erased typmod -1), and COALESCE(NULL::bpchar, code)
+-- into =, IN, over-width StrictTrue/StrictFalse folding, and compound GROUP BY.
+EXPLAIN (COSTS OFF)
+SELECT CASE WHEN d.id <= 4 THEN d.maybe_code END AS bucket,
+       count(*) AS rows,
+       count(*) FILTER (WHERE d.code = 'abcdef') AS over_eq,
+       count(*) FILTER (WHERE d.code <> 'abcdef') AS over_ne,
+       count(*) FILTER (WHERE d.maybe_code = 'ab') AS case_eq,
+       count(*) FILTER (WHERE d.maybe_code IN ('ab', 'abcdef')) AS case_in
+FROM (
+    SELECT id, code, CASE WHEN id <= 4 THEN code END AS maybe_code
+    FROM expression_bpchar
+    GROUP BY id, code
+) AS d
+GROUP BY CASE WHEN d.id <= 4 THEN d.maybe_code END
+ORDER BY bucket NULLS LAST;
+
+SELECT CASE WHEN d.id <= 4 THEN d.maybe_code END AS bucket,
+       count(*) AS rows,
+       count(*) FILTER (WHERE d.code = 'abcdef') AS over_eq,
+       count(*) FILTER (WHERE d.code <> 'abcdef') AS over_ne,
+       count(*) FILTER (WHERE d.maybe_code = 'ab') AS case_eq,
+       count(*) FILTER (WHERE d.maybe_code IN ('ab', 'abcdef')) AS case_in
+FROM (
+    SELECT id, code, CASE WHEN id <= 4 THEN code END AS maybe_code
+    FROM expression_bpchar
+    GROUP BY id, code
+) AS d
+GROUP BY CASE WHEN d.id <= 4 THEN d.maybe_code END
+ORDER BY bucket NULLS LAST;
+
+-- Multi-branch COALESCE where the first branch is a CASE with erased typmod -1
+-- retains the common character(4) width across both runtime branches.
+EXPLAIN (COSTS OFF)
+SELECT coalesce(CASE WHEN id <= 4 THEN code END, alt) AS kept, count(*) AS rows
+FROM expression_bpchar
+GROUP BY 1
+ORDER BY kept NULLS LAST;
+
+SELECT coalesce(CASE WHEN id <= 4 THEN code END, alt) AS kept, count(*) AS rows
+FROM expression_bpchar
+GROUP BY 1
+ORDER BY kept NULLS LAST;
+
+-- Proven character(4) width propagates into DISTINCT aggregates, while mixed
+-- widths stay in PostgreSQL.
+EXPLAIN (COSTS OFF)
+SELECT count(DISTINCT CASE WHEN id <= 4 THEN code END) AS distinct_c4
+FROM expression_bpchar;
+
+SELECT count(DISTINCT CASE WHEN id <= 4 THEN code END) AS distinct_c4
+FROM expression_bpchar;
+
+EXPLAIN (COSTS OFF)
+SELECT count(DISTINCT CASE WHEN id <= 4 THEN code ELSE wide END) AS mixed_distinct
+FROM expression_bpchar;
+
+SELECT count(DISTINCT CASE WHEN id <= 4 THEN code ELSE wide END) AS mixed_distinct
+FROM expression_bpchar;
+
+-- concat() normalizes untyped unknown literals to text at planning time, skips
+-- NULLs (returning '' rather than NULL for concat(NULL)), keeps character(n)
+-- padding bytes, and evaluates natively inside GROUP BY.
+EXPLAIN (COSTS OFF)
+SELECT concat('p:', code, NULL, '!') AS tag,
+       octet_length(concat('p:', code, NULL, '!')) AS tag_bytes,
+       concat('a', 'b') AS literals_only,
+       concat(NULL) IS NULL AS null_only_is_null,
+       octet_length(concat(NULL)) AS null_only_bytes,
+       count(*) AS rows
+FROM expression_bpchar
+GROUP BY 1, 2, 3, 4, 5
+ORDER BY tag;
+
+SELECT concat('p:', code, NULL, '!') AS tag,
+       octet_length(concat('p:', code, NULL, '!')) AS tag_bytes,
+       concat('a', 'b') AS literals_only,
+       concat(NULL) IS NULL AS null_only_is_null,
+       octet_length(concat(NULL)) AS null_only_bytes,
+       count(*) AS rows
+FROM expression_bpchar
+GROUP BY 1, 2, 3, 4, 5
+ORDER BY tag;
+
+DROP TABLE expression_bpchar;
 
 RESET lagodb.query_batch_rows;
 RESET lagodb.query_offload_mode;

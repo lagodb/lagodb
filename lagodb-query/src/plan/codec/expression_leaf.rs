@@ -51,9 +51,14 @@ impl ExecutionLeafCodec {
     ) {
         match value {
             RelationValueRef::Column(column) => Self::encode_column(column, writer),
-            RelationValueRef::Output { output, value_type } => {
+            RelationValueRef::Output {
+                output,
+                value_type,
+                execution_type,
+            } => {
                 Self::encode_output(output, writer);
                 value_type.encode_plan_data(writer);
+                execution_type.encode_plan_data(writer);
             }
         }
     }
@@ -68,6 +73,7 @@ impl ExecutionLeafCodec {
             OUTPUT => Ok(RelationValueRef::Output {
                 output: OutputId::from_index(reader.read_count()?),
                 value_type: ExprType::decode_plan_data(reader, ())?,
+                execution_type: ExprType::decode_plan_data(reader, ())?,
             }),
             tag => Err(ExpressionCodecError::UnknownScalar(tag).into()),
         }

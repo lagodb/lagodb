@@ -8,7 +8,7 @@ use lagodb_core::expr::{
     RuntimeValueSpec,
 };
 use lagodb_core::query_contract::{OutputId, ScanId};
-use lagodb_query::plan::{ExecutionExpr, FixedDecimalType};
+use lagodb_query::plan::{BpcharWidth, ExecutionExpr, FixedDecimalType};
 use pgrx::pg_sys;
 
 use super::{
@@ -79,6 +79,12 @@ pub(in crate::query_host::planning) trait OutputCatalog {
     /// ([`NumericRepr`](lagodb_query::plan::NumericRepr)). `None` leaves such
     /// an output without one, and its comparisons decline.
     fn output_execution_type(&self, output: OutputId) -> Option<ExprType>;
+
+    /// The proven `bpchar` width of an output this catalog defines.
+    fn output_bpchar_width(&self, output: OutputId) -> Option<BpcharWidth> {
+        self.output_execution_type(output)
+            .map(BpcharWidth::for_type)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -334,18 +340,24 @@ impl QueryExpressionPlanner {
     }
 
     /// The type an aggregate call carries for its primary argument
-    /// `expression`, lowered to `value`: PostgreSQL's, a NUMERIC one's fixed
-    /// decimal type where the value has one, as plan validation proves it.
+    /// `expression`, lowered to `value` in `scope`: PostgreSQL's, refined to
+    /// a fixed decimal type for NUMERIC or proven `character(n)` width for
+    /// BPCHAR, as plan validation proves it.
     pub(in crate::query_host::planning) fn aggregate_argument_type(
+        &self,
         expression: *mut pg_sys::Expr,
         value: &ExecutionExpr,
+        scope: ExpressionScope<'_>,
     ) -> ExprType {
         let value_type = Self::expr_type(expression);
-        if value_type.type_oid != pg_sys::NUMERICOID {
-            return value_type;
+        match value_type.type_oid {
+            pg_sys::NUMERICOID => value
+                .decimal_type()
+                .map_or(value_type, FixedDecimalType::value_type),
+            pg_sys::BPCHAROID => {
+                self.bpchar_width(value, scope).execution_type(value_type)
+            }
+            _ => value_type,
         }
-        value
-            .decimal_type()
-            .map_or(value_type, FixedDecimalType::value_type)
     }
 }

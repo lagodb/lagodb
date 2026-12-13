@@ -7,15 +7,17 @@ use std::ptr;
 
 use lagodb_core::expr::ExprType;
 use lagodb_core::query_contract::{OutputId, ScanId};
-use lagodb_query::plan::{ExecutionExpr, FixedDecimalType};
+use lagodb_query::plan::{BpcharWidth, ExecutionExpr, FixedDecimalType};
 use pgrx::pg_sys;
 
-/// An aggregate output and the engine expression reading it: the output
-/// typed by its fixed decimal type when it has one.
+/// An aggregate or derived output and the engine expression reading it: the
+/// output typed by its fixed decimal type when it has one, plus whether a
+/// `bpchar` output is provably NULL-only.
 pub(in crate::query_host::planning) struct OutputValue {
     output: OutputId,
     value_type: ExprType,
     execution_type: ExprType,
+    bpchar_null_only: bool,
     value: ExecutionExpr,
 }
 
@@ -24,6 +26,38 @@ impl OutputValue {
         output: OutputId,
         value_type: ExprType,
         execution_type: ExprType,
+    ) -> Self {
+        Self::with_null_only(output, value_type, execution_type, false)
+    }
+
+    pub(in crate::query_host::planning) fn with_bpchar_width(
+        output: OutputId,
+        value_type: ExprType,
+        width: BpcharWidth,
+    ) -> Self {
+        Self::with_null_only(
+            output,
+            value_type,
+            width.execution_type(value_type),
+            value_type.type_oid == pg_sys::BPCHAROID && width.is_null_only(),
+        )
+    }
+
+    /// Rebind this column's type and width metadata to a new `OutputId`.
+    pub(in crate::query_host::planning) fn rebound(&self, output: OutputId) -> Self {
+        Self::with_null_only(
+            output,
+            self.value_type,
+            self.execution_type,
+            self.bpchar_null_only,
+        )
+    }
+
+    fn with_null_only(
+        output: OutputId,
+        value_type: ExprType,
+        execution_type: ExprType,
+        bpchar_null_only: bool,
     ) -> Self {
         let value = match FixedDecimalType::for_type(execution_type) {
             Some(decimal_type) => ExecutionExpr::DecimalOutput {
@@ -36,6 +70,7 @@ impl OutputValue {
             output,
             value_type,
             execution_type,
+            bpchar_null_only,
             value,
         }
     }
@@ -54,6 +89,17 @@ impl OutputValue {
     #[inline]
     pub(in crate::query_host::planning) const fn execution_type(&self) -> ExprType {
         self.execution_type
+    }
+
+    #[inline]
+    pub(in crate::query_host::planning) fn bpchar_width(&self) -> BpcharWidth {
+        if self.value_type.type_oid != pg_sys::BPCHAROID {
+            BpcharWidth::Unknown
+        } else if self.bpchar_null_only {
+            BpcharWidth::NullOnly
+        } else {
+            BpcharWidth::for_type(self.execution_type)
+        }
     }
 
     #[inline]
@@ -263,6 +309,15 @@ impl ExpressionSourceCatalog {
     pub(super) fn output_execution_type(&self, output: OutputId) -> Option<ExprType> {
         self.binding(output)
             .map(|binding| binding.value.execution_type())
+    }
+
+    /// The proven `bpchar` width of a subquery column's output.
+    pub(super) fn output_bpchar_width(
+        &self,
+        output: OutputId,
+    ) -> Option<BpcharWidth> {
+        self.binding(output)
+            .map(|binding| binding.value.bpchar_width())
     }
 
     /// The planner scope whose subquery column reads `output`.

@@ -5,7 +5,7 @@ use std::ops::Not;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
-use datafusion::common::{Column, DataFusionError, TableReference};
+use datafusion::common::{Column, DataFusionError, ScalarValue, TableReference};
 use datafusion::functions::math::expr_fn::isnan;
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::expr::{Case, InList, Placeholder};
@@ -109,6 +109,10 @@ impl<'a> DataFusionExpressionCompiler<'a> {
                     .expect("validated runtime value has a physical representation");
                     Ok(Self::typed_value(*value, representation.data_type()))
                 }
+            },
+            ExecutionExpr::Null(value_type) => match value_type.type_oid {
+                pg_sys::BPCHAROID => Ok(Expr::Literal(ScalarValue::Utf8(None), None)),
+                oid => Err(DataFusionPlanError::UnsupportedRuntimeType { oid }),
             },
             ExecutionExpr::DecimalValue {
                 value,

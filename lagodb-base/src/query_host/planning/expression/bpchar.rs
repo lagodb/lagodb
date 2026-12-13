@@ -1,5 +1,5 @@
-//! Exact `character(n)` equality and membership against constants padded to
-//! the column width.
+//! Exact `character(n)` equality and membership over canonical blank-padded
+//! bytes: equal-width expressions and constants padded to the proven width.
 
 use lagodb_core::expr::pg::{PgConst, PgExprRef, PgScalarArrayOpExpr};
 use lagodb_core::expr::{
@@ -18,13 +18,12 @@ impl QueryExpressionPlanner {
     /// Lower a built-in `bpchar` comparison, or return `None` for any other
     /// operator family.
     ///
-    /// Only a `character(n)` column or relation output compared by `=` /
-    /// `<>` with a direct constant is admitted: a value of a type with a
-    /// width is padded to it (as join and group keys rely on), and execution
-    /// pads the constant identically
-    /// ([`ExecutionExpr::BpcharValue`]). No stored value equals a constant
-    /// with more characters than the width, so that comparison folds to
-    /// FALSE (`=`) or TRUE (`<>`) for every non-NULL value.
+    /// Admits `=` / `<>` under a deterministic collation between:
+    /// - a proven `character(n)` expression and a direct constant padded to
+    ///   that width ([`ExecutionExpr::BpcharValue`]); constants wider than `n`
+    ///   fold to `StrictFalse` (`=`) or `StrictTrue` (`<>`) for simple column
+    ///   or output references (preserving single evaluation);
+    /// - two non-constant expressions proven to share one `character(n)` width.
     pub(super) unsafe fn lower_bpchar_comparison(
         &mut self,
         operator: PgComparisonOp,
@@ -53,23 +52,62 @@ impl QueryExpressionPlanner {
     ) -> ExpressionPlanResult<ExecutionExpr> {
         let left_constant = PgConst::try_from_expr(left.without_relabels());
         let right_constant = PgConst::try_from_expr(right.without_relabels());
-        let (column, value, constant, value_on_left) =
-            match (left_constant, right_constant) {
-                (None, Some(constant)) => (left, right, constant, false),
-                (Some(constant), None) => (right, left, constant, true),
-                _ => return Err(ExpressionDecline::UnsupportedSemantics),
-            };
+        match (left_constant, right_constant) {
+            (None, Some(constant)) => unsafe {
+                self.lower_bpchar_const_comparison(
+                    operator,
+                    (left, right),
+                    constant,
+                    false,
+                    scope,
+                    domain,
+                )
+            },
+            (Some(constant), None) => unsafe {
+                self.lower_bpchar_const_comparison(
+                    operator,
+                    (right, left),
+                    constant,
+                    true,
+                    scope,
+                    domain,
+                )
+            },
+            (None, None) => unsafe {
+                self.lower_bpchar_expression_comparison(
+                    operator, left, right, scope, domain,
+                )
+            },
+            (Some(_), Some(_)) => Err(ExpressionDecline::UnsupportedSemantics),
+        }
+    }
+
+    unsafe fn lower_bpchar_const_comparison(
+        &mut self,
+        operator: PgComparisonOp,
+        (column, value): (PgExprRef<'_>, PgExprRef<'_>),
+        constant: PgConst<'_>,
+        value_on_left: bool,
+        scope: ExpressionScope<'_>,
+        domain: PredicateDomain,
+    ) -> ExpressionPlanResult<ExecutionExpr> {
+        let lowered_column =
+            unsafe { self.lower(column.as_ptr().cast(), scope.as_scalar()) }?;
+        let column_exec = self
+            .bpchar_width(&lowered_column, scope)
+            .execution_type(Self::expr_type(column.as_ptr()));
         let (kind, semantics) = domain
-            .bpchar_comparison(
-                operator,
-                Self::expr_type(column.as_ptr()),
-                Self::expr_type(value.as_ptr()),
-            )
+            .bpchar_comparison(operator, column_exec, Self::expr_type(value.as_ptr()))
             .ok_or(ExpressionDecline::UnsupportedSemantics)?;
-        let lowered_column = unsafe { self.lower_bpchar_column(column, scope) }?;
         let Some(padded) =
             (unsafe { self.lower_bpchar_value(value, constant, semantics, scope) })
         else {
+            // StrictTrue / StrictFalse compile as `v = v` / `v > v`, so fold
+            // only simple references to avoid evaluating a compound expression
+            // twice.
+            if !lowered_column.is_simple_reference() {
+                return Err(ExpressionDecline::UnsupportedSemantics);
+            }
             let column = Box::new(lowered_column);
             // The bpchar proof admits only `=` and `<>`.
             return Ok(match kind {
@@ -89,12 +127,41 @@ impl QueryExpressionPlanner {
         })
     }
 
+    unsafe fn lower_bpchar_expression_comparison(
+        &mut self,
+        operator: PgComparisonOp,
+        left: PgExprRef<'_>,
+        right: PgExprRef<'_>,
+        scope: ExpressionScope<'_>,
+        domain: PredicateDomain,
+    ) -> ExpressionPlanResult<ExecutionExpr> {
+        let lowered_left =
+            unsafe { self.lower(left.as_ptr().cast(), scope.as_scalar()) }?;
+        let lowered_right =
+            unsafe { self.lower(right.as_ptr().cast(), scope.as_scalar()) }?;
+        let left_exec = self
+            .bpchar_width(&lowered_left, scope)
+            .execution_type(Self::expr_type(left.as_ptr()));
+        let right_exec = self
+            .bpchar_width(&lowered_right, scope)
+            .execution_type(Self::expr_type(right.as_ptr()));
+        domain
+            .bpchar_equal_width_comparison(operator, left_exec, right_exec)
+            .ok_or(ExpressionDecline::UnsupportedSemantics)?;
+        Ok(ExecutionExpr::Comparison {
+            operator,
+            left: Box::new(lowered_left),
+            right: Box::new(lowered_right),
+        })
+    }
+
     /// Lower `character(n)` membership in a list of direct constants
     /// (`= ANY` / `<> ALL`).
     ///
-    /// An element wider than the column equals no stored value, so it is
+    /// An element wider than the proven width equals no stored value, so it is
     /// dropped from the OR (`IN`) or the AND (`NOT IN`); when none remain the
-    /// membership folds exactly as a single over-width comparison does.
+    /// membership folds for simple column or output references exactly as a
+    /// single over-width comparison does.
     pub(super) unsafe fn lower_bpchar_in_list(
         &mut self,
         membership: PgScalarArrayOpExpr<'_>,
@@ -102,7 +169,11 @@ impl QueryExpressionPlanner {
         domain: PredicateDomain,
     ) -> ExpressionPlanResult<ExecutionExpr> {
         let (column, array) = membership.operands();
-        let column_type = Self::expr_type(column.as_ptr());
+        let lowered_column =
+            unsafe { self.lower(column.as_ptr().cast(), scope.as_scalar()) }?;
+        let column_exec = self
+            .bpchar_width(&lowered_column, scope)
+            .execution_type(Self::expr_type(column.as_ptr()));
         // A PostgreSQL array has one element type, so one proof covers every
         // element.
         let element_type = ExprType {
@@ -111,12 +182,12 @@ impl QueryExpressionPlanner {
             collation: array.collation(),
         };
         let (kind, semantics) = domain
-            .bpchar_comparison(membership.comparison_op(), column_type, element_type)
+            .bpchar_comparison(membership.comparison_op(), column_exec, element_type)
             .ok_or(ExpressionDecline::UnsupportedSemantics)?;
         // InList keeps no operator, so its validator proves byte equality from
-        // the column's collation, as for text; require it here as well.
+        // the expression's collation, as for text; require it here as well.
         if unsafe {
-            PgTextComparisonSemantics::for_equality_collation(column_type.collation)
+            PgTextComparisonSemantics::for_equality_collation(column_exec.collation)
         }
         .is_none()
         {
@@ -125,7 +196,6 @@ impl QueryExpressionPlanner {
         let negated = membership
             .membership_negation(kind)
             .ok_or(ExpressionDecline::UnsupportedSemantics)?;
-        let column = Box::new(unsafe { self.lower_bpchar_column(column, scope) }?);
         let elements = unsafe { Self::scalar_array_elements(array) }?;
         let mut list = Vec::with_capacity(elements.len());
         for element in elements {
@@ -136,6 +206,10 @@ impl QueryExpressionPlanner {
                 self.lower_bpchar_value(value, constant, semantics, scope)
             });
         }
+        if list.is_empty() && !lowered_column.is_simple_reference() {
+            return Err(ExpressionDecline::UnsupportedSemantics);
+        }
+        let column = Box::new(lowered_column);
         Ok(match (list.is_empty(), negated) {
             (true, false) => ExecutionExpr::StrictFalse(column),
             (true, true) => ExecutionExpr::StrictTrue(column),
@@ -145,21 +219,6 @@ impl QueryExpressionPlanner {
                 negated,
             },
         })
-    }
-
-    /// The compared value must read a `character(n)` column or relation
-    /// output, whose values are padded to the width its type proves.
-    unsafe fn lower_bpchar_column(
-        &mut self,
-        column: PgExprRef<'_>,
-        scope: ExpressionScope<'_>,
-    ) -> ExpressionPlanResult<ExecutionExpr> {
-        let lowered =
-            unsafe { self.lower(column.as_ptr().cast(), scope.as_scalar()) }?;
-        if !lowered.is_simple_reference() {
-            return Err(ExpressionDecline::UnsupportedSemantics);
-        }
-        Ok(lowered)
     }
 
     /// Lower a direct constant padded to the column width at execution, or

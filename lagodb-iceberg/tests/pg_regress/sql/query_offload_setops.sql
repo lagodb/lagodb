@@ -2,8 +2,9 @@
 -- QUERY_OFFLOAD_SETOPS
 --
 -- UNION ALL, UNION, INTERSECT, and EXCEPT across flattened appendrels,
--- joined members, output-column coercions, and correlated-subquery boundaries
--- for managed Iceberg query offload.
+-- subquery members with computed projections, output-column coercions
+-- (including bpchar width merging and NULL::bpchar), and correlated-subquery
+-- boundaries for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_setops.sql covers set operations and output coercions on
@@ -250,6 +251,303 @@ FROM (
     SELECT warehouse, quantity FROM inventory WHERE item_id = 3
 ) AS rest
 ORDER BY warehouse, quantity;
+
+-- ============================================================================
+-- Append subquery members with computed projections and unpushed restrictions.
+-- ============================================================================
+
+CREATE TABLE branch_sale (
+    store_id character(4),
+    amount numeric(7, 2),
+    cost numeric(7, 2)
+) USING iceberg;
+
+INSERT INTO branch_sale VALUES
+    ('s1',   10.00, 2.00),
+    ('s1  ', 20.00, 5.00),
+    ('s2',   15.00, 3.00),
+    (NULL,    4.00, 1.00);
+
+-- UNION ALL appendrel whose members are grouped subqueries with pulled-up
+-- translated_vars expressions (unknown literals in concat(), character(4)
+-- columns, and derived numeric arithmetic), consumed by outer ROLLUP.
+EXPLAIN (COSTS OFF)
+SELECT channel, id, sum(sales) AS sales, sum(net) AS net
+FROM (
+    SELECT 'store' AS channel,
+           concat('st:', store_id) AS id,
+           sales,
+           sales - total_cost AS net
+    FROM (
+        SELECT store_id, sum(amount) AS sales, sum(cost) AS total_cost
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS s1
+    UNION ALL
+    SELECT 'web' AS channel,
+           concat('wb:', store_id) AS id,
+           sales,
+           sales - total_cost AS net
+    FROM (
+        SELECT store_id, sum(amount) AS sales, sum(cost) AS total_cost
+        FROM branch_sale
+        WHERE amount >= 10
+        GROUP BY store_id
+    ) AS s2
+) AS u
+GROUP BY ROLLUP (channel, id)
+ORDER BY channel NULLS LAST, id NULLS LAST;
+
+SELECT channel, id, sum(sales) AS sales, sum(net) AS net
+FROM (
+    SELECT 'store' AS channel,
+           concat('st:', store_id) AS id,
+           sales,
+           sales - total_cost AS net
+    FROM (
+        SELECT store_id, sum(amount) AS sales, sum(cost) AS total_cost
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS s1
+    UNION ALL
+    SELECT 'web' AS channel,
+           concat('wb:', store_id) AS id,
+           sales,
+           sales - total_cost AS net
+    FROM (
+        SELECT store_id, sum(amount) AS sales, sum(cost) AS total_cost
+        FROM branch_sale
+        WHERE amount >= 10
+        GROUP BY store_id
+    ) AS s2
+) AS u
+GROUP BY ROLLUP (channel, id)
+ORDER BY channel NULLS LAST, id NULLS LAST;
+
+-- Append subquery members reading one column twice in reordered positions,
+-- with an outer restriction distributed by PostgreSQL onto the window subquery
+-- member's baserestrictinfo (kept unpushed above its WindowAgg).
+EXPLAIN (COSTS OFF)
+SELECT a, b, total
+FROM (
+    SELECT store_id AS a, store_id AS b, total, total AS limit_total
+    FROM (
+        SELECT sum(amount) AS total, store_id
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS g
+    UNION ALL
+    SELECT store_id AS a, store_id AS b, total, grand_total AS limit_total
+    FROM (
+        SELECT store_id,
+               sum(amount) AS total,
+               sum(sum(amount)) OVER () AS grand_total
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS w
+) AS combined
+WHERE total * 2 > limit_total
+ORDER BY a NULLS LAST, b NULLS LAST, total;
+
+SELECT a, b, total
+FROM (
+    SELECT store_id AS a, store_id AS b, total, total AS limit_total
+    FROM (
+        SELECT sum(amount) AS total, store_id
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS g
+    UNION ALL
+    SELECT store_id AS a, store_id AS b, total, grand_total AS limit_total
+    FROM (
+        SELECT store_id,
+               sum(amount) AS total,
+               sum(sum(amount)) OVER () AS grand_total
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS w
+) AS combined
+WHERE total * 2 > limit_total
+ORDER BY a NULLS LAST, b NULLS LAST, total;
+
+-- Append subquery members projecting only constants (zero subquery columns
+-- referenced) preserve each member's row cardinality.
+EXPLAIN (COSTS OFF)
+SELECT channel, count(*) AS rows
+FROM (
+    SELECT 'store'::text AS channel
+    FROM (
+        SELECT store_id
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS s
+    UNION ALL
+    SELECT 'web'::text AS channel
+    FROM (
+        SELECT store_id
+        FROM branch_sale
+        WHERE amount >= 10
+        GROUP BY store_id
+    ) AS w
+) AS u
+GROUP BY channel
+ORDER BY channel;
+
+SELECT channel, count(*) AS rows
+FROM (
+    SELECT 'store'::text AS channel
+    FROM (
+        SELECT store_id
+        FROM branch_sale
+        GROUP BY store_id
+    ) AS s
+    UNION ALL
+    SELECT 'web'::text AS channel
+    FROM (
+        SELECT store_id
+        FROM branch_sale
+        WHERE amount >= 10
+        GROUP BY store_id
+    ) AS w
+) AS u
+GROUP BY channel
+ORDER BY channel;
+
+-- ============================================================================
+-- character(n) width propagation, NULL::bpchar, and mixed-width boundaries.
+-- ============================================================================
+
+CREATE TABLE bpchar_set (
+    id integer,
+    c4 character(4),
+    c8 character(8)
+) USING iceberg;
+
+INSERT INTO bpchar_set VALUES
+    (1, 'ab',   'ab'),
+    (2, 'ab  ', 'ab  '),
+    (3, 'xy',   'xy'),
+    (4, NULL,   NULL);
+
+-- CTE read by three UNION ALL branches with NULL::bpchar in the first and last
+-- branches: width merging is order-independent, so outer GROUP BY and equality
+-- on the bpchar(-1) output still prove character(4).
+EXPLAIN (COSTS OFF)
+WITH base AS MATERIALIZED (
+    SELECT c4, count(*) AS cnt
+    FROM bpchar_set
+    GROUP BY c4
+)
+SELECT code, sum(cnt) AS total
+FROM (
+    SELECT NULL::bpchar AS code, sum(cnt) AS cnt FROM base
+    UNION ALL
+    SELECT c4 AS code, cnt FROM base
+    UNION ALL
+    SELECT NULL::bpchar AS code, count(*) AS cnt FROM base
+) AS u
+WHERE code = 'ab' OR code IS NULL
+GROUP BY code
+ORDER BY code NULLS LAST;
+
+WITH base AS MATERIALIZED (
+    SELECT c4, count(*) AS cnt
+    FROM bpchar_set
+    GROUP BY c4
+)
+SELECT code, sum(cnt) AS total
+FROM (
+    SELECT NULL::bpchar AS code, sum(cnt) AS cnt FROM base
+    UNION ALL
+    SELECT c4 AS code, cnt FROM base
+    UNION ALL
+    SELECT NULL::bpchar AS code, count(*) AS cnt FROM base
+) AS u
+WHERE code = 'ab' OR code IS NULL
+GROUP BY code
+ORDER BY code NULLS LAST;
+
+-- Distinct UNION combining character(4) with NULL::bpchar merges to width 4
+-- and deduplicates 'ab', 'ab  ', and NULLs natively in DataFusion.
+EXPLAIN (COSTS OFF)
+SELECT code
+FROM (
+    SELECT NULL::bpchar AS code FROM bpchar_set WHERE id = 1
+    UNION
+    SELECT c4 AS code FROM bpchar_set
+) AS u
+ORDER BY code NULLS LAST;
+
+SELECT code
+FROM (
+    SELECT NULL::bpchar AS code FROM bpchar_set WHERE id = 1
+    UNION
+    SELECT c4 AS code FROM bpchar_set
+) AS u
+ORDER BY code NULLS LAST;
+
+-- Mixed-width UNION ALL (character(4) vs. character(8)) keeps raw projection
+-- offload without forcing a common width.
+EXPLAIN (COSTS OFF)
+SELECT id, code
+FROM (
+    SELECT id, c4 AS code FROM bpchar_set WHERE id <= 2
+    UNION ALL
+    SELECT id + 10 AS id, c8 AS code FROM bpchar_set WHERE id <= 2
+) AS u
+ORDER BY id;
+
+SELECT id, code
+FROM (
+    SELECT id, c4 AS code FROM bpchar_set WHERE id <= 2
+    UNION ALL
+    SELECT id + 10 AS id, c8 AS code FROM bpchar_set WHERE id <= 2
+) AS u
+ORDER BY id;
+
+-- Mixed-width distinct UNION has no proven uniform padded width, so
+-- deduplication stays in PostgreSQL and collapses 'ab  ' with 'ab      '.
+EXPLAIN (COSTS OFF)
+SELECT code
+FROM (
+    SELECT c4 AS code FROM bpchar_set WHERE id <= 2
+    UNION
+    SELECT c8 AS code FROM bpchar_set WHERE id <= 2
+) AS u
+ORDER BY code;
+
+SELECT code
+FROM (
+    SELECT c4 AS code FROM bpchar_set WHERE id <= 2
+    UNION
+    SELECT c8 AS code FROM bpchar_set WHERE id <= 2
+) AS u
+ORDER BY code;
+
+-- A derived UNION ALL output whose merged execution width is character(4) joins
+-- a character(4) table via hash JoinKey.
+EXPLAIN (COSTS OFF)
+SELECT b.id, count(*) AS matches
+FROM bpchar_set AS b
+JOIN (
+    SELECT c4 AS code FROM bpchar_set WHERE id = 1
+    UNION ALL
+    SELECT NULL::bpchar AS code FROM bpchar_set WHERE id = 4
+) AS u ON u.code = b.c4
+GROUP BY b.id
+ORDER BY b.id;
+
+SELECT b.id, count(*) AS matches
+FROM bpchar_set AS b
+JOIN (
+    SELECT c4 AS code FROM bpchar_set WHERE id = 1
+    UNION ALL
+    SELECT NULL::bpchar AS code FROM bpchar_set WHERE id = 4
+) AS u ON u.code = b.c4
+GROUP BY b.id
+ORDER BY b.id;
+
+DROP TABLE bpchar_set, branch_sale;
 
 -- ============================================================================
 -- Cleanup

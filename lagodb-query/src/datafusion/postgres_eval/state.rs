@@ -46,7 +46,8 @@ unsafe extern "C-unwind" fn validate_synthetic_expression(
         | pg_sys::NodeTag::T_SubPlan
         | pg_sys::NodeTag::T_AlternativeSubPlan
         | pg_sys::NodeTag::T_WindowFunc
-        | pg_sys::NodeTag::T_GroupingFunc => {
+        | pg_sys::NodeTag::T_GroupingFunc
+        | pg_sys::NodeTag::T_PlaceHolderVar => {
             validator.valid = false;
             true
         }

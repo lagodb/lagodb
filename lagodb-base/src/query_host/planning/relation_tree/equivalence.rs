@@ -9,6 +9,7 @@ use lagodb_query::plan::{JoinKey, RelationValueRef};
 use pgrx::{PgList, pg_sys};
 
 use super::{RelationBinding, RelationNode, RelationTreePlanner};
+use crate::query_host::planning::expression::QueryExpressionPlanner;
 
 impl RelationTreePlanner {
     /// Orient a key across the current children, replacing an endpoint that a
@@ -180,28 +181,29 @@ impl RelationTreePlanner {
     ) -> Option<RelationValueRef> {
         let var = unsafe { Self::equivalence_member_var(expression) }?;
         let var_ref = unsafe { &*var };
-        if var_ref.varlevelsup != 0 || var_ref.varattno <= 0 {
-            return None;
-        }
         match self.binding(root, var_ref.varno as pg_sys::Index)? {
             RelationBinding::Scan(binding) => {
-                let value_type = ExprType {
+                let declared_type = ExprType {
                     type_oid: var_ref.vartype,
                     typmod: var_ref.vartypmod,
                     collation: var_ref.varcollid,
                 };
-                Some(RelationValueRef::Column(ColumnRef {
+                let column = ColumnRef {
                     scan: binding.scan,
                     attno: var_ref.varattno,
-                    declared_type: value_type,
-                    value_type,
-                }))
+                    declared_type,
+                    value_type: QueryExpressionPlanner::expr_type(expression.cast()),
+                };
+                column
+                    .has_binary_compatible_value()
+                    .then_some(RelationValueRef::Column(column))
             }
             RelationBinding::Subquery(_)
             | RelationBinding::Append(_)
-            | RelationBinding::Cte(_) => {
-                unsafe { self.expressions.inspect_join_value(root, var.cast()) }.ok()
+            | RelationBinding::Cte(_) => unsafe {
+                self.expressions.inspect_join_value(root, expression.cast())
             }
+            .ok(),
         }
     }
 
@@ -220,23 +222,12 @@ impl RelationTreePlanner {
         }
     }
 
-    /// PostgreSQL may wrap an EC Var in binary relabels or a PlaceHolderVar.
-    /// Only the underlying base-column identity participates in this rewrite.
+    /// PostgreSQL may wrap an EC Var in binary relabels or a scan/join-level
+    /// no-op PlaceHolderVar. Only the underlying current-level base-column
+    /// identity participates in this rewrite.
     unsafe fn equivalence_member_var(
-        mut node: *mut pg_sys::Node,
+        node: *mut pg_sys::Node,
     ) -> Option<*mut pg_sys::Var> {
-        while !node.is_null() {
-            node = match unsafe { (*node).type_ } {
-                pg_sys::NodeTag::T_RelabelType => unsafe {
-                    (*node.cast::<pg_sys::RelabelType>()).arg.cast()
-                },
-                pg_sys::NodeTag::T_PlaceHolderVar => unsafe {
-                    (*node.cast::<pg_sys::PlaceHolderVar>()).phexpr.cast()
-                },
-                pg_sys::NodeTag::T_Var => return Some(node.cast()),
-                _ => return None,
-            };
-        }
-        None
+        unsafe { QueryExpressionPlanner::direct_column_var(node.cast()) }
     }
 }

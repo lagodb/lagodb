@@ -244,28 +244,30 @@ impl RelationTreePlanner {
             };
             let Some(direct) = direct else {
                 let value_type = QueryExpressionPlanner::expr_type(target);
-                let execution_type = self
-                    .expressions
-                    .execution_type(&value, scope)
-                    .unwrap_or(value_type);
                 let output = self.allocate_output();
+                let column = if value_type.type_oid == pg_sys::BPCHAROID {
+                    OutputValue::with_bpchar_width(
+                        output,
+                        value_type,
+                        self.expressions.bpchar_width(&value, scope),
+                    )
+                } else {
+                    let execution_type = self
+                        .expressions
+                        .execution_type(&value, scope)
+                        .unwrap_or(value_type);
+                    OutputValue::new(output, value_type, execution_type)
+                };
                 computed.push(ProjectExpr::new(value, value_type, output, true));
-                outputs.push((
-                    attno,
-                    OutputValue::new(output, value_type, execution_type),
-                ));
+                outputs.push((attno, column));
                 continue;
             };
-            let (value_type, execution_type) =
-                (direct.value_type(), direct.execution_type());
+            let value_type = direct.value_type();
             let forward = ExecutionExpr::Output(direct.output());
             if exit == DerivedExit::Always {
                 let output = self.allocate_output();
                 computed.push(ProjectExpr::new(forward, value_type, output, true));
-                outputs.push((
-                    attno,
-                    OutputValue::new(output, value_type, execution_type),
-                ));
+                outputs.push((attno, direct.rebound(output)));
                 continue;
             }
             if !forwarded
@@ -279,16 +281,13 @@ impl RelationTreePlanner {
                     true,
                 ));
             }
-            outputs.push((
-                attno,
-                OutputValue::new(direct.output(), value_type, execution_type),
-            ));
+            outputs.push((attno, direct.rebound(direct.output())));
         }
-        // A level without stages reads its relation's columns, which only an
-        // exit names as outputs.
-        let needs_exit = exit == DerivedExit::Always
-            || !computed.is_empty()
-            || upper.catalog.is_none();
+        // A level without stages reads its relation's columns, so every
+        // target enters `computed`; when `targets` is empty (a constant-only
+        // projection above the derived relation), keep `upper.node` directly
+        // rather than emitting an empty Project.
+        let needs_exit = exit == DerivedExit::Always || !computed.is_empty();
         let node = if needs_exit {
             forwarded.append(&mut computed);
             RelationNode::Project {
@@ -380,6 +379,12 @@ impl RelationTreePlanner {
         for &expression in reads {
             unsafe { stage.add_referenced_aggregates(expression.cast()) }?;
         }
+        // When `reads` is empty on an ungrouped scalar aggregate (for example
+        // an appendrel member projecting only constants above `SELECT count(*)
+        // FROM t`), both `groups` and `aggregates` stay empty and
+        // `AggregateNode::new` cleanly declines (`EmptyAggregate`) instead of
+        // dropping the 1-row scalar-aggregate cardinality or adding a dummy
+        // aggregate.
         let having = if having_qual.is_null() {
             None
         } else {

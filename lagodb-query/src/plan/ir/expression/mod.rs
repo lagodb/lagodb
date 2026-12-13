@@ -5,11 +5,13 @@
 //! that do not have a proven native DataFusion lowering are represented by a
 //! PostgreSQL evaluator node instead of weakening scan semantics.
 
+mod bpchar;
 mod kinds;
 mod physical;
 mod postgres_eval;
 mod scalar_function;
 
+pub use bpchar::BpcharWidth;
 pub use kinds::BooleanTestKind;
 pub use physical::ExecutionScalarRepr;
 pub use postgres_eval::{
@@ -67,6 +69,9 @@ pub enum ExecutionExpr {
     StrictFalse(Box<ExecutionExpr>),
     Column(ColumnRef),
     Value(RuntimeValueId),
+    /// A typed SQL NULL literal whose type is carried directly in the IR
+    /// without allocating a runtime binding slot.
+    Null(ExprType),
     /// A constant NUMERIC bound exactly in its fixed decimal type: a
     /// comparison operand's type, or an arithmetic constant's own digits and
     /// display scale.
@@ -385,17 +390,10 @@ impl ExecutionExpr {
 
     /// The engine type of this value: the fixed decimal execution type for
     /// NUMERIC, a native function's own result type
-    /// ([`ScalarFunctionKind::execution_result_type`]), otherwise the
-    /// PostgreSQL type.
+    /// ([`ScalarFunctionKind::execution_result_type`]), a proven `character(n)`
+    /// width for `bpchar`, otherwise the PostgreSQL type.
     pub fn execution_type_hint(&self) -> Option<ExprType> {
-        if let Self::Function { kind, .. } = self
-            && let Some(execution_type) = kind.execution_result_type()
-        {
-            return Some(execution_type);
-        }
-        self.decimal_type()
-            .map(FixedDecimalType::value_type)
-            .or_else(|| self.result_type_hint())
+        self.execution_type_with(&|_| None)
     }
 
     /// PostgreSQL-style per-tuple operator units used by the central query
@@ -405,6 +403,7 @@ impl ExecutionExpr {
         match self {
             Self::Column(_)
             | Self::Value(_)
+            | Self::Null(_)
             | Self::DecimalValue { .. }
             | Self::BpcharValue { .. }
             | Self::Output(_)
@@ -466,6 +465,7 @@ impl ExecutionExpr {
     pub fn result_type_hint(&self) -> Option<ExprType> {
         match self {
             Self::Column(column) => Some(column.value_type),
+            Self::Null(value_type) => Some(*value_type),
             Self::DecimalValue { decimal_type, .. } => {
                 Some(decimal_type.value_type())
             }
@@ -579,6 +579,7 @@ impl ExecutionExpr {
             }
             Self::Column(_)
             | Self::Value(_)
+            | Self::Null(_)
             | Self::DecimalValue { .. }
             | Self::BpcharValue { .. }
             | Self::Output(_)

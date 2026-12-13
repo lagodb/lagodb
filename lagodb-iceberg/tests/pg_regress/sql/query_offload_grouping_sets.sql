@@ -292,6 +292,100 @@ GROUP BY d.warehouse
 ORDER BY d.warehouse;
 
 -- ============================================================================
+-- Derived-subquery semi-join (PlaceHolderVar) under ROLLUP and nullable PHV.
+-- ============================================================================
+
+CREATE TABLE region_sale (
+    state character(2),
+    county varchar(16),
+    profit numeric(7, 2)
+) USING iceberg;
+
+INSERT INTO region_sale VALUES
+    ('CA', 'la',  100.00),
+    ('CA', 'sf',   80.00),
+    ('NY', 'nyc', 120.00),
+    ('NY', NULL,   30.00),
+    ('TX', 'aus',  10.00);
+
+-- On PG16+, outer ROLLUP causes pull_up_simple_subquery (REPLACE_WRAP_ALL) to
+-- wrap tmp.state in a no-op PlaceHolderVar with empty phnullingrels, which
+-- direct column resolution unwraps for both subquery reads and the semi-join
+-- key. On PG15 (wrap_non_vars), non-LATERAL direct Vars are not wrapped in a
+-- PlaceHolderVar at all (while PG15 PHVs, which lack phnullingrels, remain
+-- declined).
+SELECT pg_temp.explain_text($$
+SELECT state, county, sum(profit) AS total,
+       GROUPING(state) + GROUPING(county) AS lvl,
+       rank() OVER (
+           PARTITION BY GROUPING(state) + GROUPING(county),
+                        CASE WHEN GROUPING(county) = 0 THEN state END
+           ORDER BY sum(profit) DESC
+       ) AS rk
+FROM region_sale
+WHERE state IN (
+    SELECT state
+    FROM (
+        SELECT state,
+               rank() OVER (ORDER BY sum(profit) DESC) AS ranking
+        FROM region_sale
+        GROUP BY state
+    ) AS tmp
+    WHERE ranking <= 2
+)
+GROUP BY ROLLUP (state, county)
+ORDER BY lvl DESC, state NULLS LAST, rk, county NULLS LAST
+$$);
+
+SELECT state, county, sum(profit) AS total,
+       GROUPING(state) + GROUPING(county) AS lvl,
+       rank() OVER (
+           PARTITION BY GROUPING(state) + GROUPING(county),
+                        CASE WHEN GROUPING(county) = 0 THEN state END
+           ORDER BY sum(profit) DESC
+       ) AS rk
+FROM region_sale
+WHERE state IN (
+    SELECT state
+    FROM (
+        SELECT state,
+               rank() OVER (ORDER BY sum(profit) DESC) AS ranking
+        FROM region_sale
+        GROUP BY state
+    ) AS tmp
+    WHERE ranking <= 2
+)
+GROUP BY ROLLUP (state, county)
+ORDER BY lvl DESC, state NULLS LAST, rk, county NULLS LAST;
+
+-- A non-strict expression pulled up from the nullable side of a LEFT JOIN under
+-- ROLLUP carries a nullable PlaceHolderVar (non-empty phnullingrels) and must
+-- NOT be stripped: unmatched rows (CA, TX) keep tag IS NULL, never 'none'.
+SELECT pg_temp.explain_text($$
+SELECT r.state, s.tag, sum(r.profit) AS total
+FROM region_sale AS r
+LEFT JOIN (
+    SELECT state, coalesce(county, 'none') AS tag
+    FROM region_sale
+    WHERE profit > 110
+) AS s ON s.state = r.state
+GROUP BY ROLLUP (r.state, s.tag)
+ORDER BY r.state NULLS LAST, s.tag NULLS LAST
+$$);
+
+SELECT r.state, s.tag, sum(r.profit) AS total
+FROM region_sale AS r
+LEFT JOIN (
+    SELECT state, coalesce(county, 'none') AS tag
+    FROM region_sale
+    WHERE profit > 110
+) AS s ON s.state = r.state
+GROUP BY ROLLUP (r.state, s.tag)
+ORDER BY r.state NULLS LAST, s.tag NULLS LAST;
+
+DROP TABLE region_sale;
+
+-- ============================================================================
 -- Cleanup
 -- ============================================================================
 

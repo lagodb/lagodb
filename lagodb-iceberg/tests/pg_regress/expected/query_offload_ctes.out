@@ -367,7 +367,7 @@ ORDER BY 1;
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Sort
-         Sort Key: sale.customer_id ASC NULLS LAST
+         Sort Key: UNION ALL.column1 ASC NULLS LAST
          ->  Projection
                ->  Materialize CTEs
                      ->  CTE
@@ -391,13 +391,13 @@ ORDER BY 1;
                                                    Pushed Filter: (channel = 'web'::text)
                      ->  Hash Join
                            Join Type: Inner
-                           Hash Cond: sale.customer_id = sale.customer_id
+                           Hash Cond: UNION ALL.column1 = UNION ALL.column1
                            ->  Filter
-                                 Filter: (runtime value = runtime value)
+                                 Filter: (UNION ALL.column2 = runtime value)
                                  ->  CTE Scan
                                        CTE Name: cte1
                            ->  Filter
-                                 Filter: (runtime value = runtime value)
+                                 Filter: (UNION ALL.column2 = runtime value)
                                  ->  CTE Scan
                                        CTE Name: cte1
 (36 rows)
@@ -920,7 +920,7 @@ $$);
                            ->  Table Scan on sale
                                  Access Method: iceberg
                ->  Aggregate
-                     Group Key: runtime value
+                     Group Key: UNION ALL.column1
                      Aggregates: COUNT(*)
                      ->  UNION ALL
                            ->  Projection

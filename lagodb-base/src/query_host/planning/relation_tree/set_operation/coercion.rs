@@ -16,9 +16,10 @@
 //! relabel between binary-coercible types. A NUMERIC column then executes
 //! in the common scale, as a CASE over its branches does.
 
-use lagodb_core::expr::ExprType;
+use lagodb_core::expr::{ExprType, PgBpcharSemantics};
+use lagodb_core::query_contract::OutputId;
 use lagodb_query::plan::{
-    DecimalRounding, ExecutionExpr, FixedDecimalType, ProjectExpr,
+    BpcharWidth, DecimalRounding, ExecutionExpr, FixedDecimalType, ProjectExpr,
 };
 use pgrx::pg_sys;
 
@@ -166,10 +167,12 @@ impl RelationTreePlanner {
             };
             let mut expressions = Vec::with_capacity(plans.len());
             let mut columns = Vec::with_capacity(plans.len());
-            for ((leaf, plan), (&value_type, &execution_type)) in leaf_expressions
-                .into_iter()
-                .zip(plans)
-                .zip(types.iter().zip(execution_types))
+            for (((leaf, column), plan), (&value_type, &execution_type)) in
+                leaf_expressions
+                    .into_iter()
+                    .zip(&input.columns)
+                    .zip(plans)
+                    .zip(types.iter().zip(execution_types))
             {
                 let output = leaf.output();
                 let projected = match plan {
@@ -182,7 +185,12 @@ impl RelationTreePlanner {
                     None => leaf,
                 };
                 expressions.push(projected);
-                columns.push(OutputValue::new(output, value_type, execution_type));
+                columns.push(Self::coerced_column(
+                    output,
+                    column,
+                    value_type,
+                    execution_type,
+                ));
             }
             return Some(DerivedRows {
                 node: RelationNode::Project {
@@ -207,7 +215,12 @@ impl RelationTreePlanner {
                 None => column.value().clone(),
             };
             expressions.push(ProjectExpr::new(value, value_type, output, true));
-            columns.push(OutputValue::new(output, value_type, execution_type));
+            columns.push(Self::coerced_column(
+                output,
+                column,
+                value_type,
+                execution_type,
+            ));
         }
         Some(DerivedRows {
             node: RelationNode::Project {
@@ -239,14 +252,31 @@ impl RelationTreePlanner {
             )
     }
 
+    fn coerced_column(
+        output: OutputId,
+        source: &OutputValue,
+        value_type: ExprType,
+        execution_type: ExprType,
+    ) -> OutputValue {
+        if value_type.type_oid == pg_sys::BPCHAROID {
+            OutputValue::with_bpchar_width(output, value_type, source.bpchar_width())
+        } else {
+            OutputValue::new(output, value_type, execution_type)
+        }
+    }
+
     /// The engine type of a column of PostgreSQL type `value_type` across
     /// `columns`: theirs when they all have that type and share one;
     /// otherwise the common fixed decimal of a NUMERIC column, or the
-    /// operation's type of any other.
+    /// operation's type of any other. `bpchar` branches keep their individual
+    /// widths and merge them at the set operation's output boundary.
     fn common_execution_type<'a>(
         value_type: ExprType,
         columns: impl Iterator<Item = &'a OutputValue> + Clone,
     ) -> Option<ExprType> {
+        if value_type.type_oid == pg_sys::BPCHAROID {
+            return Some(value_type);
+        }
         let mut shared = columns.clone().map(OutputValue::execution_type);
         let first = shared.next()?;
         if shared.all(|execution_type| execution_type == first)
@@ -290,6 +320,25 @@ impl RelationTreePlanner {
         value_type: ExprType,
         execution_type: ExprType,
     ) -> Option<Option<CoercionPlan>> {
+        if value_type.type_oid == pg_sys::BPCHAROID {
+            let from = column.value_type();
+            if from.type_oid != pg_sys::BPCHAROID {
+                return None;
+            }
+            if from == value_type {
+                return Some(None);
+            }
+            if value_type.typmod != -1 {
+                let expected = PgBpcharSemantics::for_type(value_type)?;
+                let width = column.bpchar_width();
+                if width != BpcharWidth::NullOnly
+                    && width != BpcharWidth::Known(expected)
+                {
+                    return None;
+                }
+            }
+            return Some(Some(CoercionPlan::Relabel { value_type }));
+        }
         if column.value_type() == value_type
             && column.execution_type() == execution_type
         {

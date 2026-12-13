@@ -17,10 +17,13 @@ use std::ffi::c_int;
 use std::ptr;
 
 use lagodb_core::expr::pg::{PgExprRef, PgScalarExprRef};
-use lagodb_core::expr::{ColumnRef, ExprType, RuntimeValueSource, RuntimeValueSpec};
+use lagodb_core::expr::{
+    ColumnRef, ExprType, PgBpcharSemantics, RuntimeValueSource, RuntimeValueSpec,
+};
 use lagodb_core::query_contract::{OutputId, ScanId};
 use lagodb_query::plan::{
-    ExecutionExpr, ExecutionScalarRepr, FixedDecimalType, ScalarSemantics,
+    BpcharWidth, ExecutionExpr, ExecutionScalarRepr, FixedDecimalType,
+    ScalarSemantics,
 };
 use pgrx::pg_sys;
 
@@ -127,6 +130,15 @@ impl QueryExpressionPlanner {
             })
     }
 
+    /// The proven `bpchar` width of `value`, lowered in `scope`.
+    pub(in crate::query_host::planning) fn bpchar_width(
+        &self,
+        value: &ExecutionExpr,
+        scope: ExpressionScope<'_>,
+    ) -> BpcharWidth {
+        value.bpchar_width_with(&|output| self.output_bpchar_width(output, scope))
+    }
+
     /// The engine type `value`, lowered in `scope`, executes in. An output
     /// or a runtime value carries no type of its own; it executes in its
     /// producer's or its slot's. A NUMERIC runtime value has none: it binds
@@ -146,7 +158,9 @@ impl QueryExpressionPlanner {
                 .get(value.index())
                 .map(|spec| spec.value_type)
                 .filter(|value_type| value_type.type_oid != pg_sys::NUMERICOID),
-            ref value => value.execution_type_hint(),
+            ref value => value.execution_type_with(&|output| {
+                self.output_bpchar_width(output, scope)
+            }),
         }
     }
 
@@ -183,6 +197,21 @@ impl QueryExpressionPlanner {
             .or_else(|| {
                 scope.reads_relation().then_some(())?;
                 self.sources.output_execution_type(output)
+            })
+    }
+
+    /// The proven `bpchar` width of an output a resolved value reads.
+    fn output_bpchar_width(
+        &self,
+        output: OutputId,
+        scope: ExpressionScope<'_>,
+    ) -> Option<BpcharWidth> {
+        scope
+            .outputs()
+            .and_then(|catalog| catalog.output_bpchar_width(output))
+            .or_else(|| {
+                scope.reads_relation().then_some(())?;
+                self.sources.output_bpchar_width(output)
             })
     }
 
@@ -431,11 +460,24 @@ impl QueryExpressionPlanner {
                     result_type: Self::expr_type(expression.as_ptr()),
                 })
             }
-            PgScalarExprRef::Const { expression, .. } => self.lower_runtime_value(
-                scope.source_root(),
-                expression.as_ptr(),
-                RuntimeValueSource::Constant,
-            ),
+            PgScalarExprRef::Const { node, expression } => {
+                let (type_oid, _, _, is_null) = node.parts();
+                if is_null && type_oid == pg_sys::BPCHAROID {
+                    let value_type = Self::expr_type(expression.as_ptr());
+                    if value_type.type_oid == pg_sys::BPCHAROID
+                        && (value_type.typmod == -1
+                            || PgBpcharSemantics::for_typmod(value_type.typmod)
+                                .is_some())
+                    {
+                        return Ok(ExecutionExpr::Null(value_type));
+                    }
+                }
+                self.lower_runtime_value(
+                    scope.source_root(),
+                    expression.as_ptr(),
+                    RuntimeValueSource::Constant,
+                )
+            }
             PgScalarExprRef::Param {
                 node: parameter,
                 expression,
@@ -546,6 +588,55 @@ impl QueryExpressionPlanner {
             expression = unsafe { (*expression.cast::<pg_sys::RelabelType>()).arg };
         }
         expression
+    }
+
+    /// Unwrap `RelabelType` and scan/join-level no-op `PlaceHolderVar`
+    /// wrappers only when the underlying node is a direct current-level user
+    /// `Var`.
+    ///
+    /// PostgreSQL wraps pulled-up subquery outputs in a `PlaceHolderVar` when
+    /// the enclosing query uses grouping sets (`pull_up_simple_subquery`,
+    /// prepjointree.c). On PostgreSQL 16+, an empty `phnullingrels` proves no
+    /// outer join nulls the placeholder at this scan/join level
+    /// (`strip_noop_phvs`, placeholder.c); complex expressions under a
+    /// `PlaceHolderVar` are never unwrapped here so placeholder identity above
+    /// joins and grouping sets remains intact.
+    pub(in crate::query_host::planning) unsafe fn direct_column_var(
+        mut expression: *mut pg_sys::Expr,
+    ) -> Option<*mut pg_sys::Var> {
+        loop {
+            if expression.is_null() {
+                return None;
+            }
+            match unsafe { (*expression).type_ } {
+                pg_sys::NodeTag::T_RelabelType => {
+                    expression =
+                        unsafe { (*expression.cast::<pg_sys::RelabelType>()).arg };
+                }
+                #[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+                pg_sys::NodeTag::T_PlaceHolderVar => {
+                    let placeholder =
+                        unsafe { &*expression.cast::<pg_sys::PlaceHolderVar>() };
+                    // PostgreSQL 16+ defines `bms_is_empty(a)` as a C macro
+                    // `((a) == NULL)` (`bitmapset.h`), so NULL is the unique
+                    // representation of an empty Bitmapset.
+                    if placeholder.phlevelsup != 0
+                        || !placeholder.phnullingrels.is_null()
+                    {
+                        return None;
+                    }
+                    expression = placeholder.phexpr;
+                }
+                pg_sys::NodeTag::T_Var => {
+                    let var = expression.cast::<pg_sys::Var>();
+                    return (unsafe {
+                        (*var).varlevelsup == 0 && (*var).varattno > 0
+                    })
+                    .then_some(var);
+                }
+                _ => return None,
+            }
+        }
     }
 
     /// Resolve the type used to select an exact predicate domain. PostgreSQL's

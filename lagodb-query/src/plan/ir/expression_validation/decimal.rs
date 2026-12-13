@@ -231,23 +231,6 @@ impl PlanExpressionValidator<'_> {
         Ok(())
     }
 
-    /// Aggregate semantics are selected by the fixed execution type of a
-    /// NUMERIC argument, such as the product of two bounded columns.
-    pub(super) fn aggregate_argument_type(
-        &self,
-        argument: &ExecutionExpr,
-        input: &NodeFacts,
-    ) -> Result<ExprType, QueryPlanError> {
-        let value_type =
-            self.expression_type(argument, input, ScalarSemantics::Exact)?;
-        if value_type.type_oid != pg_sys::NUMERICOID {
-            return Ok(value_type);
-        }
-        Ok(argument
-            .decimal_type()
-            .map_or(value_type, FixedDecimalType::value_type))
-    }
-
     /// The engine representation in which a NUMERIC comparison operand
     /// compares ([`ExecutionExpr::numeric_repr`]). The operand's validation
     /// has already resolved the output or runtime value it reads.

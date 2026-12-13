@@ -160,7 +160,9 @@ impl ProjectNode {
             mapping.push(inner_index);
         }
         if inner.iter().zip(&use_counts).any(|(inner_expr, &count)| {
-            count != 1 && !inner_expr.expression().is_simple_reference()
+            count != 1
+                && !inner_expr.expression().is_simple_reference()
+                && !matches!(inner_expr.expression(), ExecutionExpr::Null(_))
         }) {
             return None;
         }

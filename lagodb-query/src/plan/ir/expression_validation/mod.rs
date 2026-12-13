@@ -1,5 +1,6 @@
 //! One-time expression and output validation for decoded query plans.
 
+mod bpchar;
 mod decimal;
 mod scalar;
 
@@ -10,9 +11,9 @@ use lagodb_core::query_contract::OutputId;
 use pgrx::pg_sys;
 
 use super::{
-    CteNode, ExecutionExpr, FixedDecimalType, GroupingCall, GroupingSets, JoinNode,
-    ProjectExpr, QueryNode, QueryPlanError, RelationValueRef, ScalarSemantics,
-    SetOperationNode, WindowFunction,
+    BpcharWidth, CteNode, ExecutionExpr, FixedDecimalType, GroupingCall,
+    GroupingSets, JoinNode, ProjectExpr, QueryNode, QueryPlanError, RelationValueRef,
+    ScalarSemantics, SetOperationNode, WindowFunction,
 };
 
 struct NodeFacts {
@@ -37,6 +38,7 @@ struct OutputFact {
     value_type: ExprType,
     execution_type: ExprType,
     nullable: bool,
+    bpchar_null_only: bool,
 }
 
 impl OutputFact {
@@ -49,6 +51,16 @@ impl OutputFact {
             self.execution_type
         } else {
             self.value_type
+        }
+    }
+
+    fn bpchar_width(self) -> BpcharWidth {
+        if self.value_type.type_oid != pg_sys::BPCHAROID {
+            BpcharWidth::Unknown
+        } else if self.bpchar_null_only {
+            BpcharWidth::NullOnly
+        } else {
+            BpcharWidth::for_type(self.execution_type)
         }
     }
 }
@@ -129,22 +141,11 @@ impl<'a> PlanExpressionValidator<'a> {
                 let input = self.validate_node(aggregate.input())?;
                 let mut outputs = vec![None; self.output_count];
                 for group in aggregate.groups() {
-                    let ty = self.expression_type(
-                        group.expression(),
-                        &input,
-                        ScalarSemantics::Exact,
-                    )?;
-                    // An input's output groups in the types its producer
-                    // declares, as a projection reads it, not in the type a
-                    // predicate compares (`OutputFact::predicate_type`).
-                    let (value_type, execution_type) = match group.expression() {
-                        ExecutionExpr::Output(output)
-                        | ExecutionExpr::DecimalOutput { output, .. } => {
-                            let fact = input.output(*output)?;
-                            (fact.value_type, fact.execution_type)
-                        }
-                        _ => (ty, group.execution_type()),
-                    };
+                    // Re-derive both PostgreSQL value type and engine execution
+                    // type from input facts so decoded plans cannot forge a
+                    // group key's proven width or decimal type.
+                    let (value_type, execution_type) =
+                        self.key_types(group.expression(), &input)?;
                     if value_type != group.result_type()
                         || execution_type != group.execution_type()
                     {
@@ -154,6 +155,7 @@ impl<'a> PlanExpressionValidator<'a> {
                         value_type: group.result_type(),
                         execution_type: group.execution_type(),
                         nullable: true,
+                        bpchar_null_only: false,
                     });
                 }
                 for aggregate in aggregate.aggregates() {
@@ -185,6 +187,7 @@ impl<'a> PlanExpressionValidator<'a> {
                         value_type: aggregate.result_type(),
                         execution_type: aggregate.execution_result_type(),
                         nullable: aggregate.nullable(),
+                        bpchar_null_only: false,
                     });
                 }
                 for call in aggregate
@@ -196,6 +199,7 @@ impl<'a> PlanExpressionValidator<'a> {
                         value_type: GroupingCall::result_type(),
                         execution_type: GroupingCall::result_type(),
                         nullable: false,
+                        bpchar_null_only: false,
                     });
                 }
                 Ok(NodeFacts {
@@ -253,6 +257,7 @@ impl<'a> PlanExpressionValidator<'a> {
                         value_type: JoinNode::mark_type(),
                         execution_type: JoinNode::mark_type(),
                         nullable: false,
+                        bpchar_null_only: false,
                     });
                 }
                 Ok(emitted)
@@ -299,6 +304,7 @@ impl<'a> PlanExpressionValidator<'a> {
                         value_type: call.result_type(),
                         execution_type: call.execution_type(),
                         nullable: call.nullable(),
+                        bpchar_null_only: false,
                     });
                 }
                 Ok(facts)
@@ -469,13 +475,24 @@ impl<'a> PlanExpressionValidator<'a> {
                 let fact = facts.output(output)?;
                 *column = Some(match *column {
                     None => fact,
-                    Some(first)
-                        if first.value_type == fact.value_type
-                            && first.execution_type == fact.execution_type =>
-                    {
-                        OutputFact {
-                            nullable: first.nullable || fact.nullable,
-                            ..first
+                    Some(first) if first.value_type == fact.value_type => {
+                        if first.value_type.type_oid == pg_sys::BPCHAROID {
+                            let width =
+                                first.bpchar_width().merge(fact.bpchar_width());
+                            OutputFact {
+                                value_type: first.value_type,
+                                execution_type: width
+                                    .execution_type(first.value_type),
+                                nullable: first.nullable || fact.nullable,
+                                bpchar_null_only: width.is_null_only(),
+                            }
+                        } else if first.execution_type == fact.execution_type {
+                            OutputFact {
+                                nullable: first.nullable || fact.nullable,
+                                ..first
+                            }
+                        } else {
+                            return Err(QueryPlanError::TupleLayoutTypeMismatch);
                         }
                     }
                     Some(_) => return Err(QueryPlanError::TupleLayoutTypeMismatch),
@@ -513,39 +530,52 @@ impl<'a> PlanExpressionValidator<'a> {
         expression: &ProjectExpr,
         input: &NodeFacts,
     ) -> Result<OutputFact, QueryPlanError> {
-        let (value_type, execution_type, nullable) = match expression.expression() {
-            // A projection may forward any output, a DISTINCT key too.
-            ExecutionExpr::Output(output) => {
-                let fact = input.output(*output)?;
-                (fact.value_type, fact.execution_type, fact.nullable)
-            }
-            ExecutionExpr::DecimalOutput { output, .. } => {
-                // Checks the decimal type against the output's.
-                let _ = self.expression_type(
-                    expression.expression(),
-                    input,
-                    ScalarSemantics::Exact,
-                )?;
-                let fact = input.output(*output)?;
-                (fact.value_type, fact.execution_type, fact.nullable)
-            }
-            value => {
-                let value_type =
-                    self.expression_type(value, input, ScalarSemantics::Exact)?;
-                // A NUMERIC runtime value binds as an approximate Float64
-                // (`ExecutionScalarRepr::for_runtime_value`), so no output
-                // carries it as the NUMERIC its column declares. A constant
-                // has its exact fixed decimal (`ExecutionExpr::DecimalValue`).
-                if matches!(value, ExecutionExpr::Value(_))
-                    && value_type.type_oid == pg_sys::NUMERICOID
-                {
-                    return Err(QueryPlanError::UnsupportedRuntimeValueType);
+        let (value_type, execution_type, nullable, bpchar_null_only) =
+            match expression.expression() {
+                // A projection may forward any output, a DISTINCT key too.
+                ExecutionExpr::Output(output) => {
+                    let fact = input.output(*output)?;
+                    (
+                        fact.value_type,
+                        fact.execution_type,
+                        fact.nullable,
+                        fact.bpchar_null_only,
+                    )
                 }
-                let execution_type =
-                    value.execution_type_hint().unwrap_or(value_type);
-                (value_type, execution_type, true)
-            }
-        };
+                ExecutionExpr::DecimalOutput { output, .. } => {
+                    // Checks the decimal type against the output's.
+                    let _ = self.expression_type(
+                        expression.expression(),
+                        input,
+                        ScalarSemantics::Exact,
+                    )?;
+                    let fact = input.output(*output)?;
+                    (
+                        fact.value_type,
+                        fact.execution_type,
+                        fact.nullable,
+                        fact.bpchar_null_only,
+                    )
+                }
+                value => {
+                    let value_type =
+                        self.expression_type(value, input, ScalarSemantics::Exact)?;
+                    // A NUMERIC runtime value binds as an approximate Float64
+                    // (`ExecutionScalarRepr::for_runtime_value`), so no output
+                    // carries it as the NUMERIC its column declares. A constant
+                    // has its exact fixed decimal (`ExecutionExpr::DecimalValue`).
+                    if matches!(value, ExecutionExpr::Value(_))
+                        && value_type.type_oid == pg_sys::NUMERICOID
+                    {
+                        return Err(QueryPlanError::UnsupportedRuntimeValueType);
+                    }
+                    let execution_type =
+                        self.expression_execution_type(value, value_type, input)?;
+                    let bpchar_null_only = value_type.type_oid == pg_sys::BPCHAROID
+                        && self.bpchar_width(value, input).is_null_only();
+                    (value_type, execution_type, true, bpchar_null_only)
+                }
+            };
         if value_type != expression.result_type() {
             return Err(QueryPlanError::TupleLayoutTypeMismatch);
         }
@@ -557,6 +587,7 @@ impl<'a> PlanExpressionValidator<'a> {
             value_type,
             execution_type,
             nullable,
+            bpchar_null_only,
         })
     }
 
@@ -567,8 +598,18 @@ impl<'a> PlanExpressionValidator<'a> {
         facts
             .columns
             .iter()
-            .find(|candidate| candidate.same_storage_column(column))
-            .map(|_| column.value_type)
+            .find(|candidate| {
+                candidate.same_storage_column(column)
+                    && column.has_binary_compatible_value()
+            })
+            .map(|_| {
+                if column.value_type.type_oid == pg_sys::BPCHAROID {
+                    BpcharWidth::for_type(column.declared_type)
+                        .execution_type(column.value_type)
+                } else {
+                    column.value_type
+                }
+            })
             .ok_or(QueryPlanError::MismatchedJoinKey)
     }
 
@@ -578,13 +619,63 @@ impl<'a> PlanExpressionValidator<'a> {
     ) -> Result<ExprType, QueryPlanError> {
         match value {
             RelationValueRef::Column(column) => Self::column_type(column, facts),
-            RelationValueRef::Output { output, value_type } => facts
+            RelationValueRef::Output {
+                output,
+                value_type,
+                execution_type,
+            } => facts
                 .outputs
                 .get(output.index())
                 .and_then(|fact| *fact)
-                .filter(|fact| fact.value_type == value_type)
-                .map(|_| value_type)
+                .filter(|fact| {
+                    RelationValueRef::for_output(
+                        output,
+                        fact.value_type,
+                        fact.execution_type,
+                        value_type,
+                    ) == Some(value)
+                })
+                .map(|_| execution_type)
                 .ok_or(QueryPlanError::MismatchedJoinKey),
+        }
+    }
+
+    fn expression_execution_type(
+        &self,
+        expression: &ExecutionExpr,
+        value_type: ExprType,
+        facts: &NodeFacts,
+    ) -> Result<ExprType, QueryPlanError> {
+        match expression {
+            ExecutionExpr::Output(output)
+            | ExecutionExpr::DecimalOutput { output, .. } => {
+                Ok(facts.output(*output)?.execution_type)
+            }
+            value if value_type.type_oid == pg_sys::BPCHAROID => {
+                Ok(self.bpchar_width(value, facts).execution_type(value_type))
+            }
+            value => Ok(value.execution_type_hint().unwrap_or(value_type)),
+        }
+    }
+
+    /// Aggregate semantics are selected by the proven execution type of a
+    /// NUMERIC or BPCHAR argument, such as the product of two bounded columns
+    /// or a `CASE`/`Output` preserving a `character(n)` width.
+    fn aggregate_argument_type(
+        &self,
+        argument: &ExecutionExpr,
+        input: &NodeFacts,
+    ) -> Result<ExprType, QueryPlanError> {
+        let value_type =
+            self.expression_type(argument, input, ScalarSemantics::Exact)?;
+        match value_type.type_oid {
+            pg_sys::NUMERICOID => Ok(argument
+                .decimal_type()
+                .map_or(value_type, FixedDecimalType::value_type)),
+            pg_sys::BPCHAROID => Ok(self
+                .bpchar_width(argument, input)
+                .execution_type(value_type)),
+            _ => Ok(value_type),
         }
     }
 
@@ -607,7 +698,7 @@ impl<'a> PlanExpressionValidator<'a> {
             }
             value => Ok((
                 value_type,
-                value.execution_type_hint().unwrap_or(value_type),
+                self.expression_execution_type(value, value_type, facts)?,
             )),
         }
     }

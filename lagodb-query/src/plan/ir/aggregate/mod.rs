@@ -386,6 +386,17 @@ impl GroupExpr {
             ExecutionExpr::DecimalOutput { decimal_type, .. } => {
                 decimal_type.value_type() == execution_type
             }
+            expression if result_type.type_oid == pg_sys::BPCHAROID => {
+                expression.result_type_hint() == Some(result_type)
+                    && execution_type.type_oid == pg_sys::BPCHAROID
+                    && execution_type.collation == result_type.collation
+                    && (result_type.typmod == -1
+                        || result_type.typmod == execution_type.typmod)
+                    && expression
+                        .bpchar_width()
+                        .semantics()
+                        .is_none_or(|width| width.typmod() == execution_type.typmod)
+            }
             expression => {
                 expression.result_type_hint() == Some(result_type)
                     && expression.execution_type_hint() == Some(execution_type)

@@ -10,35 +10,33 @@ use super::{ExpressionDecline, ExpressionPlanResult, QueryExpressionPlanner};
 
 impl QueryExpressionPlanner {
     /// Inspect a direct join-key value without changing the eventual scan
-    /// projection: a scan column through type-preserving RelabelType
-    /// wrappers, or an imported subquery's column read as its output in the
-    /// output's own type. PlaceHolderVar remains outside the query executor
-    /// contract.
+    /// projection: a scan column through type-preserving RelabelType (or
+    /// scan/join-level no-op PlaceHolderVar) wrappers, or an imported
+    /// subquery's column read as its output in the output's own type (or a
+    /// binary-compatible `varchar`/`text` -> `text` relabel). Complex
+    /// PlaceHolderVar expressions remain outside the query executor contract.
     pub(in crate::query_host::planning) unsafe fn inspect_join_value(
         &self,
         source_root: *mut pg_sys::PlannerInfo,
         expression: *mut pg_sys::Expr,
     ) -> ExpressionPlanResult<RelationValueRef> {
-        let direct = unsafe { Self::unwrap_relabel(expression) };
-        if unsafe { (*direct).type_ } != pg_sys::NodeTag::T_Var {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        let var = unsafe { &*direct.cast::<pg_sys::Var>() };
-        if var.varlevelsup != 0 || var.varattno <= 0 {
-            return Err(ExpressionDecline::UnsupportedSource);
-        }
+        let var = unsafe {
+            Self::direct_column_var(expression)
+                .ok_or(ExpressionDecline::InvalidShape)?
+        };
+        let var = unsafe { &*var };
         let Some(scan) = self.sources.resolve(source_root, var.varno) else {
             let output = self
                 .sources
                 .relation_output(source_root, var.varno, var.varattno)
                 .ok_or(ExpressionDecline::UnsupportedSource)?;
-            if output.value_type() != Self::expr_type(expression) {
-                return Err(ExpressionDecline::UnsupportedSemantics);
-            }
-            return Ok(RelationValueRef::Output {
-                output: output.output(),
-                value_type: output.value_type(),
-            });
+            return RelationValueRef::for_output(
+                output.output(),
+                output.value_type(),
+                output.execution_type(),
+                Self::expr_type(expression),
+            )
+            .ok_or(ExpressionDecline::UnsupportedSemantics);
         };
         let declared_type = ExprType {
             type_oid: var.vartype,

@@ -100,10 +100,28 @@ impl PgPredicateAdmission {
         source: &Type,
         utf8: Option<Utf8ServerEncoding>,
     ) -> bool {
-        matches!(
+        // `bpcharlike` binds directly to `textlike` (`pg_proc.dat`) and
+        // matches raw stored UTF-8 bytes without stripping trailing spaces, so
+        // `prefix` must stay an unpadded `text` literal rather than going
+        // through `PgValueType::Bpchar` width canonicalization.
+        let string_types = matches!(
             Self::pg_value_type(column, prefix, utf8),
             Some(PgValueType::String)
-        ) && matches!(source, Type::Primitive(PrimitiveType::String))
+        ) || (utf8.is_some()
+            && matches!(
+                (
+                    PgOid::from(column.declared_type.type_oid),
+                    PgOid::from(column.value_type.type_oid),
+                    PgOid::from(prefix.value_type.type_oid),
+                ),
+                (
+                    PgOid::BuiltIn(PgBuiltInOids::BPCHAROID),
+                    PgOid::BuiltIn(PgBuiltInOids::BPCHAROID),
+                    PgOid::BuiltIn(PgBuiltInOids::TEXTOID),
+                )
+            ));
+        string_types
+            && matches!(source, Type::Primitive(PrimitiveType::String))
             && PredicateCapabilities::supports_starts_with(PredicateValueKind::String)
             && unsafe {
                 PgTextComparisonSemantics::for_equality_collation(

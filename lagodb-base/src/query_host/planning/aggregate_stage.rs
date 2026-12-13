@@ -466,8 +466,9 @@ impl<'a> AggregateStageBuilder<'a> {
         let pulled = unsafe {
             pg_sys::pull_var_clause(
                 expression,
-                (pg_sys::PVC_INCLUDE_AGGREGATES | pg_sys::PVC_RECURSE_WINDOWFUNCS)
-                    as c_int,
+                (pg_sys::PVC_INCLUDE_AGGREGATES
+                    | pg_sys::PVC_RECURSE_WINDOWFUNCS
+                    | pg_sys::PVC_INCLUDE_PLACEHOLDERS) as c_int,
             )
         };
         for index in 0..unsafe { pg_sys::list_length(pulled) } {
@@ -580,14 +581,7 @@ impl<'a> AggregateStageBuilder<'a> {
                 )
             }))
             .chain(self.scalars.iter().map(|(expression, value)| {
-                (
-                    *expression,
-                    OutputValue::new(
-                        value.output(),
-                        value.value_type(),
-                        value.execution_type(),
-                    ),
-                )
+                (*expression, value.rebound(value.output()))
             }));
         UpperOutputCatalog::new(entries)
     }
