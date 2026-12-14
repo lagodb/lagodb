@@ -397,6 +397,16 @@ impl GroupExpr {
                         .semantics()
                         .is_none_or(|width| width.typmod() == execution_type.typmod)
             }
+            expression
+                if result_type.type_oid == pg_sys::NUMERICOID
+                    && execution_type.type_oid == pg_sys::FLOAT8OID =>
+            {
+                expression.result_type_hint() == Some(result_type)
+                    && result_type.typmod == -1
+                    && result_type.collation == pg_sys::InvalidOid
+                    && execution_type.typmod == -1
+                    && execution_type.collation == pg_sys::InvalidOid
+            }
             expression => {
                 expression.result_type_hint() == Some(result_type)
                     && expression.execution_type_hint() == Some(execution_type)

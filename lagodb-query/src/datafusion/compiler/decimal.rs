@@ -113,11 +113,12 @@ impl DataFusionExpressionCompiler<'_> {
     }
 
     /// Compile the operands of a comparison. Fixed decimal operands of two
-    /// types compare in their lossless common type, so DataFusion's decimal
+    /// types compare in their lossless comparison type
+    /// (`FixedDecimalType::comparison_type`), so DataFusion's decimal
     /// comparison coercion never chooses the width or scale. A fixed decimal
     /// compared with an operand of no fixed type compares in Float64:
-    /// validation admits that pair only in HAVING, against an approximate
-    /// Float64 result (`ScalarSemantics::numeric_repr_comparison`).
+    /// validation admits that pair only against an approximate Float64 result
+    /// (`ScalarSemantics::numeric_repr_comparison`).
     pub(super) fn comparison_operands(
         &self,
         left: &ExecutionExpr,
@@ -126,8 +127,8 @@ impl DataFusionExpressionCompiler<'_> {
         match (left.decimal_type(), right.decimal_type()) {
             (Some(left_type), Some(right_type)) if left_type != right_type => {
                 let common = left_type
-                    .common(right_type)
-                    .expect("validated decimal comparison has a common type")
+                    .comparison_type(right_type)
+                    .expect("validated decimal comparison has a comparison type")
                     .data_type();
                 Ok((
                     self.compile_cast(left, &common)?,

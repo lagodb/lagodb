@@ -81,6 +81,70 @@ pub(super) struct HavingInitPlan {
 }
 
 impl RelationTreePlanner {
+    /// Record every `PARAM_EXEC` id set by a provably uncorrelated non-CTE
+    /// InitPlan visible to `level` and its enclosing query levels.
+    ///
+    /// PostgreSQL allows an indirectly correlated subquery (referencing an
+    /// ancestor above its immediate parent) to become an `InitPlan`
+    /// (`build_subplan`, subselect.c). While a subquery is planned, every
+    /// outer-row reference from it or its descendants is recorded in the
+    /// owning ancestor's `plan_params`, and recursive CTE worktables carry
+    /// `wt_param_id >= 0` (`SS_identify_outer_params`, subselect.c). An
+    /// InitPlan of `level` is therefore provably uncorrelated when `level` is
+    /// not below a removed correlation, has no worktable parameter, and no
+    /// strict ancestor above it has `plan_params` or a worktable parameter.
+    pub(super) unsafe fn register_uncorrelated_init_plans(
+        &mut self,
+        mut level: *mut pg_sys::PlannerInfo,
+    ) {
+        while !level.is_null() {
+            let init_plans = unsafe { (*level).init_plans };
+            if !init_plans.is_null()
+                && unsafe { self.is_uncorrelated_initplan_level(level) }
+            {
+                for index in 0..unsafe { pg_sys::list_length(init_plans) } {
+                    let subplan = unsafe {
+                        &*pg_sys::list_nth(init_plans, index)
+                            .cast::<pg_sys::SubPlan>()
+                    };
+                    if !subplan.parParam.is_null()
+                        || subplan.subLinkType == pg_sys::SubLinkType::CTE_SUBLINK
+                    {
+                        continue;
+                    }
+                    let set_params = subplan.setParam;
+                    for param_index in 0..unsafe { pg_sys::list_length(set_params) } {
+                        let param_id =
+                            unsafe { pg_sys::list_nth_int(set_params, param_index) };
+                        self.expressions
+                            .add_uncorrelated_initplan_parameter(param_id);
+                    }
+                }
+            }
+            level = unsafe { (*level).parent_root };
+        }
+    }
+
+    unsafe fn is_uncorrelated_initplan_level(
+        &self,
+        level: *mut pg_sys::PlannerInfo,
+    ) -> bool {
+        if self.reads_removed_correlation(level)
+            || unsafe { (*level).wt_param_id } >= 0
+        {
+            return false;
+        }
+        let mut ancestor = unsafe { (*level).parent_root };
+        while !ancestor.is_null() {
+            let planner = unsafe { &*ancestor };
+            if !planner.plan_params.is_null() || planner.wt_param_id >= 0 {
+                return false;
+            }
+            ancestor = planner.parent_root;
+        }
+        true
+    }
+
     /// The scalar InitPlans of `root`'s level its HAVING alone reads that
     /// the tree computes (see the module), each built as one row. `None`
     /// when one the tree computes cannot be built; one it leaves is

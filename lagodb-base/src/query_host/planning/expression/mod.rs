@@ -2,6 +2,7 @@
 
 mod bpchar;
 mod decimal;
+mod decimal_bound;
 mod decimal_function;
 mod fallback;
 mod join_key;
@@ -22,7 +23,7 @@ use lagodb_core::expr::{
 };
 use lagodb_core::query_contract::{OutputId, ScanId};
 use lagodb_query::plan::{
-    BpcharWidth, ExecutionExpr, ExecutionScalarRepr, FixedDecimalType,
+    BpcharWidth, ExecutionExpr, ExecutionScalarRepr, FixedDecimalType, NumericRepr,
     ScalarSemantics,
 };
 use pgrx::pg_sys;
@@ -87,6 +88,11 @@ impl QueryExpressionPlanner {
         self.sources.add_unset_parameter(parameter);
     }
 
+    /// Record a PARAM_EXEC id set by a provably uncorrelated InitPlan.
+    pub(super) fn add_uncorrelated_initplan_parameter(&mut self, parameter: c_int) {
+        self.sources.add_uncorrelated_initplan_parameter(parameter);
+    }
+
     /// The planner scope whose subquery column reads `output`.
     pub(super) fn output_root(
         &self,
@@ -139,29 +145,41 @@ impl QueryExpressionPlanner {
         value.bpchar_width_with(&|output| self.output_bpchar_width(output, scope))
     }
 
-    /// The engine type `value`, lowered in `scope`, executes in. An output
-    /// or a runtime value carries no type of its own; it executes in its
-    /// producer's or its slot's. A NUMERIC runtime value has none: it binds
-    /// as an approximate Float64 ([`ExecutionScalarRepr::for_runtime_value`]).
-    pub(super) fn execution_type(
+    /// The engine representation of a lowered NUMERIC `value` in `scope`.
+    pub(super) fn numeric_repr(
         &self,
         value: &ExecutionExpr,
         scope: ExpressionScope<'_>,
-    ) -> Option<ExprType> {
-        match *value {
-            ExecutionExpr::Output(output)
-            | ExecutionExpr::DecimalOutput { output, .. } => {
+    ) -> Option<NumericRepr> {
+        value.numeric_repr(|leaf| match *leaf {
+            ExecutionExpr::Output(output) => {
                 self.output_execution_type(output, scope)
             }
             ExecutionExpr::Value(value) => self
                 .runtime_specs
                 .get(value.index())
-                .map(|spec| spec.value_type)
-                .filter(|value_type| value_type.type_oid != pg_sys::NUMERICOID),
-            ref value => value.execution_type_with(&|output| {
-                self.output_bpchar_width(output, scope)
-            }),
-        }
+                .map(|spec| spec.value_type),
+            _ => None,
+        })
+    }
+
+    /// The engine type `value`, lowered in `scope`, executes in. Delegates to
+    /// [`ExecutionExpr::execution_type_with`] so planning and decoded-plan
+    /// validation derive identical execution types.
+    pub(super) fn execution_type(
+        &self,
+        value: &ExecutionExpr,
+        scope: ExpressionScope<'_>,
+    ) -> Option<ExprType> {
+        value.execution_type_with(
+            &|output| self.output_execution_type(output, scope),
+            &|output| self.output_bpchar_width(output, scope),
+            &|runtime| {
+                self.runtime_specs
+                    .get(runtime.index())
+                    .map(|spec| spec.value_type)
+            },
+        )
     }
 
     /// The value of `expression`, lowered in `scope`, that an output column
@@ -266,8 +284,8 @@ impl QueryExpressionPlanner {
             return unsafe {
                 self.lower_exact(
                     expression.cast(),
-                    scope.with_predicate(scope.scalar_domain()),
-                    scope.scalar_domain(),
+                    scope.with_predicate(PredicateDomain::Exact),
+                    PredicateDomain::Exact,
                 )
             };
         }
@@ -295,10 +313,9 @@ impl QueryExpressionPlanner {
         {
             return Ok(integer);
         }
-        // HAVING arithmetic over an approximate integer AVG, variance or
-        // standard deviation result executes in Float64.
-        if scope.scalar_domain() == PredicateDomain::Having
-            && type_oid == pg_sys::NUMERICOID
+        // Arithmetic over an approximate integer AVG, variance or standard
+        // deviation result executes in DataFusion's native IEEE Float64.
+        if type_oid == pg_sys::NUMERICOID
             && unsafe { (*expression).type_ } == pg_sys::NodeTag::T_OpExpr
             && let Ok(float) = self.attempt(|planner| unsafe {
                 planner.lower_float_numeric_arithmetic(expression.cast(), scope)
@@ -307,7 +324,7 @@ impl QueryExpressionPlanner {
             return Ok(float);
         }
         if let Ok(native) = self.attempt(|planner| unsafe {
-            planner.lower_native_shape(expression, scope, scope.scalar_domain())
+            planner.lower_native_shape(expression, scope, PredicateDomain::Exact)
         }) {
             return Ok(native);
         }
@@ -394,6 +411,11 @@ impl QueryExpressionPlanner {
     ) -> ExpressionPlanResult<ExecutionExpr> {
         if let Some(value) = unsafe { self.resolve_output(expression, scope) } {
             return Ok(value.clone());
+        }
+        if unsafe { (*expression).type_ } == pg_sys::NodeTag::T_CaseTestExpr {
+            return scope.case_test().cloned().ok_or(
+                ExpressionDecline::UnsupportedNode(pg_sys::NodeTag::T_CaseTestExpr),
+            );
         }
         let expression_ref = unsafe { PgExprRef::from_raw(expression) };
         match PgScalarExprRef::parse(expression_ref).map_err(|_| {
@@ -639,6 +661,18 @@ impl QueryExpressionPlanner {
         }
     }
 
+    /// Resolve a `CaseTestExpr` (optionally wrapped in `RelabelType`) to the
+    /// active simple-`CASE` test reference bound in `scope`.
+    pub(super) unsafe fn resolve_case_test<'s>(
+        expression: *mut pg_sys::Expr,
+        scope: ExpressionScope<'s>,
+    ) -> Option<&'s ExecutionExpr> {
+        (unsafe { (*Self::unwrap_relabel(expression)).type_ }
+            == pg_sys::NodeTag::T_CaseTestExpr)
+            .then(|| scope.case_test())
+            .flatten()
+    }
+
     /// Resolve the type used to select an exact predicate domain. PostgreSQL's
     /// declared type remains authoritative except when an input's output
     /// keeps a fixed decimal execution type that PostgreSQL's type erased: an
@@ -648,7 +682,9 @@ impl QueryExpressionPlanner {
         expression: *mut pg_sys::Expr,
         scope: ExpressionScope<'_>,
     ) -> ExprType {
-        unsafe { self.resolve_output(expression, scope) }
+        let resolved = unsafe { self.resolve_output(expression, scope) }
+            .or_else(|| unsafe { Self::resolve_case_test(expression, scope) });
+        resolved
             .and_then(ExecutionExpr::decimal_type)
             .map_or_else(|| Self::expr_type(expression), FixedDecimalType::value_type)
     }

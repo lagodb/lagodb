@@ -92,7 +92,9 @@ pub(in crate::query_host::planning) struct ExpressionScope<'a> {
     source_root: *mut pg_sys::PlannerInfo,
     input: ExpressionInput<'a>,
     predicate: Option<PredicateDomain>,
-    scalar_domain: PredicateDomain,
+    /// Active `CaseTestExpr` target while lowering a simple `CASE`'s `WHEN`
+    /// condition; `None` outside simple-CASE `WHEN` clauses.
+    case_test: Option<&'a ExecutionExpr>,
 }
 
 /// The row an expression reads.
@@ -118,7 +120,7 @@ impl<'a> ExpressionScope<'a> {
             source_root,
             input: ExpressionInput::Relation { extra: None },
             predicate: None,
-            scalar_domain: PredicateDomain::Exact,
+            case_test: None,
         }
     }
 
@@ -130,7 +132,7 @@ impl<'a> ExpressionScope<'a> {
             source_root,
             input: ExpressionInput::Relation { extra: None },
             predicate: Some(domain),
-            scalar_domain: domain,
+            case_test: None,
         }
     }
 
@@ -144,7 +146,7 @@ impl<'a> ExpressionScope<'a> {
             source_root,
             input: ExpressionInput::Relation { extra: Some(extra) },
             predicate: None,
-            scalar_domain: PredicateDomain::Exact,
+            case_test: None,
         }
     }
 
@@ -158,7 +160,7 @@ impl<'a> ExpressionScope<'a> {
             source_root,
             input: ExpressionInput::Relation { extra: Some(extra) },
             predicate: Some(domain),
-            scalar_domain: domain,
+            case_test: None,
         }
     }
 
@@ -172,7 +174,7 @@ impl<'a> ExpressionScope<'a> {
             source_root,
             input: ExpressionInput::Outputs(outputs),
             predicate: Some(domain),
-            scalar_domain: domain,
+            case_test: None,
         }
     }
 
@@ -186,7 +188,7 @@ impl<'a> ExpressionScope<'a> {
             source_root,
             input: ExpressionInput::Outputs(outputs),
             predicate: None,
-            scalar_domain: PredicateDomain::Exact,
+            case_test: None,
         }
     }
 
@@ -195,7 +197,7 @@ impl<'a> ExpressionScope<'a> {
             source_root: self.source_root,
             input: self.input,
             predicate: None,
-            scalar_domain: self.scalar_domain,
+            case_test: self.case_test,
         }
     }
 
@@ -204,7 +206,22 @@ impl<'a> ExpressionScope<'a> {
             source_root: self.source_root,
             input: self.input,
             predicate: Some(domain),
-            scalar_domain: domain,
+            case_test: self.case_test,
+        }
+    }
+
+    pub(super) fn with_case_test<'b>(
+        self,
+        case_test: &'b ExecutionExpr,
+    ) -> ExpressionScope<'b>
+    where
+        'a: 'b,
+    {
+        ExpressionScope {
+            source_root: self.source_root,
+            input: self.input,
+            predicate: self.predicate,
+            case_test: Some(case_test),
         }
     }
 
@@ -229,8 +246,8 @@ impl<'a> ExpressionScope<'a> {
         self.predicate
     }
 
-    pub(super) const fn scalar_domain(self) -> PredicateDomain {
-        self.scalar_domain
+    pub(super) const fn case_test(self) -> Option<&'a ExecutionExpr> {
+        self.case_test
     }
 }
 

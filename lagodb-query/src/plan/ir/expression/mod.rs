@@ -279,9 +279,10 @@ impl ExecutionExpr {
     /// NUMERIC operator. A fixed decimal value types itself
     /// ([`Self::decimal_type`]); an output takes its engine type from
     /// `leaf_type`, its execution type, and a NUMERIC runtime value is
-    /// [`NumericRepr::Float64Value`]. HAVING Float64 arithmetic and
-    /// conditionals derive theirs from their operands
-    /// ([`Self::common_float`]); any other value takes its execution type.
+    /// [`NumericRepr::Float64Value`]. Float64 arithmetic and conditionals
+    /// derive theirs from their operands ([`Self::common_float`]); any other
+    /// value takes its own static execution type without calling
+    /// [`Self::execution_type_with`].
     pub fn numeric_repr(
         &self,
         leaf_type: impl Fn(&Self) -> Option<ExprType>,
@@ -306,11 +307,19 @@ impl ExecutionExpr {
                 value_type
             }
             Self::Output(_) => leaf_type(self)?,
+            Self::Relabel { value, result_type }
+                if result_type.type_oid == pg_sys::NUMERICOID
+                    && result_type.typmod == -1
+                    && result_type.collation == pg_sys::InvalidOid =>
+            {
+                return value.numeric_repr_with(leaf_type);
+            }
             Self::Function {
                 kind:
                     ScalarFunctionKind::Add
                     | ScalarFunctionKind::Subtract
-                    | ScalarFunctionKind::Multiply,
+                    | ScalarFunctionKind::Multiply
+                    | ScalarFunctionKind::Divide,
                 arguments,
                 result_type,
                 ..
@@ -347,7 +356,10 @@ impl ExecutionExpr {
                     leaf_type,
                 );
             }
-            _ => self.execution_type_hint()?,
+            Self::Function {
+                kind, result_type, ..
+            } => kind.execution_result_type().unwrap_or(*result_type),
+            _ => self.result_type_hint()?,
         };
         match NumericRepr::for_execution_type(execution_type)? {
             NumericRepr::Decimal(_) => None,
@@ -356,24 +368,25 @@ impl ExecutionExpr {
     }
 
     /// The representation of conditional branches without a common fixed
-    /// type: Float64 when every branch is Float64 or a runtime value and one
-    /// is Float64, a runtime value when all are. A branch in another
-    /// representation has no common one, so the conditional declines.
+    /// type: Float64 when every branch is Float64 or a runtime value and at
+    /// least one is Float64, and a runtime value, like a bare parameter, when
+    /// every branch is one. Such a value compares as a runtime value does
+    /// but has no execution type of its own, so it is never an output. A
+    /// branch with an exact decimal or integer representation declines,
+    /// since Float64 would make it approximate.
     fn common_float<'a>(
         branches: impl Iterator<Item = &'a ExecutionExpr>,
         leaf_type: &dyn Fn(&Self) -> Option<ExprType>,
     ) -> Option<NumericRepr> {
         let mut common = None;
         for branch in branches {
-            let repr = branch.numeric_repr_with(leaf_type)?;
-            if !matches!(repr, NumericRepr::Float64 | NumericRepr::Float64Value) {
-                return None;
+            match branch.numeric_repr_with(leaf_type)? {
+                NumericRepr::Float64 => common = Some(NumericRepr::Float64),
+                NumericRepr::Float64Value => {
+                    common.get_or_insert(NumericRepr::Float64Value);
+                }
+                NumericRepr::Decimal(_) | NumericRepr::Integer(_) => return None,
             }
-            common = Some(if common == Some(NumericRepr::Float64) {
-                NumericRepr::Float64
-            } else {
-                repr
-            });
         }
         common
     }
@@ -388,12 +401,70 @@ impl ExecutionExpr {
         })
     }
 
-    /// The engine type of this value: the fixed decimal execution type for
-    /// NUMERIC, a native function's own result type
-    /// ([`ScalarFunctionKind::execution_result_type`]), a proven `character(n)`
-    /// width for `bpchar`, otherwise the PostgreSQL type.
+    /// The engine execution type of this expression, resolving leaf `Output`
+    /// and `Value` facts from the caller.
+    ///
+    /// Leaf facts flow strictly one way into `decimal_type`, `numeric_repr`
+    /// and `bpchar_width`, and from there to the composite execution type. A
+    /// NUMERIC runtime value, bare or a conditional over runtime values alone,
+    /// has no standalone execution type.
+    pub fn execution_type_with(
+        &self,
+        output_execution_type: &dyn Fn(OutputId) -> Option<ExprType>,
+        output_bpchar_width: &dyn Fn(OutputId) -> Option<BpcharWidth>,
+        runtime_value_type: &dyn Fn(RuntimeValueId) -> Option<ExprType>,
+    ) -> Option<ExprType> {
+        if let Some(decimal_type) = self.decimal_type() {
+            return Some(decimal_type.value_type());
+        }
+        match self {
+            Self::Output(output) => {
+                return output_execution_type(*output);
+            }
+            Self::Value(value) => {
+                return runtime_value_type(*value)
+                    .filter(|value_type| value_type.type_oid != pg_sys::NUMERICOID);
+            }
+            Self::Function { kind, .. } => {
+                if let Some(execution_type) = kind.execution_result_type() {
+                    return Some(execution_type);
+                }
+            }
+            _ => {}
+        }
+        let value_type = self.result_type_hint()?;
+        if value_type.type_oid == pg_sys::BPCHAROID {
+            return Some(
+                self.bpchar_width_with(output_bpchar_width)
+                    .execution_type(value_type),
+            );
+        }
+        if value_type.type_oid == pg_sys::NUMERICOID {
+            let repr = self.numeric_repr_with(&|leaf| match *leaf {
+                Self::Output(output) => output_execution_type(output),
+                Self::Value(value) => runtime_value_type(value),
+                _ => None,
+            });
+            match repr {
+                Some(NumericRepr::Float64) => {
+                    return Some(ExprType {
+                        type_oid: pg_sys::FLOAT8OID,
+                        typmod: -1,
+                        collation: pg_sys::InvalidOid,
+                    });
+                }
+                // Runtime values alone, as a bare NUMERIC runtime value.
+                Some(NumericRepr::Float64Value) => return None,
+                _ => {}
+            }
+        }
+        Some(value_type)
+    }
+
+    /// The engine type of this value provable from its structure alone,
+    /// without input output or runtime-value facts.
     pub fn execution_type_hint(&self) -> Option<ExprType> {
-        self.execution_type_with(&|_| None)
+        self.execution_type_with(&|_| None, &|_| None, &|_| None)
     }
 
     /// PostgreSQL-style per-tuple operator units used by the central query

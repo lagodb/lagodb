@@ -181,29 +181,4 @@ impl ExecutionExpr {
     pub fn bpchar_width(&self) -> BpcharWidth {
         self.bpchar_width_with(&|_| None)
     }
-
-    /// The engine execution type of this expression, resolving any `Output`'s
-    /// `bpchar` width through `output_width`.
-    pub fn execution_type_with(
-        &self,
-        output_width: &dyn Fn(OutputId) -> Option<BpcharWidth>,
-    ) -> Option<ExprType> {
-        if let Self::Function { kind, .. } = self
-            && let Some(execution_type) = kind.execution_result_type()
-        {
-            return Some(execution_type);
-        }
-        if let Some(decimal_type) = self.decimal_type() {
-            return Some(decimal_type.value_type());
-        }
-        let value_type = self.result_type_hint()?;
-        if value_type.type_oid == pg_sys::BPCHAROID {
-            Some(
-                self.bpchar_width_with(output_width)
-                    .execution_type(value_type),
-            )
-        } else {
-            Some(value_type)
-        }
-    }
 }

@@ -6,15 +6,16 @@
 //! execution type from the expression structure, so a decoded plan cannot
 //! claim a type whose values its operands could overflow. A comparison
 //! operand may instead execute as an integer or Float64 ([`NumericRepr`]),
-//! and HAVING `+ - *` over an approximate Float64 result computes in Float64.
+//! and `+ - * /` or conditionals over an approximate Float64 result compute
+//! in Float64.
 
 use lagodb_core::expr::{ExprType, RuntimeValueSource};
 use pgrx::pg_sys;
 
 use super::{NodeFacts, PlanExpressionValidator};
 use crate::plan::ir::{
-    DecimalBound, DecimalOperator, DecimalRounding, ExecutionExpr, FixedDecimalType,
-    NumericRepr, QueryPlanError, ScalarFunctionKind, ScalarSemantics,
+    CaseWhen, DecimalBound, DecimalOperator, DecimalRounding, ExecutionExpr,
+    FixedDecimalType, NumericRepr, QueryPlanError, ScalarSemantics,
 };
 
 impl PlanExpressionValidator<'_> {
@@ -129,14 +130,12 @@ impl PlanExpressionValidator<'_> {
         Ok(result_type)
     }
 
-    /// HAVING `+ - *` computed in Float64 because an operand is an
+    /// NUMERIC `+ - * /` computed in Float64 because an operand is an
     /// approximate Float64 result ([`NumericRepr::Float64`]); the other
     /// operand may be in any NUMERIC representation and is converted to
-    /// Float64. Division declines: PostgreSQL raises on a zero divisor, where
-    /// Float64 returns an infinity or NaN.
+    /// Float64, inheriting DataFusion's native IEEE float8 arithmetic.
     pub(super) fn validate_float_numeric_arithmetic(
         &self,
-        kind: ScalarFunctionKind,
         arguments: &[ExecutionExpr],
         input_collation: pg_sys::Oid,
         result_type: ExprType,
@@ -146,8 +145,7 @@ impl PlanExpressionValidator<'_> {
         let [left, right] = arguments else {
             return Err(QueryPlanError::UnsupportedPredicate);
         };
-        if domain != ScalarSemantics::Having
-            || kind == ScalarFunctionKind::Divide
+        if domain != ScalarSemantics::Exact
             || input_collation != pg_sys::InvalidOid
             || result_type != Self::numeric_type()
         {
@@ -160,6 +158,76 @@ impl PlanExpressionValidator<'_> {
             self.numeric_repr(right, facts),
         ];
         if reprs.contains(&None) || !reprs.contains(&Some(NumericRepr::Float64)) {
+            return Err(QueryPlanError::UnsupportedPredicate);
+        }
+        Ok(result_type)
+    }
+
+    /// Non-decimal NUMERIC `CASE`: every branch must have unconstrained
+    /// `numeric` PostgreSQL type and the CASE a Float64 representation: an
+    /// approximate Float64 branch with runtime values, or runtime values
+    /// alone, never an exact decimal/integer branch. Runtime values alone are
+    /// never an output (`project_fact`).
+    pub(super) fn validate_float_numeric_case(
+        &self,
+        expression: &ExecutionExpr,
+        when_then: &[CaseWhen],
+        else_expr: Option<&ExecutionExpr>,
+        result_type: ExprType,
+        facts: &NodeFacts,
+        domain: ScalarSemantics,
+    ) -> Result<ExprType, QueryPlanError> {
+        if domain != ScalarSemantics::Exact || result_type != Self::numeric_type() {
+            return Err(QueryPlanError::UnsupportedPredicate);
+        }
+        for branch in when_then {
+            self.validate_boolean(branch.when(), facts, domain)?;
+            if self.expression_type(branch.then(), facts, domain)? != result_type {
+                return Err(QueryPlanError::TupleLayoutTypeMismatch);
+            }
+        }
+        if let Some(else_expr) = else_expr
+            && self.expression_type(else_expr, facts, domain)? != result_type
+        {
+            return Err(QueryPlanError::TupleLayoutTypeMismatch);
+        }
+        if !matches!(
+            self.numeric_repr(expression, facts),
+            Some(NumericRepr::Float64 | NumericRepr::Float64Value)
+        ) {
+            return Err(QueryPlanError::UnsupportedPredicate);
+        }
+        Ok(result_type)
+    }
+
+    /// Non-decimal NUMERIC `COALESCE`: every argument must have unconstrained
+    /// `numeric` PostgreSQL type and the COALESCE a Float64 representation,
+    /// as [`Self::validate_float_numeric_case`] requires.
+    pub(super) fn validate_float_numeric_coalesce(
+        &self,
+        expression: &ExecutionExpr,
+        arguments: &[ExecutionExpr],
+        input_collation: pg_sys::Oid,
+        result_type: ExprType,
+        facts: &NodeFacts,
+        domain: ScalarSemantics,
+    ) -> Result<ExprType, QueryPlanError> {
+        if domain != ScalarSemantics::Exact
+            || arguments.is_empty()
+            || input_collation != pg_sys::InvalidOid
+            || result_type != Self::numeric_type()
+        {
+            return Err(QueryPlanError::UnsupportedPredicate);
+        }
+        for argument in arguments {
+            if self.expression_type(argument, facts, domain)? != result_type {
+                return Err(QueryPlanError::TupleLayoutTypeMismatch);
+            }
+        }
+        if !matches!(
+            self.numeric_repr(expression, facts),
+            Some(NumericRepr::Float64 | NumericRepr::Float64Value)
+        ) {
             return Err(QueryPlanError::UnsupportedPredicate);
         }
         Ok(result_type)

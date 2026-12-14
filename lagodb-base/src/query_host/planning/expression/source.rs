@@ -150,6 +150,10 @@ pub(in crate::query_host::planning) struct ExpressionSourceCatalog {
     /// every scope nested below the SubPlan's own (`SS_identify_outer_params`,
     /// subselect.c), so the set is the catalog's, not a scope's.
     unset_parameters: *mut pg_sys::Bitmapset,
+    /// PARAM_EXEC ids set by provably uncorrelated non-CTE InitPlans visible
+    /// to the imported query levels, proved from PostgreSQL's `plan_params`
+    /// and worktable state by `RelationTreePlanner`.
+    uncorrelated_initplan_parameters: *mut pg_sys::Bitmapset,
 }
 
 impl ExpressionSourceCatalog {
@@ -162,6 +166,7 @@ impl ExpressionSourceCatalog {
             scopes: Vec::new(),
             outputs: Vec::new(),
             unset_parameters: ptr::null_mut(),
+            uncorrelated_initplan_parameters: ptr::null_mut(),
         };
         catalog.add_relations(root, relations, runtime_outer_relids)?;
         Some(catalog)
@@ -220,6 +225,16 @@ impl ExpressionSourceCatalog {
     ) {
         self.unset_parameters =
             unsafe { pg_sys::bms_add_member(self.unset_parameters, parameter) };
+    }
+
+    /// Record a PARAM_EXEC id set by a provably uncorrelated InitPlan.
+    pub(in crate::query_host::planning) fn add_uncorrelated_initplan_parameter(
+        &mut self,
+        parameter: c_int,
+    ) {
+        self.uncorrelated_initplan_parameters = unsafe {
+            pg_sys::bms_add_member(self.uncorrelated_initplan_parameters, parameter)
+        };
     }
 
     /// Bind subquery RTI `rti` of `root`'s scope to the aggregate outputs its
@@ -342,6 +357,17 @@ impl ExpressionSourceCatalog {
     /// Whether PARAM_EXEC `parameter` has lost its setter.
     pub(super) fn is_unset_parameter(&self, parameter: c_int) -> bool {
         unsafe { pg_sys::bms_is_member(parameter, self.unset_parameters) }
+    }
+
+    /// Whether PARAM_EXEC `parameter` is set by a provably uncorrelated
+    /// non-CTE InitPlan.
+    pub(super) fn is_uncorrelated_initplan_parameter(
+        &self,
+        parameter: c_int,
+    ) -> bool {
+        unsafe {
+            pg_sys::bms_is_member(parameter, self.uncorrelated_initplan_parameters)
+        }
     }
 
     fn scope(

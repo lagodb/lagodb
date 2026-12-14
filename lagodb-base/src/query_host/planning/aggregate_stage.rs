@@ -450,7 +450,7 @@ impl<'a> AggregateStageBuilder<'a> {
         qual: *mut pg_sys::Node,
     ) -> Option<ExecutionExpr> {
         unsafe { self.add_referenced_aggregates(qual) }?;
-        unsafe { self.lower_over_outputs(qual, Some(PredicateDomain::Having)) }
+        unsafe { self.lower_over_outputs(qual, Some(PredicateDomain::Exact)) }
     }
 
     /// Add an output for every Aggref `expression` reads, window function

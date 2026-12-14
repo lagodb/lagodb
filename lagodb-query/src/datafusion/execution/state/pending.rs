@@ -52,12 +52,10 @@ impl PendingQueryExecution {
         } = request;
         let (fragment, layout, runtime_layout) = query.into_parts();
         let postgres = unsafe { PgExprRuntime::from_plan_state(parent) };
-        let mut runtime_values = unsafe {
+        let runtime_values = unsafe {
             RuntimeValueState::initialize(runtime_layout, runtime_bindings, parent)
         }
         .map_err(QueryExecutionError::RuntimeValues)?;
-        let econtext = unsafe { (*parent).ps_ExprContext };
-        unsafe { runtime_values.bind_initial_template(econtext) };
         // SAFETY: parent is the initialized host PlanState for this execution.
         let estate = unsafe { (*parent).state };
         let bound_scans = BoundTableScans::bind(scans, callbacks, estate)?;

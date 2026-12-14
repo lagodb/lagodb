@@ -252,10 +252,11 @@ impl RelationTreePlanner {
                         self.expressions.bpchar_width(&value, scope),
                     )
                 } else {
-                    let execution_type = self
-                        .expressions
-                        .execution_type(&value, scope)
-                        .unwrap_or(value_type);
+                    // A NUMERIC runtime value, bare or a CASE/COALESCE over
+                    // runtime values alone, has no execution type of its own,
+                    // so it is never an engine output.
+                    let execution_type =
+                        self.expressions.execution_type(&value, scope)?;
                     OutputValue::new(output, value_type, execution_type)
                 };
                 computed.push(ProjectExpr::new(value, value_type, output, true));

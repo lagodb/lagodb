@@ -896,6 +896,172 @@ ORDER BY group_id;
 DROP TABLE numeric_avg;
 
 -- ============================================================================
+-- Float64 NUMERIC propagation, division, simple CASE, and HAVING unification.
+-- ============================================================================
+
+-- Coefficient of variation over grouped integers: stddev_samp(int4) * 1.000,
+-- a HAVING simple CASE with Float64 division, and a CTE output CASE carrying
+-- the Float64 representation into an outer self-join (the top-level ORDER BY
+-- over Float64 NUMERIC stays in PG).
+CREATE TABLE inv_stats (
+    wh integer,
+    item integer,
+    moy integer,
+    qty integer
+) USING iceberg;
+INSERT INTO inv_stats VALUES
+    (1, 10, 1, 0), (1, 10, 1, 0), (1, 10, 1, 100),
+    (1, 10, 2, 0), (1, 10, 2, 0), (1, 10, 2, 60),
+    (1, 20, 1, 0), (1, 20, 1, 0),
+    (1, 20, 2, 5), (1, 20, 2, 5);
+
+EXPLAIN (COSTS OFF)
+WITH inv AS (
+    SELECT wh, item, moy, stdev, mean,
+           CASE mean WHEN 0 THEN NULL ELSE stdev / mean END AS cov
+    FROM (
+        SELECT wh, item, moy,
+               stddev_samp(qty) * 1.000 AS stdev,
+               avg(qty) AS mean
+        FROM inv_stats
+        GROUP BY wh, item, moy
+    ) AS foo
+    WHERE CASE mean WHEN 0 THEN 0 ELSE stdev / mean END > 1
+)
+SELECT inv1.wh, inv1.item, inv1.moy AS moy1,
+       inv1.mean::numeric(12, 4) AS mean1, inv1.cov::numeric(12, 4) AS cov1,
+       inv2.moy AS moy2,
+       inv2.mean::numeric(12, 4) AS mean2, inv2.cov::numeric(12, 4) AS cov2
+FROM inv AS inv1
+JOIN inv AS inv2 ON inv1.item = inv2.item AND inv1.wh = inv2.wh
+WHERE inv1.moy = 1 AND inv2.moy = 2
+ORDER BY inv1.wh, inv1.item, inv1.mean, inv1.cov;
+
+WITH inv AS (
+    SELECT wh, item, moy, stdev, mean,
+           CASE mean WHEN 0 THEN NULL ELSE stdev / mean END AS cov
+    FROM (
+        SELECT wh, item, moy,
+               stddev_samp(qty) * 1.000 AS stdev,
+               avg(qty) AS mean
+        FROM inv_stats
+        GROUP BY wh, item, moy
+    ) AS foo
+    WHERE CASE mean WHEN 0 THEN 0 ELSE stdev / mean END > 1
+)
+SELECT inv1.wh, inv1.item, inv1.moy AS moy1,
+       inv1.mean::numeric(12, 4) AS mean1, inv1.cov::numeric(12, 4) AS cov1,
+       inv2.moy AS moy2,
+       inv2.mean::numeric(12, 4) AS mean2, inv2.cov::numeric(12, 4) AS cov2
+FROM inv AS inv1
+JOIN inv AS inv2 ON inv1.item = inv2.item AND inv1.wh = inv2.wh
+WHERE inv1.moy = 1 AND inv2.moy = 2
+ORDER BY inv1.wh, inv1.item, inv1.mean, inv1.cov;
+
+-- Float64-derived NUMERIC division inside a derived subquery follows
+-- DataFusion's native IEEE semantics: finite/0 gives Infinity/-Infinity,
+-- 0/0 gives NaN, and NULL stays NULL.
+CREATE TABLE float_div_edge (
+    grp integer,
+    num integer,
+    den integer
+) USING iceberg;
+INSERT INTO float_div_edge VALUES
+    (1,  10, 2),
+    (2,  10, 0),
+    (3, -10, 0),
+    (4,   0, 0),
+    (5, NULL, 0);
+
+EXPLAIN (COSTS OFF)
+SELECT grp, quotient
+FROM (
+    SELECT grp, avg(num) / avg(den) AS quotient
+    FROM float_div_edge
+    GROUP BY grp
+) AS q
+ORDER BY grp;
+
+SELECT grp, quotient
+FROM (
+    SELECT grp, avg(num) / avg(den) AS quotient
+    FROM float_div_edge
+    GROUP BY grp
+) AS q
+ORDER BY grp;
+
+DROP TABLE float_div_edge;
+DROP TABLE inv_stats;
+
+-- Simple CASE over a fixed-decimal aggregate output and non-numeric HAVING
+-- predicates remain natively offloaded after unifying scalar domains.
+EXPLAIN (COSTS OFF)
+SELECT group_i4, sum(value_numeric) AS total
+FROM aggregate_basic
+GROUP BY group_i4
+HAVING max(value_date) >= DATE '2024-01-01'
+   AND string_agg(value_text_c, ',' ORDER BY id) = 'alpha,beta'
+   AND CASE sum(value_numeric) WHEN 3.75 THEN 10.00 ELSE 0.00 END > 5.00
+ORDER BY group_i4;
+
+SELECT group_i4, sum(value_numeric) AS total
+FROM aggregate_basic
+GROUP BY group_i4
+HAVING max(value_date) >= DATE '2024-01-01'
+   AND string_agg(value_text_c, ',' ORDER BY id) = 'alpha,beta'
+   AND CASE sum(value_numeric) WHEN 3.75 THEN 10.00 ELSE 0.00 END > 5.00
+ORDER BY group_i4;
+
+-- Precision isolation: a CASE mixing a Float64 average with an exact sum would
+-- approximate the exact branch, so the HAVING clause stays in PostgreSQL.
+EXPLAIN (COSTS OFF)
+SELECT group_i4, count(*) AS rows
+FROM aggregate_basic
+GROUP BY group_i4
+HAVING CASE WHEN group_i4 = 1 THEN avg(value_i4) ELSE sum(value_i8) END > 10
+ORDER BY group_i4;
+
+-- A COALESCE or CASE over NUMERIC parameters alone compares as a parameter
+-- does: against an integer average it runs in float8 in the engine.
+SET plan_cache_mode = force_generic_plan;
+PREPARE numeric_param_bounds(numeric, numeric, numeric) AS
+SELECT group_i4, count(*) AS rows
+FROM aggregate_basic
+GROUP BY group_i4
+HAVING avg(value_i4) > coalesce($1, $2)
+   AND avg(value_i4) < CASE WHEN count(*) > 1 THEN $3 ELSE $2 END
+ORDER BY group_i4;
+EXPLAIN (COSTS OFF)
+EXECUTE numeric_param_bounds(NULL, 4, 12);
+EXECUTE numeric_param_bounds(NULL, 4, 12);
+DEALLOCATE numeric_param_bounds;
+
+-- It has no exact engine type, so as an output column PostgreSQL computes it
+-- above the offloaded aggregate and keeps every digit of the parameter.
+PREPARE numeric_param_output(numeric, numeric) AS
+SELECT group_i4, CASE WHEN count(*) > 2 THEN $1 ELSE $2 END AS bound
+FROM aggregate_basic
+GROUP BY group_i4
+ORDER BY group_i4;
+EXPLAIN (COSTS OFF)
+EXECUTE numeric_param_output(1.0000000000000000001, 2);
+EXECUTE numeric_param_output(1.0000000000000000001, 2);
+DEALLOCATE numeric_param_output;
+
+-- Compared with an exact decimal sum it would be approximate, so the HAVING
+-- clause stays in PostgreSQL.
+PREPARE numeric_param_exact(numeric, numeric) AS
+SELECT group_i4, count(*) AS rows
+FROM aggregate_basic
+GROUP BY group_i4
+HAVING sum(value_numeric) > coalesce($1, $2)
+ORDER BY group_i4;
+EXPLAIN (COSTS OFF)
+EXECUTE numeric_param_exact(NULL, 1);
+DEALLOCATE numeric_param_exact;
+RESET plan_cache_mode;
+
+-- ============================================================================
 -- PARAM_EXTERN is bound when each query-offload execution begins.
 -- ============================================================================
 

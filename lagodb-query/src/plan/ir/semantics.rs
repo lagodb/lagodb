@@ -15,16 +15,14 @@ use super::FixedDecimalType;
 ///
 /// Provider pruning keeps its separate, smaller IR. Exact query execution may
 /// additionally use PostgreSQL boolean operators, deterministic byte equality,
-/// and PostgreSQL-recognized C-equivalent text comparisons; HAVING also
-/// compares the NUMERIC values the engine keeps in Float64
-/// ([`NumericRepr::Float64`]). Float comparisons and grouping inherit
-/// DataFusion's NaN semantics, an accepted engine difference listed in
-/// docs/query-offload-semantics.md.
+/// PostgreSQL-recognized C-equivalent text comparisons, and comparisons over
+/// NUMERIC values the engine keeps in Float64 ([`NumericRepr::Float64`]).
+/// Float comparisons and grouping inherit DataFusion's NaN semantics, an
+/// accepted engine difference listed in docs/query-offload-semantics.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarSemantics {
     Integer,
     Exact,
-    Having,
 }
 
 /// The engine representation of a PostgreSQL NUMERIC value. PostgreSQL gives
@@ -44,7 +42,7 @@ pub enum NumericRepr {
     /// PostgreSQL's integer-to-NUMERIC cast.
     Integer(FixedDecimalType),
     /// An approximate Float64 result: integer AVG, variance and standard
-    /// deviation (FLOAT8 execution type), HAVING arithmetic over them, and
+    /// deviation (FLOAT8 execution type), arithmetic over them, and
     /// conditionals whose branches are these or runtime values.
     Float64,
     /// A NUMERIC runtime value, which the engine reads as Float64.
@@ -130,11 +128,11 @@ impl ScalarSemantics {
 
     /// Resolve a PostgreSQL NUMERIC comparison to the fixed decimal types of
     /// its left and right operands. Two bounded operands may differ; they
-    /// compare in their lossless common type ([`FixedDecimalType::common`]),
-    /// which must exist. One unbounded-typmod operand is
-    /// admitted only so the planner can prove that it is a direct Const
-    /// exactly encodable in the bounded operand's representation, which both
-    /// sides then share.
+    /// compare in their lossless comparison type
+    /// ([`FixedDecimalType::comparison_type`]), which must exist. One
+    /// unbounded-typmod operand is admitted only so the planner can prove that
+    /// it is a direct Const exactly encodable in the bounded operand's
+    /// representation, which both sides then share.
     pub fn decimal_comparison(
         self,
         operator: PgComparisonOp,
@@ -166,15 +164,15 @@ impl ScalarSemantics {
 
     /// Resolve a built-in NUMERIC comparison between operands in the given
     /// engine representations. Two fixed decimals compare in their lossless
-    /// common type, and two integers compare exactly in the wider integer;
-    /// an integer compared with a fixed decimal is first converted to its
-    /// decimal image, so it reaches here as a decimal. HAVING also compares in
-    /// Float64 where an operand is an approximate Float64 result: integer
-    /// AVG, variance and standard deviation are approximate in the engine, as
-    /// docs/query-offload-semantics.md lists. Without such an operand a
-    /// runtime value, which the engine reads as Float64, would make an exact
-    /// PostgreSQL comparison approximate, so it declines, as does any other
-    /// pair.
+    /// comparison type ([`FixedDecimalType::comparison_type`]), and two
+    /// integers compare exactly in the wider integer; an integer compared with
+    /// a fixed decimal is first converted to its decimal image, so it reaches
+    /// here as a decimal. When an operand is an approximate Float64 result
+    /// (integer AVG, variance and standard deviation, or expressions derived
+    /// from them, as docs/query-offload-semantics.md lists), the comparison
+    /// runs in Float64. Without such an operand a runtime value, which the
+    /// engine reads as Float64, would make an exact PostgreSQL comparison
+    /// approximate, so it declines, as does any other pair.
     pub fn numeric_repr_comparison(
         self,
         operator: PgComparisonOp,
@@ -184,12 +182,10 @@ impl ScalarSemantics {
         let kind = self.numeric_comparison(operator)?;
         let admitted = match (left, right) {
             (NumericRepr::Decimal(left), NumericRepr::Decimal(right)) => {
-                left.common(right).is_some()
+                left.comparison_type(right).is_some()
             }
             (NumericRepr::Integer(_), NumericRepr::Integer(_)) => true,
-            (NumericRepr::Float64, _) | (_, NumericRepr::Float64) => {
-                self == Self::Having
-            }
+            (NumericRepr::Float64, _) | (_, NumericRepr::Float64) => true,
             _ => false,
         };
         admitted.then_some(kind)

@@ -9,7 +9,8 @@ use lagodb_core::expr::{
     ExprType, PgBpcharSemantics, PgComparisonKind, PgComparisonOp, PgIntegerWidening,
 };
 use lagodb_query::plan::{
-    BpcharWidth, CaseWhen, ExecutionExpr, FixedDecimalType, ScalarFunctionKind,
+    BpcharWidth, CaseWhen, ExecutionExpr, FixedDecimalType, NumericRepr,
+    ScalarFunctionKind,
 };
 use pgrx::pg_sys;
 
@@ -121,24 +122,73 @@ impl QueryExpressionPlanner {
         })
     }
 
+    /// Shared structural lowering for searched and simple `CASE` expressions.
+    ///
+    /// A simple `CASE` (`CaseExpr.arg != NULL`) lowers its test expression once
+    /// and binds it in `when_scope` for `CaseTestExpr` placeholders inside
+    /// `CaseWhen.expr` only, matching PostgreSQL's `ExecInitExprRec` scoping.
+    /// Only simple column/output references are expanded so the test value is
+    /// never evaluated more than once; complex `arg` expressions decline here
+    /// and may fall back as one self-contained PostgreSQL `CASE`.
+    pub(super) unsafe fn lower_case_branches(
+        &mut self,
+        expression: *mut pg_sys::CaseExpr,
+        scope: ExpressionScope<'_>,
+        domain: PredicateDomain,
+        mut lower_branch: impl FnMut(
+            &mut Self,
+            *mut pg_sys::Expr,
+            ExpressionScope<'_>,
+        ) -> ExpressionPlanResult<ExecutionExpr>,
+    ) -> ExpressionPlanResult<ExecutionExpr> {
+        let arg = unsafe { (*expression).arg };
+        let test = if arg.is_null() {
+            None
+        } else {
+            let lowered = unsafe { self.lower(arg.cast(), scope.as_scalar()) }?;
+            if !lowered.is_simple_reference() {
+                return Err(ExpressionDecline::UnsupportedSemantics);
+            }
+            Some(lowered)
+        };
+        let args = unsafe { (*expression).args };
+        let count = unsafe { pg_sys::list_length(args) };
+        if count == 0 {
+            return Err(ExpressionDecline::InvalidShape);
+        }
+        let when_scope = match test.as_ref() {
+            Some(test) => scope.with_predicate(domain).with_case_test(test),
+            None => scope.with_predicate(domain),
+        };
+        let branch_scope = scope.as_scalar();
+        let mut when_then = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let branch =
+                unsafe { pg_sys::list_nth(args, index) }.cast::<pg_sys::CaseWhen>();
+            let when = unsafe { self.lower((*branch).expr.cast(), when_scope) }?;
+            let then = lower_branch(self, unsafe { (*branch).result }, branch_scope)?;
+            when_then.push(CaseWhen::new(when, then));
+        }
+        let else_node = unsafe { (*expression).defresult };
+        let else_expr = if else_node.is_null() {
+            None
+        } else {
+            Some(Box::new(lower_branch(self, else_node, branch_scope)?))
+        };
+        Ok(ExecutionExpr::Case {
+            when_then: when_then.into_boxed_slice(),
+            else_expr,
+            result_type: Self::expr_type(expression.cast()),
+        })
+    }
+
     unsafe fn lower_case(
         &mut self,
         expression: *mut pg_sys::CaseExpr,
         scope: ExpressionScope<'_>,
         domain: PredicateDomain,
     ) -> ExpressionPlanResult<ExecutionExpr> {
-        // A simple CASE contains CaseTestExpr placeholders and requires a
-        // separate comparison-semantic proof. PostgreSQL evaluates that form
-        // as one fallback subtree for now.
-        if !unsafe { (*expression).arg }.is_null() {
-            return Err(ExpressionDecline::UnsupportedSemantics);
-        }
         let result_type = Self::expr_type(expression.cast());
-        let args = unsafe { (*expression).args };
-        let count = unsafe { pg_sys::list_length(args) };
-        if count == 0 {
-            return Err(ExpressionDecline::InvalidShape);
-        }
         let declared_bpchar = if result_type.type_oid == pg_sys::BPCHAROID
             && result_type.typmod != -1
         {
@@ -149,49 +199,45 @@ impl QueryExpressionPlanner {
         } else {
             None
         };
-        let mut when_then = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let branch =
-                unsafe { pg_sys::list_nth(args, index) }.cast::<pg_sys::CaseWhen>();
-            let when = unsafe {
-                self.lower((*branch).expr.cast(), scope.with_predicate(domain))
-            }?;
-            let then_type = Self::expr_type(unsafe { (*branch).result });
-            if !Self::conditional_branch_compatible(then_type, result_type) {
-                return Err(ExpressionDecline::UnsupportedSemantics);
-            }
-            let then =
-                unsafe { self.lower((*branch).result.cast(), scope.as_scalar()) }?;
-            if let Some(expected) = declared_bpchar
-                && !self.matches_declared_bpchar(&then, expected, scope)
-            {
-                return Err(ExpressionDecline::UnsupportedSemantics);
-            }
-            when_then.push(CaseWhen::new(when, then));
+        let case = unsafe {
+            self.lower_case_branches(
+                expression,
+                scope,
+                domain,
+                |planner, branch, branch_scope| {
+                    if !Self::conditional_branch_compatible(
+                        Self::expr_type(branch),
+                        result_type,
+                    ) {
+                        return Err(ExpressionDecline::UnsupportedSemantics);
+                    }
+                    let lowered = planner.lower(branch.cast(), branch_scope)?;
+                    if let Some(expected) = declared_bpchar
+                        && !planner.matches_declared_bpchar(
+                            &lowered,
+                            expected,
+                            branch_scope,
+                        )
+                    {
+                        return Err(ExpressionDecline::UnsupportedSemantics);
+                    }
+                    Ok(lowered)
+                },
+            )
+        }?;
+        // A non-decimal NUMERIC CASE must have a Float64 representation:
+        // approximate Float64 and runtime-value branches, never an exact
+        // branch. Runtime values alone compare as a runtime value does and
+        // are never an output (`ExecutionExpr::execution_type_with`).
+        if result_type.type_oid == pg_sys::NUMERICOID
+            && !matches!(
+                self.numeric_repr(&case, scope),
+                Some(NumericRepr::Float64 | NumericRepr::Float64Value)
+            )
+        {
+            return Err(ExpressionDecline::UnsupportedSemantics);
         }
-        let else_node = unsafe { (*expression).defresult };
-        let else_expr = if else_node.is_null() {
-            None
-        } else {
-            if !Self::conditional_branch_compatible(
-                Self::expr_type(else_node),
-                result_type,
-            ) {
-                return Err(ExpressionDecline::UnsupportedSemantics);
-            }
-            let lowered = unsafe { self.lower(else_node.cast(), scope.as_scalar()) }?;
-            if let Some(expected) = declared_bpchar
-                && !self.matches_declared_bpchar(&lowered, expected, scope)
-            {
-                return Err(ExpressionDecline::UnsupportedSemantics);
-            }
-            Some(Box::new(lowered))
-        };
-        Ok(ExecutionExpr::Case {
-            when_then: when_then.into_boxed_slice(),
-            else_expr,
-            result_type,
-        })
+        Ok(case)
     }
 
     unsafe fn lower_coalesce(
@@ -236,12 +282,21 @@ impl QueryExpressionPlanner {
                 self.lower_arguments((*expression).args, scope, Some(result_type))
             }?
         };
-        Ok(ExecutionExpr::Function {
+        let coalesce = ExecutionExpr::Function {
             kind: ScalarFunctionKind::Coalesce,
             arguments: arguments.into_boxed_slice(),
             input_collation: unsafe { (*expression).coalescecollid },
             result_type,
-        })
+        };
+        if result_type.type_oid == pg_sys::NUMERICOID
+            && !matches!(
+                self.numeric_repr(&coalesce, scope),
+                Some(NumericRepr::Float64 | NumericRepr::Float64Value)
+            )
+        {
+            return Err(ExpressionDecline::UnsupportedSemantics);
+        }
+        Ok(coalesce)
     }
 
     fn conditional_branch_compatible(

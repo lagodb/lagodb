@@ -12,8 +12,8 @@ use pgrx::pg_sys;
 
 use super::{
     BpcharWidth, CteNode, ExecutionExpr, FixedDecimalType, GroupingCall,
-    GroupingSets, JoinNode, ProjectExpr, QueryNode, QueryPlanError, RelationValueRef,
-    ScalarSemantics, SetOperationNode, WindowFunction,
+    GroupingSets, JoinNode, NumericRepr, ProjectExpr, QueryNode, QueryPlanError,
+    RelationValueRef, ScalarSemantics, SetOperationNode, WindowFunction,
 };
 
 struct NodeFacts {
@@ -311,13 +311,6 @@ impl<'a> PlanExpressionValidator<'a> {
             }
             QueryNode::Filter(filter) => {
                 let mut input = self.validate_node(filter.input())?;
-                // HAVING compares aggregate results in PostgreSQL's declared
-                // types; every other filter compares row values.
-                let domain = if filter.is_having() {
-                    ScalarSemantics::Having
-                } else {
-                    ScalarSemantics::Exact
-                };
                 // The predicate reads each scalar subquery's value as an
                 // output beside the input's; the filter emits only those.
                 let mut scalars = Vec::with_capacity(filter.scalars().len());
@@ -338,7 +331,7 @@ impl<'a> PlanExpressionValidator<'a> {
                 self.with_scalars(&scalars).validate_boolean(
                     filter.predicate(),
                     &input,
-                    domain,
+                    ScalarSemantics::Exact,
                 )?;
                 for output in scalars {
                     input.outputs[output.index()] = None;
@@ -562,10 +555,13 @@ impl<'a> PlanExpressionValidator<'a> {
                         self.expression_type(value, input, ScalarSemantics::Exact)?;
                     // A NUMERIC runtime value binds as an approximate Float64
                     // (`ExecutionScalarRepr::for_runtime_value`), so no output
-                    // carries it as the NUMERIC its column declares. A constant
-                    // has its exact fixed decimal (`ExecutionExpr::DecimalValue`).
-                    if matches!(value, ExecutionExpr::Value(_))
-                        && value_type.type_oid == pg_sys::NUMERICOID
+                    // carries it, or a CASE/COALESCE over runtime values alone,
+                    // as the NUMERIC its column declares. A constant has its
+                    // exact fixed decimal (`ExecutionExpr::DecimalValue`).
+                    if value_type.type_oid == pg_sys::NUMERICOID
+                        && (matches!(value, ExecutionExpr::Value(_))
+                            || self.numeric_repr(value, input)
+                                == Some(NumericRepr::Float64Value))
                     {
                         return Err(QueryPlanError::UnsupportedRuntimeValueType);
                     }
@@ -646,16 +642,35 @@ impl<'a> PlanExpressionValidator<'a> {
         value_type: ExprType,
         facts: &NodeFacts,
     ) -> Result<ExprType, QueryPlanError> {
-        match expression {
-            ExecutionExpr::Output(output)
-            | ExecutionExpr::DecimalOutput { output, .. } => {
-                Ok(facts.output(*output)?.execution_type)
-            }
-            value if value_type.type_oid == pg_sys::BPCHAROID => {
-                Ok(self.bpchar_width(value, facts).execution_type(value_type))
-            }
-            value => Ok(value.execution_type_hint().unwrap_or(value_type)),
+        if let ExecutionExpr::Output(output)
+        | ExecutionExpr::DecimalOutput { output, .. } = expression
+        {
+            return Ok(facts.output(*output)?.execution_type);
         }
+        Ok(expression
+            .execution_type_with(
+                &|output| {
+                    facts
+                        .outputs
+                        .get(output.index())
+                        .and_then(|fact| *fact)
+                        .map(|fact| fact.execution_type)
+                },
+                &|output| {
+                    facts
+                        .outputs
+                        .get(output.index())
+                        .and_then(|fact| *fact)
+                        .map(OutputFact::bpchar_width)
+                },
+                &|value| {
+                    self.runtime_values
+                        .values()
+                        .get(value.index())
+                        .map(|spec| spec.value_type)
+                },
+            )
+            .unwrap_or(value_type))
     }
 
     /// Aggregate semantics are selected by the proven execution type of a

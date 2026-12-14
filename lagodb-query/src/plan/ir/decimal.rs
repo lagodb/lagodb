@@ -326,12 +326,14 @@ impl FixedDecimalType {
     }
 
     /// The lossless common type of values of both types, used by CASE,
-    /// COALESCE, comparisons and arithmetic across widths. Unlike
+    /// COALESCE, set operations and arithmetic across widths. Unlike
     /// DataFusion's `type_union_coercion`, it is not capped at the width's
     /// maximum precision: a capped common type would make the branch or
     /// operand casts fail at run time, so `None` declines instead. Two
     /// `Decimal128` types have no `Decimal256` common type: DataFusion would
-    /// not widen them, and neither does planning.
+    /// not widen them, and neither does planning, preserving the invariant
+    /// that a `Decimal256` type below 76 digits bounds its values to its
+    /// declared precision.
     #[must_use]
     pub fn common(self, other: Self) -> Option<Self> {
         let scale = self.scale().max(other.scale());
@@ -341,6 +343,27 @@ impl FixedDecimalType {
         )?;
         (!common.is_decimal256() || self.is_decimal256() || other.is_decimal256())
             .then_some(common)
+    }
+
+    /// The lossless type in which values of both types compare.
+    ///
+    /// Uses [`Self::common`] whenever it exists. Two `Decimal128` types whose
+    /// lossless common precision exceeds 38 digits compare in a temporary
+    /// `Decimal256` type (`39..=76` digits) that is never propagated beyond
+    /// the boolean comparison. Even a 38-digit `Decimal128` holding a
+    /// full-width `i128` coefficient (`|c| <= 2^127 < 1.71e38`) scales by at
+    /// most `10^38` to `< 1.71e76 < 2^255 - 1`, so Arrow's infallible upscale
+    /// cast cannot wrap.
+    #[must_use]
+    pub fn comparison_type(self, other: Self) -> Option<Self> {
+        if let Some(common) = self.common(other) {
+            return Some(common);
+        }
+        let scale = self.scale().max(other.scale());
+        Self::new(
+            self.integer_digits().max(other.integer_digits()) + scale,
+            scale,
+        )
     }
 
     /// The result type of SUM over this type: the exact type of a sum of

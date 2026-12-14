@@ -18,6 +18,10 @@ struct DependencyBinding {
 
 struct DependencyCollector {
     nodes: Vec<*mut pg_sys::Node>,
+    /// Whether `CaseTestExpr` is currently bound by an enclosing `CaseExpr`
+    /// (`arg != NULL`) or `ArrayCoerceExpr` within the fallback subtree itself,
+    /// mirroring PostgreSQL's `contain_context_dependent_node` (`clauses.c`).
+    case_test_allowed: bool,
     invalid: bool,
 }
 
@@ -27,6 +31,7 @@ impl DependencyCollector {
     ) -> Option<Vec<*mut pg_sys::Node>> {
         let mut collector = Self {
             nodes: Vec::new(),
+            case_test_allowed: false,
             invalid: false,
         };
         unsafe {
@@ -169,28 +174,77 @@ unsafe extern "C-unwind" fn dependency_walker(
     if node.is_null() {
         return false;
     }
-    let collector = unsafe { &mut *context.cast::<DependencyCollector>() };
+    // Keep a raw pointer so no `&mut DependencyCollector` stays live across
+    // recursive `dependency_walker` / `expression_tree_walker` calls.
+    let collector = context.cast::<DependencyCollector>();
     match unsafe { (*node).type_ } {
         pg_sys::NodeTag::T_Var => {
-            unsafe { collector.push_var(node) };
+            unsafe { (*collector).push_var(node) };
             return false;
         }
         pg_sys::NodeTag::T_Param | pg_sys::NodeTag::T_Aggref => {
-            unsafe { collector.push_non_var_unique(node) };
+            unsafe { (*collector).push_non_var_unique(node) };
             return false;
+        }
+        pg_sys::NodeTag::T_CaseTestExpr => {
+            if !unsafe { (*collector).case_test_allowed } {
+                unsafe { (*collector).invalid = true };
+                return true;
+            }
+            return false;
+        }
+        pg_sys::NodeTag::T_CaseExpr => {
+            let case_expr = unsafe { &*node.cast::<pg_sys::CaseExpr>() };
+            if !case_expr.arg.is_null() {
+                if unsafe { dependency_walker(case_expr.arg.cast(), context) } {
+                    return true;
+                }
+                let saved = unsafe { (*collector).case_test_allowed };
+                let count = unsafe { pg_sys::list_length(case_expr.args) };
+                for index in 0..count {
+                    let branch = unsafe {
+                        &*pg_sys::list_nth(case_expr.args, index)
+                            .cast::<pg_sys::CaseWhen>()
+                    };
+                    unsafe { (*collector).case_test_allowed = true };
+                    if unsafe { dependency_walker(branch.expr.cast(), context) } {
+                        unsafe { (*collector).case_test_allowed = saved };
+                        return true;
+                    }
+                    unsafe { (*collector).case_test_allowed = saved };
+                    if unsafe { dependency_walker(branch.result.cast(), context) } {
+                        return true;
+                    }
+                }
+                return unsafe {
+                    dependency_walker(case_expr.defresult.cast(), context)
+                };
+            }
+        }
+        pg_sys::NodeTag::T_ArrayCoerceExpr => {
+            let coerce = unsafe { &*node.cast::<pg_sys::ArrayCoerceExpr>() };
+            if unsafe { dependency_walker(coerce.arg.cast(), context) } {
+                return true;
+            }
+            let saved = unsafe { (*collector).case_test_allowed };
+            unsafe { (*collector).case_test_allowed = true };
+            let result =
+                unsafe { dependency_walker(coerce.elemexpr.cast(), context) };
+            unsafe { (*collector).case_test_allowed = saved };
+            return result;
         }
         pg_sys::NodeTag::T_SubPlan
         | pg_sys::NodeTag::T_AlternativeSubPlan
         | pg_sys::NodeTag::T_WindowFunc
         | pg_sys::NodeTag::T_GroupingFunc
         | pg_sys::NodeTag::T_PlaceHolderVar => {
-            collector.invalid = true;
+            unsafe { (*collector).invalid = true };
             return true;
         }
         pg_sys::NodeTag::T_FuncExpr
             if unsafe { (*node.cast::<pg_sys::FuncExpr>()).funcretset } =>
         {
-            collector.invalid = true;
+            unsafe { (*collector).invalid = true };
             return true;
         }
         _ => {}

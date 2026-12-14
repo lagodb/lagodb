@@ -11,13 +11,11 @@
 //! path (`numeric.rs`).
 
 use lagodb_core::datum::{NumericRounding, NumericScaledDomain, NumericScaledValue};
-use lagodb_core::expr::pg::PgExprRef;
 use lagodb_core::expr::{
     ExprType, PgComparisonOp, RuntimeValueSource, RuntimeValueSpec,
 };
 use lagodb_query::plan::{
-    CaseWhen, DecimalBound, DecimalOperator, ExecutionExpr, FixedDecimalType,
-    ScalarFunctionKind,
+    DecimalOperator, ExecutionExpr, FixedDecimalType, ScalarFunctionKind,
 };
 use pgrx::pg_sys;
 
@@ -36,6 +34,7 @@ impl QueryExpressionPlanner {
         decimal: FixedDecimalType,
     ) -> ExpressionPlanResult<ExecutionExpr> {
         if let Some(value) = unsafe { self.resolve_output(expression, scope) }
+            .or_else(|| unsafe { Self::resolve_case_test(expression, scope) })
             && value.decimal_type() == Some(decimal)
         {
             return Ok(value.clone());
@@ -168,79 +167,6 @@ impl QueryExpressionPlanner {
         Ok((value, decimal))
     }
 
-    /// `operand <op> $initplan` over a NUMERIC result of a scalar InitPlan,
-    /// compared exactly whatever the two types (`DecimalBound`). The value of
-    /// one PostgreSQL computes is placed in the operand's fixed type when the
-    /// plan is bound; one the tree computes is a scalar subquery of the
-    /// HAVING, read as its output in a fixed type and placed when it runs.
-    /// Any other NUMERIC parameter has no value during planning and stays on
-    /// the scalar path. An operand without a fixed type leaves the comparison
-    /// to the other comparison paths.
-    pub(super) unsafe fn lower_decimal_bound_comparison(
-        &mut self,
-        operator: PgComparisonOp,
-        left: PgExprRef<'_>,
-        right: PgExprRef<'_>,
-        scope: ExpressionScope<'_>,
-        domain: PredicateDomain,
-    ) -> Option<ExecutionExpr> {
-        let kind = domain.numeric_comparison(operator)?;
-        let root = scope.source_root();
-        // `Some(None)` for a value PostgreSQL computes, `Some(Some(output))`
-        // for one the tree computes, `None` for no InitPlan's NUMERIC value.
-        let bound_of = |expression: *mut pg_sys::Expr| unsafe {
-            if !Self::is_initplan_numeric(root, expression) {
-                return None;
-            }
-            // An InitPlan the tree computes is read as its output: only a
-            // scalar of the HAVING resolves a parameter to one.
-            match self.resolve_output(Self::unwrap_relabel(expression), scope) {
-                None => Some(None),
-                Some(&ExecutionExpr::DecimalOutput { output, .. }) => {
-                    Some(Some(output))
-                }
-                Some(_) => None,
-            }
-        };
-        let (operand, bound, scalar, kind) =
-            match (bound_of(left.as_ptr()), bound_of(right.as_ptr())) {
-                (None, Some(scalar)) => (left, right, scalar, kind),
-                (Some(scalar), None) => (right, left, scalar, kind.commuted()),
-                _ => return None,
-            };
-        let operand = operand.as_ptr();
-        // An output in another representation, such as an integer AVG,
-        // compares on the representation path.
-        if let Some(value) = unsafe { self.resolve_output(operand, scope) } {
-            value.decimal_type()?;
-        }
-        self.attempt(|planner| {
-            let (operand, operand_type) =
-                unsafe { planner.lower_decimal_value(operand, scope.as_scalar()) }?;
-            let bound = match scalar {
-                Some(output) => DecimalBound::Scalar(output),
-                None => {
-                    let bound = bound.as_ptr();
-                    DecimalBound::Runtime(planner.push_runtime(
-                        root,
-                        bound,
-                        RuntimeValueSpec {
-                            value_type: Self::expr_type(bound),
-                            source_kind: RuntimeValueSource::ExecParam,
-                        },
-                    ))
-                }
-            };
-            Ok(ExecutionExpr::DecimalBoundComparison {
-                kind,
-                operand: Box::new(operand),
-                bound,
-                operand_type,
-            })
-        })
-        .ok()
-    }
-
     /// `left <op> right` where an operand is NUMERIC arithmetic, an integer
     /// cast, or a conditional, whose PostgreSQL type has no typmod. The proof
     /// is every non-constant operand lowered in a fixed type; a direct Const
@@ -350,45 +276,24 @@ impl QueryExpressionPlanner {
         })
     }
 
-    /// A searched CASE whose branches all have fixed types.
+    /// A searched or simple CASE whose branches all have fixed types.
     unsafe fn lower_decimal_case(
         &mut self,
         expression: *mut pg_sys::CaseExpr,
         scope: ExpressionScope<'_>,
     ) -> ExpressionPlanResult<ExecutionExpr> {
-        if !unsafe { (*expression).arg }.is_null() {
-            return Err(ExpressionDecline::UnsupportedSemantics);
+        unsafe {
+            self.lower_case_branches(
+                expression,
+                scope,
+                PredicateDomain::Exact,
+                |planner, branch, branch_scope| {
+                    planner
+                        .lower_decimal_value(branch, branch_scope)
+                        .map(|(value, _)| value)
+                },
+            )
         }
-        let branches = unsafe { Self::list_nodes((*expression).args) };
-        if branches.is_empty() {
-            return Err(ExpressionDecline::InvalidShape);
-        }
-        let mut when_then = Vec::with_capacity(branches.len());
-        for branch in branches {
-            let branch = branch.cast::<pg_sys::CaseWhen>();
-            let when = unsafe {
-                self.lower(
-                    (*branch).expr.cast(),
-                    scope.with_predicate(scope.scalar_domain()),
-                )
-            }?;
-            let (then, _) =
-                unsafe { self.lower_decimal_value((*branch).result, scope) }?;
-            when_then.push(CaseWhen::new(when, then));
-        }
-        let else_node = unsafe { (*expression).defresult };
-        let else_expr = if else_node.is_null() {
-            None
-        } else {
-            Some(Box::new(
-                unsafe { self.lower_decimal_value(else_node, scope) }?.0,
-            ))
-        };
-        Ok(ExecutionExpr::Case {
-            when_then: when_then.into_boxed_slice(),
-            else_expr,
-            result_type: Self::expr_type(expression.cast()),
-        })
     }
 
     fn push_decimal_constant(
@@ -409,38 +314,5 @@ impl QueryExpressionPlanner {
             ),
             decimal_type,
         }
-    }
-
-    /// Whether `expression` is a NUMERIC PARAM_EXEC set by an InitPlan of
-    /// this query level or an enclosing one. PostgreSQL has registered every
-    /// InitPlan in `init_plans` while preprocessing expressions, before any
-    /// path is generated, and evaluates it once per (re)scan of its level.
-    unsafe fn is_initplan_numeric(
-        mut root: *mut pg_sys::PlannerInfo,
-        expression: *mut pg_sys::Expr,
-    ) -> bool {
-        let expression = unsafe { Self::unwrap_relabel(expression) };
-        if unsafe { (*expression).type_ } != pg_sys::NodeTag::T_Param {
-            return false;
-        }
-        let parameter = unsafe { &*expression.cast::<pg_sys::Param>() };
-        if parameter.paramkind != pg_sys::ParamKind::PARAM_EXEC
-            || parameter.paramtype != pg_sys::NUMERICOID
-        {
-            return false;
-        }
-        while !root.is_null() {
-            let init_plans = unsafe { (*root).init_plans };
-            for subplan in unsafe { Self::list_nodes(init_plans) } {
-                let subplan = subplan.cast::<pg_sys::SubPlan>();
-                if unsafe {
-                    pg_sys::list_member_int((*subplan).setParam, parameter.paramid)
-                } {
-                    return true;
-                }
-            }
-            root = unsafe { (*root).parent_root };
-        }
-        false
     }
 }

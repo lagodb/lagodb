@@ -308,6 +308,16 @@ impl PlanExpressionValidator<'_> {
                     )?;
                     return Ok(*result_type);
                 }
+                if result_type.type_oid == pg_sys::NUMERICOID {
+                    return self.validate_float_numeric_case(
+                        expression,
+                        when_then,
+                        else_expr.as_deref(),
+                        *result_type,
+                        facts,
+                        domain,
+                    );
+                }
                 if result_type.type_oid == pg_sys::BPCHAROID {
                     for branch in when_then {
                         self.validate_boolean(branch.when(), facts, domain)?;
@@ -405,7 +415,6 @@ impl PlanExpressionValidator<'_> {
                 ) && result_type.type_oid == pg_sys::NUMERICOID
                 {
                     return self.validate_float_numeric_arithmetic(
-                        *kind,
                         arguments,
                         *input_collation,
                         *result_type,
@@ -434,6 +443,18 @@ impl PlanExpressionValidator<'_> {
                         domain,
                     )?;
                     return Ok(*result_type);
+                }
+                if *kind == ScalarFunctionKind::Coalesce
+                    && result_type.type_oid == pg_sys::NUMERICOID
+                {
+                    return self.validate_float_numeric_coalesce(
+                        expression,
+                        arguments,
+                        *input_collation,
+                        *result_type,
+                        facts,
+                        domain,
+                    );
                 }
                 if *kind == ScalarFunctionKind::Coalesce
                     && result_type.type_oid == pg_sys::BPCHAROID

@@ -87,14 +87,12 @@ impl PreparedQueryExecution {
                 };
                 let runtime_resources = limits.planning_runtime_env()?;
                 let environment = runtime_resources.environment;
-                // Preparation runs at first execution, after PG has supplied outer
-                // parameters. Replace Begin's placeholders before compiling, so the
-                // first run can use this plan without an immediate rebuild. Refresh
-                // the complete layout: a pre-start rescan can reset the expression
-                // context that held statement-stable by-reference values as well.
-                if runtime_values.has_dynamic_values() {
+                // Preparation runs at first execution, after PostgreSQL has
+                // supplied outer parameters and InitPlans are ready. Bind the
+                // complete layout once before physical compilation.
+                if !runtime_values.layout().is_empty() {
                     let econtext = unsafe { (*parent).ps_ExprContext };
-                    unsafe { runtime_values.rebind_complete(econtext) };
+                    unsafe { runtime_values.bind_initial(econtext) };
                 }
                 let prepared_plan =
                     PreparedPhysicalPlan::prepare(PhysicalPlanPreparation {
@@ -179,7 +177,11 @@ impl PreparedQueryExecution {
             self.prepared_plan.reset_serial_for_rescan()?;
             return Ok(());
         }
-        if self.dynamic_rebind_required {
+        // PostgreSQL resets `ecxt_per_tuple_memory` before `ReScanCustomScan`.
+        // Whenever a physical plan is already being rebuilt, refresh the
+        // complete runtime-value layout so compilation never reads a Datum
+        // allocated in a reset expression context.
+        if !self.runtime_values.layout().is_empty() {
             let econtext = unsafe { (*self.parent).ps_ExprContext };
             unsafe { self.runtime_values.rebind_complete(econtext) };
         }

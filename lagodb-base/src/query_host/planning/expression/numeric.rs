@@ -1,5 +1,5 @@
-//! NUMERIC comparisons and HAVING arithmetic over engine representations
-//! other than a fixed decimal.
+//! NUMERIC comparisons and arithmetic over engine representations other than
+//! a fixed decimal.
 //!
 //! PostgreSQL types `extract(year ...)` and integer AVG, variance and
 //! standard deviation as unbounded `numeric`, while the engine computes the
@@ -120,12 +120,10 @@ impl QueryExpressionPlanner {
         })
     }
 
-    /// HAVING NUMERIC `+`, `-` or `*` with an approximate Float64 operand,
-    /// an integer AVG, variance or standard deviation result. The engine
-    /// computes it in Float64 as DataFusion computes decimal and float
-    /// operands, converting the other operand; a constant is read as float8.
-    /// Division declines: PostgreSQL raises on a zero divisor, where Float64
-    /// returns an infinity or NaN.
+    /// NUMERIC `+`, `-`, `*` or `/` with an approximate Float64 operand, an
+    /// integer AVG, variance or standard deviation result (or a value derived
+    /// from one). The engine computes it in DataFusion's native IEEE Float64,
+    /// converting the other operand; a constant is read as float8.
     pub(super) unsafe fn lower_float_numeric_arithmetic(
         &mut self,
         expression: *mut pg_sys::OpExpr,
@@ -136,6 +134,7 @@ impl QueryExpressionPlanner {
             pg_sys::F_NUMERIC_ADD => ScalarFunctionKind::Add,
             pg_sys::F_NUMERIC_SUB => ScalarFunctionKind::Subtract,
             pg_sys::F_NUMERIC_MUL => ScalarFunctionKind::Multiply,
+            pg_sys::F_NUMERIC_DIV => ScalarFunctionKind::Divide,
             _ => return Err(ExpressionDecline::UnsupportedSemantics),
         };
         let [left, right] = unsafe { Self::list_nodes((*expression).args) }[..]
@@ -172,17 +171,8 @@ impl QueryExpressionPlanner {
         scope: ExpressionScope<'_>,
     ) -> ExpressionPlanResult<NumericOperand> {
         let value = unsafe { self.lower(expression.cast(), scope) }?;
-        let repr = value
-            .numeric_repr(|leaf| match *leaf {
-                ExecutionExpr::Output(output) => {
-                    self.output_execution_type(output, scope)
-                }
-                ExecutionExpr::Value(value) => self
-                    .runtime_specs
-                    .get(value.index())
-                    .map(|spec| spec.value_type),
-                _ => None,
-            })
+        let repr = self
+            .numeric_repr(&value, scope)
             .ok_or(ExpressionDecline::UnsupportedSemantics)?;
         Ok((value, repr))
     }

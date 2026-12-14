@@ -175,7 +175,7 @@ impl RelationTreePlanner {
             &mappings,
             runtime_outer_relids,
         )?;
-        Some(Self {
+        let mut planner = Self {
             scopes: vec![scope],
             scan_origins,
             expressions: QueryExpressionPlanner::new(sources),
@@ -183,7 +183,9 @@ impl RelationTreePlanner {
             ctes: CteCatalog::default(),
             init_plans: Vec::new(),
             consumed: ConsumedPlans::default(),
-        })
+        };
+        unsafe { planner.register_uncorrelated_init_plans(root) };
+        Some(planner)
     }
 
     /// Import `root`'s complete relation tree as a subtree of this tree: an
@@ -232,6 +234,7 @@ impl RelationTreePlanner {
             .extend(mappings.iter().map(|_| ScanOrigin { root }));
         scope.correlation = correlation;
         self.scopes.push(scope);
+        unsafe { self.register_uncorrelated_init_plans(root) };
         Some(())
     }
 

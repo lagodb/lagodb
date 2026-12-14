@@ -197,18 +197,54 @@ ORDER BY id;
 
 DROP TABLE expression_text;
 
--- `> ANY` and simple CASE are complete PostgreSQL fallback expressions.
+-- `> ANY` and complex-argument simple CASE stay complete PostgreSQL fallback
+-- expressions.
 EXPLAIN (COSTS OFF)
 SELECT count(*) FILTER (WHERE id > ANY (ARRAY[2, 5]::integer[])) AS any_gt_rows,
        count(*) FILTER (
-           WHERE CASE id WHEN 1 THEN true WHEN 2 THEN false ELSE true END
+           WHERE CASE id + 0 WHEN 1 THEN true WHEN 2 THEN false ELSE true END
        ) AS simple_case_rows
 FROM expression_basic;
 
 SELECT count(*) FILTER (WHERE id > ANY (ARRAY[2, 5]::integer[])) AS any_gt_rows,
        count(*) FILTER (
-           WHERE CASE id WHEN 1 THEN true WHEN 2 THEN false ELSE true END
+           WHERE CASE id + 0 WHEN 1 THEN true WHEN 2 THEN false ELSE true END
        ) AS simple_case_rows
+FROM expression_basic;
+
+-- Simple CASE over a simple reference lowers natively with scoped CaseTestExpr
+-- (including nested simple CASE); when a WHEN clause requires PostgreSQL
+-- fallback, CaseTestExpr never escapes into a detached fallback and the whole
+-- CASE falls back as one self-contained expression.
+EXPLAIN (COSTS OFF)
+SELECT count(*) FILTER (
+           WHERE CASE id WHEN 1 THEN true WHEN 2 THEN false ELSE true END
+       ) AS native_simple_case,
+       count(*) FILTER (
+           WHERE CASE id
+               WHEN 1 THEN CASE value_i4 WHEN 10 THEN true ELSE false END
+               WHEN 2 THEN false
+               ELSE true
+           END
+       ) AS nested_simple_case,
+       count(*) FILTER (
+           WHERE CASE value_name WHEN 'alpha'::name THEN false ELSE true END
+       ) AS whole_case_fallback
+FROM expression_basic;
+
+SELECT count(*) FILTER (
+           WHERE CASE id WHEN 1 THEN true WHEN 2 THEN false ELSE true END
+       ) AS native_simple_case,
+       count(*) FILTER (
+           WHERE CASE id
+               WHEN 1 THEN CASE value_i4 WHEN 10 THEN true ELSE false END
+               WHEN 2 THEN false
+               ELSE true
+           END
+       ) AS nested_simple_case,
+       count(*) FILTER (
+           WHERE CASE value_name WHEN 'alpha'::name THEN false ELSE true END
+       ) AS whole_case_fallback
 FROM expression_basic;
 
 -- Native division by zero in non-selected branches proves lazy CASE/COALESCE
@@ -238,7 +274,7 @@ SELECT sum(-value_i2) AS udf_i2,
        sum(-value_i8) AS udf_i8,
        sum(-value_f4) AS udf_f4,
        sum(degrees(value_f8)) AS udf_f8,
-       bool_and(CASE value_bool WHEN true THEN false WHEN false THEN true END) AS udf_bool,
+       bool_and(CASE NOT value_bool WHEN true THEN true WHEN false THEN false END) AS udf_bool,
        string_agg(quote_ident(value_text), ',' ORDER BY id) AS udf_text,
        array_agg(value_varchar::varchar(4) ORDER BY id) AS udf_varchar,
        array_agg(quote_ident(value_name::text)::name ORDER BY id) AS udf_name
@@ -249,7 +285,7 @@ SELECT sum(-value_i2) AS udf_i2,
        sum(-value_i8) AS udf_i8,
        sum(-value_f4) AS udf_f4,
        sum(degrees(value_f8)) AS udf_f8,
-       bool_and(CASE value_bool WHEN true THEN false WHEN false THEN true END) AS udf_bool,
+       bool_and(CASE NOT value_bool WHEN true THEN true WHEN false THEN false END) AS udf_bool,
        string_agg(quote_ident(value_text), ',' ORDER BY id) AS udf_text,
        array_agg(value_varchar::varchar(4) ORDER BY id) AS udf_varchar,
        array_agg(quote_ident(value_name::text)::name ORDER BY id) AS udf_name
@@ -572,6 +608,184 @@ GROUP BY id
 ORDER BY id;
 DROP TABLE numeric38_initplan;
 
+-- Compound uncorrelated InitPlan NUMERIC bounds (a constant times an InitPlan,
+-- and COALESCE) evaluate once at bind time, preserve NULL bounds, reuse serial
+-- plans on unchanged-parameter rescans, and rebind fresh Datums on plan
+-- rebuilds. The 0.5 factor selects rows the bare InitPlan value would not.
+-- Indirectly correlated InitPlans stay out of runtime bound pushdown.
+CREATE TABLE compound_initplan (
+    id integer,
+    grp integer,
+    qty integer,
+    amount numeric(7, 2)
+) USING iceberg;
+INSERT INTO compound_initplan VALUES
+    (1, 1, 2, 10.00),
+    (2, 1, 3, 20.00),
+    (3, 2, 4, 30.00),
+    (4, 2, 1, 40.00),
+    (5, 3, 2, NULL);
+
+SELECT pg_temp.explain_text($$
+SELECT grp, avg(amount) AS avg_amount
+FROM compound_initplan
+GROUP BY grp
+HAVING avg(amount) > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
+ORDER BY grp
+$$);
+SELECT grp, avg(amount) AS avg_amount
+FROM compound_initplan
+GROUP BY grp
+HAVING avg(amount) > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
+ORDER BY grp;
+
+SELECT pg_temp.explain_text($$
+SELECT id FROM compound_initplan
+WHERE amount > coalesce(0.5 * (SELECT max(amount) FROM compound_initplan), 0)
+GROUP BY id
+ORDER BY id
+$$);
+SELECT id FROM compound_initplan
+WHERE amount > coalesce(0.5 * (SELECT max(amount) FROM compound_initplan), 0)
+GROUP BY id
+ORDER BY id;
+
+-- NULL InitPlan bound yields empty result under `>`.
+SELECT id FROM compound_initplan
+WHERE amount > 0.9 * (SELECT avg(amount) FROM compound_initplan WHERE id < 0)
+GROUP BY id
+ORDER BY id;
+
+-- Rescans of an offload inside a Nested Loop: the plain aggregate reuses its
+-- physical plan, while the join's HashJoin carries a dynamic filter, so each
+-- rescan rebuilds the physical plan and rebinds the bound first. EXPLAIN does
+-- not count compilations; the dynamic filter metrics show the rebuild rule
+-- applies.
+SET enable_material = off;
+SELECT pg_temp.explain_text($$
+SELECT v.n, s.cnt
+FROM (VALUES (1), (2)) AS v(n)
+CROSS JOIN (
+    SELECT count(*) AS cnt
+    FROM compound_initplan
+    WHERE amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
+) AS s
+ORDER BY v.n
+$$);
+SELECT v.n, s.cnt
+FROM (VALUES (1), (2)) AS v(n)
+CROSS JOIN (
+    SELECT count(*) AS cnt
+    FROM compound_initplan
+    WHERE amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
+) AS s
+ORDER BY v.n;
+
+SELECT pg_temp.explain_text($$
+SELECT v.n, s.cnt
+FROM (VALUES (1), (2)) AS v(n)
+CROSS JOIN (
+    SELECT count(*) AS cnt
+    FROM compound_initplan AS a
+    JOIN compound_initplan AS b ON a.id = b.id
+    WHERE a.amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
+      AND b.grp <= 2
+) AS s
+ORDER BY v.n
+$$);
+SELECT v.n, s.cnt
+FROM (VALUES (1), (2)) AS v(n)
+CROSS JOIN (
+    SELECT count(*) AS cnt
+    FROM compound_initplan AS a
+    JOIN compound_initplan AS b ON a.id = b.id
+    WHERE a.amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
+      AND b.grp <= 2
+) AS s
+ORDER BY v.n;
+SELECT DISTINCT trim(regexp_replace(line, ':\s*\d+$', '')) AS dynamic_filter_metric
+FROM pg_temp.explain_text($$
+SELECT v.n, s.cnt
+FROM (VALUES (1), (2)) AS v(n)
+CROSS JOIN (
+    SELECT count(*) AS cnt
+    FROM compound_initplan AS a
+    JOIN compound_initplan AS b ON a.id = b.id
+    WHERE a.amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
+      AND b.grp <= 2
+) AS s
+$$, analyze_plan => true, verbose_plan => true) AS line
+WHERE line ~ 'Metric: dynamic_filter_'
+ORDER BY dynamic_filter_metric;
+RESET enable_material;
+
+-- Indirectly correlated InitPlan `(SELECT o.amount)` must not enter
+-- DecimalBound::Runtime on the inner query (avoids per-row replan expansion).
+SELECT pg_temp.explain_text($$
+SELECT o.id,
+       (SELECT count(*)
+        FROM compound_initplan AS i
+        HAVING sum(i.amount) > 0.9 * (SELECT o.amount)) AS matched
+FROM compound_initplan AS o
+ORDER BY o.id
+$$);
+SELECT o.id,
+       (SELECT count(*)
+        FROM compound_initplan AS i
+        HAVING sum(i.amount) > 0.9 * (SELECT o.amount)) AS matched
+FROM compound_initplan AS o
+ORDER BY o.id;
+
+-- A HAVING comparing a 38-digit sum with a fraction of a 38-digit max widens
+-- Decimal128(38,2) vs Decimal128(38,22) to a temporary Decimal256(58,22) for
+-- the comparison only (comparison_type()), while FixedDecimalType::common()
+-- stays unchanged so full-width i128 products in CASE never violate
+-- <76-digit Decimal256 domain bounds.
+EXPLAIN (COSTS OFF)
+WITH max_sales AS (
+    SELECT max(csales) AS max_total
+    FROM (
+        SELECT grp, sum(qty * amount) AS csales
+        FROM compound_initplan
+        GROUP BY grp
+    ) AS sq
+)
+SELECT grp, sum(qty * amount) AS total
+FROM compound_initplan, max_sales
+GROUP BY grp
+HAVING sum(qty * amount) > (50 / 100.0) * max(max_total)
+ORDER BY grp;
+
+WITH max_sales AS (
+    SELECT max(csales) AS max_total
+    FROM (
+        SELECT grp, sum(qty * amount) AS csales
+        FROM compound_initplan
+        GROUP BY grp
+    ) AS sq
+)
+SELECT grp, sum(qty * amount) AS total
+FROM compound_initplan, max_sales
+GROUP BY grp
+HAVING sum(qty * amount) > (50 / 100.0) * max(max_total)
+ORDER BY grp;
+
+CREATE TABLE decimal_domain_guard (
+    grp integer,
+    wide numeric(20, 0)
+) USING iceberg;
+INSERT INTO decimal_domain_guard VALUES (1, 10000000000000000000), (2, 1);
+
+SELECT grp
+FROM decimal_domain_guard
+GROUP BY grp
+HAVING CASE WHEN grp = 1 THEN sum(wide * wide) ELSE 0.0 END
+    = (SELECT max(value) FROM (VALUES (1e38::numeric)) AS v(value))
+ORDER BY grp;
+
+DROP TABLE decimal_domain_guard;
+DROP TABLE compound_initplan;
+
 -- ============================================================================
 -- character(n) / bpchar LIKE, equal-width comparisons, width propagation, and concat.
 -- ============================================================================
@@ -721,6 +935,19 @@ SELECT concat('p:', code, NULL, '!') AS tag,
 FROM expression_bpchar
 GROUP BY 1, 2, 3, 4, 5
 ORDER BY tag;
+
+-- BPCHAR equality in HAVING remains admitted after unifying scalar domains.
+EXPLAIN (COSTS OFF)
+SELECT code, count(*) AS rows
+FROM expression_bpchar
+GROUP BY code
+HAVING CASE WHEN count(*) > 0 THEN code END = 'ab'
+ORDER BY code;
+SELECT code, count(*) AS rows
+FROM expression_bpchar
+GROUP BY code
+HAVING CASE WHEN count(*) > 0 THEN code END = 'ab'
+ORDER BY code;
 
 DROP TABLE expression_bpchar;
 
