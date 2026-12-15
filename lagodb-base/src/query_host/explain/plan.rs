@@ -10,7 +10,7 @@ use lagodb_query::datafusion::{
 };
 use lagodb_query::plan::{
     JoinType, PlanExplainNode, PlanExplainProperty, PlanExplainRelation,
-    PlannedTableScan, QueryFragment, QueryNode, SortDirection,
+    PlannedTableScan, QueryFragment, QueryNode, SortComparison, SortDirection,
 };
 use pgrx::pg_sys;
 
@@ -408,10 +408,16 @@ impl<'a> QueryExplainPlan<'a> {
                             } else {
                                 "NULLS LAST"
                             };
-                            format!(
-                                "{} {direction} {nulls}",
-                                self.expressions.output(sort.input(), key.output())
-                            )
+                            let value =
+                                self.expressions.output(sort.input(), key.output());
+                            match key.comparison() {
+                                SortComparison::Value => {
+                                    format!("{value} {direction} {nulls}")
+                                }
+                                SortComparison::BlankTrimmed => {
+                                    format!("rtrim({value}) {direction} {nulls}")
+                                }
+                            }
                         })
                         .collect::<Vec<_>>()
                         .join(", "),

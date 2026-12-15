@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use datafusion::common::{Column, DataFusionError};
+use datafusion::functions::string::expr_fn::rtrim;
 use datafusion::logical_expr::{
     Expr, JoinType as DataFusionJoinType, LogicalPlan, LogicalPlanBuilder, lit,
 };
@@ -14,7 +15,9 @@ use lagodb_core::expr::{RuntimeValue, RuntimeValueLayout};
 use crate::datafusion::parallel::CteStore;
 use crate::datafusion::postgres_eval::PgExprRuntime;
 use crate::datafusion::scan_binding::ScanBindings;
-use crate::plan::{ExecutionExpr, JoinType, QueryNode, SortDirection};
+use crate::plan::{
+    ExecutionExpr, JoinType, QueryNode, SortComparison, SortDirection,
+};
 
 use super::DataFusionPlanError;
 use super::cte::CompiledCtes;
@@ -336,9 +339,15 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                                 expression.output() == key.output()
                             })
                             .expect("validated Sort key names one Project output");
-                        let expression = Expr::Column(Column::from_name(
+                        let value = Expr::Column(Column::from_name(
                             Self::result_name(position),
                         ));
+                        // The trimmed value is compared inside the sort and
+                        // never leaves it: the output keeps its blanks.
+                        let expression = match key.comparison() {
+                            SortComparison::Value => value,
+                            SortComparison::BlankTrimmed => rtrim(vec![value]),
+                        };
                         expression.sort(
                             matches!(key.direction(), SortDirection::Ascending),
                             key.nulls_first(),

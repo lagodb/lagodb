@@ -60,6 +60,22 @@ impl<'query> QueryShape<'query> {
             }
     }
 
+    /// The level's last upper stage, whose relation feeds PostgreSQL's
+    /// ORDERED stage (`grouping_planner`); `None` without one, when the
+    /// final scan/join relation does. A DISTINCT ON is that stage too,
+    /// though no candidate computes it.
+    pub(super) fn last_upper_stage(&self) -> Option<UpperStage> {
+        if !self.query.distinctClause.is_null() {
+            Some(UpperStage::Distinct)
+        } else if self.query.hasWindowFuncs {
+            Some(UpperStage::Window)
+        } else if self.groups() {
+            Some(UpperStage::GroupAgg)
+        } else {
+            None
+        }
+    }
+
     /// A query level read as a derived relation: a subquery in FROM, a CTE
     /// body, a set operation leaf or a scalar InitPlan, through every upper
     /// stage it has. A set operation is read over its leaves. LIMIT and

@@ -1,5 +1,6 @@
 //! Zero-copy borrowed views over PostgreSQL expression nodes.
 
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
@@ -76,6 +77,21 @@ impl<'a> PgExprRef<'a> {
             self = inner;
         }
         self
+    }
+
+    /// Whether `self` and `other` are structurally equal under PostgreSQL's
+    /// `equal()`, without stripping `RelabelType` wrappers.
+    #[inline]
+    pub fn structurally_equals(self, other: PgExprRef<'_>) -> bool {
+        // SAFETY: both views were constructed from live PostgreSQL expression
+        // nodes; PostgreSQL's `equal()` performs read-only structural
+        // comparison.
+        unsafe {
+            pg_sys::equal(
+                self.as_ptr().cast::<c_void>(),
+                other.as_ptr().cast::<c_void>(),
+            )
+        }
     }
 }
 

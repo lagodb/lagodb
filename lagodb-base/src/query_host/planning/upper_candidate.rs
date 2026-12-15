@@ -5,19 +5,25 @@
 //! hook's. The candidate rebuilds them from the final scan/join relation
 //! with the query level's one stage assembler (`RelationTreePlanner::
 //! build_upper_query`), through the hook's stage, as postgres_fdw offers a
-//! path at each upper relation it can compute. A later stage, ORDER BY and
-//! LIMIT stay PostgreSQL's above the CustomScan, or an upper-plan candidate's.
+//! path at each upper relation it can compute. A later stage and LIMIT stay
+//! PostgreSQL's above the CustomScan, or a LIMIT the upper-plan candidate
+//! absorbs. At the level's last stage the candidate also offers its query
+//! sorted by the level's ORDER BY (`QueryOrdering`), which PostgreSQL then
+//! uses without a Sort.
 //!
 //! The CustomScan emits each slot the hook's path target reads exactly once,
 //! in `custom_scan_tlist`; PostgreSQL then projects the target over those
 //! slots (`set_customscan_references`). Above DISTINCT every target is a
-//! slot, since the engine compares the targets it computes.
+//! slot, since the engine compares the targets it computes. At the level's
+//! last stage the engine computes every entry of the final target on the
+//! path PostgreSQL uses without a Sort (`LevelOutputs`).
 
 use pgrx::pg_sys;
 
 use super::candidate::SingleRelationCandidate;
 use super::path_installation::QueryPathInstallation;
 use super::planned_query::PlannedQuery;
+use super::query_ordering::QueryOrdering;
 use super::query_shape::QueryShape;
 use super::relation_plan::RelationPlanBuilder;
 use super::relation_tree::{PlannedUpperQuery, RelationTreePlanner, UpperStage};
@@ -55,13 +61,13 @@ impl UpperCandidate {
         {
             return Ok(false);
         }
+        let ordering = unsafe { QueryOrdering::for_upper_stage(root, last) };
         let Some(upper) = (unsafe {
-            RelationTreePlanner::build_upper_query(root, last, path_target)
+            RelationTreePlanner::build_upper_query(root, last, path_target, ordering)
         }) else {
             return Ok(false);
         };
-        let Some(planned) = Self::planned_query(root, path_target, last, upper)
-        else {
+        let Some(planned) = Self::planned_query(root, upper) else {
             return Ok(false);
         };
         // PostgreSQL has costed its own paths of the relation before the
@@ -69,8 +75,7 @@ impl UpperCandidate {
         let path = unsafe { pg_sys::list_nth((*output_rel).pathlist, 0) }
             .cast::<pg_sys::Path>();
         let output_rows = unsafe { (*path).rows };
-        QueryPathInstallation::new(output_rel, path_target, planned, output_rows)
-            .install()?;
+        QueryPathInstallation::new(output_rel, planned, output_rows).install()?;
         Ok(true)
     }
 
@@ -92,27 +97,10 @@ impl UpperCandidate {
 
     fn planned_query(
         root: *mut pg_sys::PlannerInfo,
-        path_target: *mut pg_sys::PathTarget,
-        last: UpperStage,
         upper: PlannedUpperQuery,
     ) -> Option<PlannedQuery> {
-        let (input, expressions) = upper.tree.into_parts();
-        // PostgreSQL projects the target over the slots; its PathTarget cost
-        // charges that work (`set_pathtarget_cost_width`, Aggrefs and
-        // WindowFuncs free like Vars). Above DISTINCT the slots are the
-        // targets.
-        let postgres_projection_cost = if last == UpperStage::Distinct {
-            PlannedQuery::NO_POSTGRES_PROJECTION
-        } else {
-            unsafe { (*path_target).cost }
-        };
-        RelationPlanBuilder::assemble(
-            root,
-            input,
-            expressions,
-            upper.slots,
-            unsafe { (*path_target).width },
-            postgres_projection_cost,
-        )
+        let PlannedUpperQuery { tree, outputs } = upper;
+        let (input, expressions) = tree.into_parts();
+        RelationPlanBuilder::assemble(root, input, expressions, outputs)
     }
 }

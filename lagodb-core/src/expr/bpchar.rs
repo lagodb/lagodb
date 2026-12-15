@@ -7,9 +7,11 @@
 //! A comparison value padded the same way by PostgreSQL's own `bpchar()`
 //! length coercion then compares bytewise against that storage.
 //!
-//! Ordering is deliberately absent: `bpcharcmp` orders the trimmed values,
-//! while byte order over padded values places a blank after every character
-//! below it (for example a tab).
+//! Ordering is deliberately absent here: `bpcharcmp` orders the trimmed
+//! values, while byte order over padded values places a blank after every
+//! character below it (for example a tab). A query-level ORDER BY compares
+//! the values without their trailing blanks instead, which needs no proven
+//! width (lagodb-query `SortComparison::BlankTrimmed`).
 
 use pgrx::fcinfo;
 use pgrx::pg_sys::{self, Datum};

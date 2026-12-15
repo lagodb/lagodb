@@ -195,6 +195,11 @@ impl RelationTreePlanner {
             )
         }
         .ok()?;
+        if !unsafe {
+            self.keeps_equivalences(outer_root, (*lifted.restriction).clause.cast())
+        } {
+            return None;
+        }
         Some(RelationNode::Filter {
             input: Box::new(current),
             predicates: vec![predicate],

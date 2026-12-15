@@ -8,6 +8,7 @@ mod custom_path;
 mod derived_relation_candidate;
 mod expression;
 mod join_candidate;
+mod level_output;
 mod materialize;
 mod parallel_safety;
 mod path_installation;
@@ -15,6 +16,7 @@ mod path_private;
 mod planned_query;
 mod planner_info;
 mod provider_scan_planner;
+mod query_ordering;
 mod query_shape;
 mod relation_plan;
 mod relation_tree;
@@ -82,8 +84,7 @@ pub(super) unsafe fn create_upper_paths(
     if unsafe { upper_candidate::UpperCandidate::install(root, stage, output_rel) }? {
         return Ok(());
     }
-    let _ = unsafe {
-        upper_plan::UpperPlanCandidate::install(root, stage, output_rel, extra)
-    }?;
+    let _ =
+        unsafe { upper_plan::UpperPlanCandidate::install(stage, output_rel, extra) }?;
     Ok(())
 }

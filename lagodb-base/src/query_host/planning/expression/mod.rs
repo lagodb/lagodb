@@ -24,13 +24,14 @@ use lagodb_core::expr::{
 use lagodb_core::query_contract::{OutputId, ScanId};
 use lagodb_query::plan::{
     BpcharWidth, ExecutionExpr, ExecutionScalarRepr, FixedDecimalType, NumericRepr,
-    ScalarSemantics,
+    ScalarFunctionKind, ScalarSemantics,
 };
 use pgrx::pg_sys;
 
 use fallback::PostgresExpressionBuilder;
 use native::NativeScalarCall;
 pub(super) use source::{ExpressionSourceCatalog, OutputValue};
+use state::DivergentLowering;
 pub(in crate::query_host::planning) use state::{
     ExpressionDecline, ExpressionPlanResult,
 };
@@ -44,11 +45,16 @@ pub(super) struct QueryExpressionPlanner {
     runtime_specs: Vec<RuntimeValueSpec>,
     columns_by_scan: Vec<Vec<Option<ColumnRef>>>,
     column_registrations: Vec<ColumnRegistration>,
+    /// The expressions lowered with the engine's own semantics where they
+    /// may differ from PostgreSQL's (`docs/query-offload-semantics.md`),
+    /// with the planner scope of each.
+    divergent: Vec<DivergentLowering>,
 }
 
 struct PlanCheckpoint {
     runtime_count: usize,
     column_registration_count: usize,
+    divergent_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +71,7 @@ impl QueryExpressionPlanner {
             runtime_specs: Vec::new(),
             columns_by_scan: Vec::new(),
             column_registrations: Vec::new(),
+            divergent: Vec::new(),
         }
     }
 
@@ -134,6 +141,20 @@ impl QueryExpressionPlanner {
                 }
                 .map(OutputValue::value)
             })
+    }
+
+    /// Whether an input already computes `expression`'s value
+    /// ([`Self::resolve_output`]), which its lowering then reads whole.
+    ///
+    /// # Safety
+    ///
+    /// `expression` must be a live planner-owned expression node.
+    pub(in crate::query_host::planning) unsafe fn resolves_output(
+        &self,
+        expression: *mut pg_sys::Expr,
+        scope: ExpressionScope<'_>,
+    ) -> bool {
+        unsafe { self.resolve_output(expression, scope) }.is_some()
     }
 
     /// The proven `bpchar` width of `value`, lowered in `scope`.
@@ -396,6 +417,12 @@ impl QueryExpressionPlanner {
                 self.lower((*argument).cast(), scope.as_scalar())
             })
             .collect::<ExpressionPlanResult<Vec<_>>>()?;
+        // PostgreSQL numbers BC years without a year 0 (-1 for 1 BC) and
+        // accepts years above 262142, whereas DataFusion's `date_part` uses
+        // astronomical numbering (0 for 1 BC) and returns NULL above 262142.
+        if call.kind == ScalarFunctionKind::ExtractYear {
+            self.record_divergence(scope.source_root(), expression.cast());
+        }
         Ok(ExecutionExpr::Function {
             kind: call.kind,
             arguments: arguments.into_boxed_slice(),

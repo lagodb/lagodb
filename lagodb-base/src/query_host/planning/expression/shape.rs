@@ -165,7 +165,15 @@ impl QueryExpressionPlanner {
         for index in 0..count {
             let branch =
                 unsafe { pg_sys::list_nth(args, index) }.cast::<pg_sys::CaseWhen>();
+            let mark = self.divergence_mark();
             let when = unsafe { self.lower((*branch).expr.cast(), when_scope) }?;
+            if test.is_some() {
+                self.attribute_divergence(
+                    mark,
+                    scope.source_root(),
+                    expression.cast(),
+                );
+            }
             let then = lower_branch(self, unsafe { (*branch).result }, branch_scope)?;
             when_then.push(CaseWhen::new(when, then));
         }
@@ -454,6 +462,9 @@ impl QueryExpressionPlanner {
                 .map(|element| unsafe { self.lower(element, scope.as_scalar()) })
                 .collect::<ExpressionPlanResult<Vec<_>>>()?
         };
+        if Self::is_float(value_type) {
+            self.record_divergence(scope.source_root(), expression.as_ptr());
+        }
         Ok(ExecutionExpr::InList {
             value: Box::new(value),
             list: list.into_boxed_slice(),

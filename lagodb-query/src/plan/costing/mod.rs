@@ -17,7 +17,7 @@ use crate::{ExecutionProfile, HashJoinFallback};
 
 use super::ir::{
     CteNode, CteScanNode, FilterNode, JoinNode, LimitNode, ProjectNode,
-    QueryFragment, QueryNode, ScanNode, SortNode,
+    QueryFragment, QueryNode, ScanNode, SortComparison, SortNode,
 };
 use aggregate::AggregateCostStrategy;
 use hash_build::HashBuildEstimate;
@@ -291,7 +291,34 @@ impl<'a> QueryCostEstimator<'a> {
         &self,
         fragment: &QueryFragment,
     ) -> Result<PlanEstimate, QueryCostError> {
-        let estimate = self.estimate_node(fragment.root())?;
+        self.estimate_fragment(fragment, true)
+    }
+
+    /// [`Self::estimate`] of a fragment whose root Project computes
+    /// expressions another planner charges at the same place, per row the
+    /// fragment returns: PostgreSQL charges the target it projects over a
+    /// relation's path (`create_projection_path`), so they cost nothing
+    /// here. A Project below a blocking operator computes its expressions
+    /// before the operator returns a row, which a per-row charge above the
+    /// fragment does not account for.
+    pub fn estimate_without_output_expressions(
+        &self,
+        fragment: &QueryFragment,
+    ) -> Result<PlanEstimate, QueryCostError> {
+        self.estimate_fragment(fragment, false)
+    }
+
+    fn estimate_fragment(
+        &self,
+        fragment: &QueryFragment,
+        charge_output_expressions: bool,
+    ) -> Result<PlanEstimate, QueryCostError> {
+        let estimate = match fragment.root() {
+            QueryNode::Project(project) if !charge_output_expressions => {
+                self.project_estimate(project, false)?
+            }
+            root => self.estimate_node(root)?,
+        };
         // TODO(setup-cost-calibration): PostgreSQL charges this startup again
         // on every rescan of the path (`cost_rescan`), and a rescan with
         // changed runtime values prepares the physical plan again
@@ -410,12 +437,26 @@ impl<'a> QueryCostEstimator<'a> {
         &self,
         project: &ProjectNode,
     ) -> Result<PlanEstimate, QueryCostError> {
+        self.project_estimate(project, true)
+    }
+
+    /// `project`'s estimate, charging its expressions when
+    /// `charge_expressions` says so.
+    fn project_estimate(
+        &self,
+        project: &ProjectNode,
+        charge_expressions: bool,
+    ) -> Result<PlanEstimate, QueryCostError> {
         let input = self.estimate_node(project.input())?;
-        let expression_units = project
-            .expressions()
-            .iter()
-            .map(|expression| expression.expression().cost_units())
-            .sum::<usize>();
+        let expression_units = if charge_expressions {
+            project
+                .expressions()
+                .iter()
+                .map(|expression| expression.expression().cost_units())
+                .sum::<usize>()
+        } else {
+            0
+        };
         let total = input.cost.total
             + input.rows * self.context.cpu_tuple_cost
             + self.context.expression_cost(input.rows, expression_units);
@@ -430,7 +471,16 @@ impl<'a> QueryCostEstimator<'a> {
     fn estimate_sort(&self, sort: &SortNode) -> Result<PlanEstimate, QueryCostError> {
         let input = self.estimate_node(sort.input())?;
         let sort_cost = self.context.spillable_sort_cost(input, sort.keys().len());
-        let startup = input.cost.total + sort_cost;
+        // A blank-trimmed key evaluates `rtrim` per input value. The sort
+        // may evaluate a key again (merging spilled runs, building row
+        // keys), so one evaluation per value is an estimate, a lower bound.
+        let trimmed_keys = sort
+            .keys()
+            .iter()
+            .filter(|key| key.comparison() == SortComparison::BlankTrimmed)
+            .count();
+        let key_cost = self.context.expression_cost(input.rows, trimmed_keys);
+        let startup = input.cost.total + sort_cost + key_cost;
         let total = startup + input.rows * self.context.cpu_tuple_cost;
         PlanEstimate::try_new(
             input.rows,

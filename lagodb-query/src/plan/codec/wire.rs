@@ -12,7 +12,8 @@ use super::{QueryPlanData, QueryPlanDataError};
 use crate::plan::ir::{
     AggregateNode, FilterNode, GroupExpr, JoinKey, JoinNode, JoinType, LimitEstimate,
     LimitNode, MarkFilter, ProjectExpr, ProjectNode, QueryNode, QueryPlanError,
-    ScalarSubquery, ScanNode, SortDirection, SortExpr, SortNode,
+    ScalarSubquery, ScanNode, SortDirection, SortExpr, SortFamily, SortNode,
+    SortOperator,
 };
 use crate::plan::layout::{QueryTupleLayout, QueryTupleSlot};
 
@@ -178,7 +179,10 @@ impl QueryPlanData {
                             key.direction(),
                             SortDirection::Ascending
                         ))
-                        .append_bool(key.nulls_first());
+                        .append_bool(key.nulls_first())
+                        .append_oid(key.operator().type_oid)
+                        .append_bool(key.operator().family == SortFamily::Pattern)
+                        .append_oid(key.operator().collation);
                 }
             }
             QueryNode::Limit(limit) => {
@@ -450,12 +454,25 @@ impl QueryPlanData {
                     } else {
                         SortDirection::Descending
                     };
+                    let nulls_first = reader.read_bool()?;
+                    let comparison_type = reader.read_oid()?;
+                    let family = if reader.read_bool()? {
+                        SortFamily::Pattern
+                    } else {
+                        SortFamily::Collated
+                    };
+                    let collation = reader.read_oid()?;
                     keys.push(SortExpr::try_new(
                         output,
                         result_type,
                         execution_type,
                         direction,
-                        reader.read_bool()?,
+                        nulls_first,
+                        SortOperator {
+                            type_oid: comparison_type,
+                            family,
+                            collation,
+                        },
                     )?);
                 }
                 Ok(QueryNode::Sort(SortNode::new(

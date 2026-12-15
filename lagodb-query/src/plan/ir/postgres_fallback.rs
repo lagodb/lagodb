@@ -11,7 +11,17 @@ impl QueryFragment {
     pub fn postgres_fallback_count(&self) -> usize {
         Self::node_postgres_fallback_count(self.root())
     }
+}
 
+impl QueryNode {
+    /// [`QueryFragment::postgres_fallback_count`] of the fragment `self`
+    /// would root, before any node is placed above it.
+    pub fn postgres_fallback_count(&self) -> usize {
+        QueryFragment::node_postgres_fallback_count(self)
+    }
+}
+
+impl QueryFragment {
     fn node_postgres_fallback_count(node: &QueryNode) -> usize {
         match node {
             QueryNode::Scan(scan) => scan

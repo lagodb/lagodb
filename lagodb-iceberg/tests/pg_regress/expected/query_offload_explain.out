@@ -822,20 +822,21 @@ SELECT key, id,
 FROM lhs
 GROUP BY key, id
 ORDER BY key, share, id;
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
- Sort
-   Sort Key: key, (((((sum(value)) * 100))::numeric / (sum(sum(value))))), id
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
-         ->  WindowAgg
-               Window: SUM(SUM(value)) OVER (PARTITION BY key)
-               ->  Aggregate
-                     Group Key: key, id
-                     Aggregates: SUM(value)
-                     ->  Table Scan on lhs
-                           Access Method: iceberg
-(11 rows)
+                                                                             QUERY PLAN                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: key ASC NULLS LAST, (((SUM(value) * runtime value))::decimal(19, 0) / SUM(SUM(value)) OVER (PARTITION BY key)) ASC NULLS LAST, id ASC NULLS LAST
+         ->  Projection
+               ->  WindowAgg
+                     Window: SUM(SUM(value)) OVER (PARTITION BY key)
+                     ->  Aggregate
+                           Group Key: key, id
+                           Aggregates: SUM(value)
+                           ->  Table Scan on lhs
+                                 Access Method: iceberg
+(12 rows)
 
 -- A UNION ALL branch over a heap table keeps PostgreSQL's Append, so the
 -- window branch's CustomScan sits below a SubqueryScan inside it.

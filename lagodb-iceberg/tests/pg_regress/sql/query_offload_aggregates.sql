@@ -336,6 +336,37 @@ HAVING avg(value_i4) > max(value_numeric)
    AND avg(value_i4) * 2 > 10
 ORDER BY group_i4;
 
+-- The query's own HAVING forms no equivalence class, so a Float64 equality
+-- there runs in the engine.
+EXPLAIN (COSTS OFF)
+SELECT group_i4, avg(value_i4) AS average
+FROM aggregate_basic
+GROUP BY group_i4
+HAVING avg(value_i4) = 15
+ORDER BY group_i4;
+
+SELECT group_i4, avg(value_i4) AS average
+FROM aggregate_basic
+GROUP BY group_i4
+HAVING avg(value_i4) = 15
+ORDER BY group_i4;
+
+-- In a subquery's HAVING, a simple CASE over the Float64 average attributes
+-- its divergence to the outer CASE rather than its CaseTestExpr placeholder,
+-- so a sibling exact CASE equality still offloads.
+EXPLAIN (COSTS OFF)
+SELECT s.group_i4
+FROM (SELECT group_i4 FROM aggregate_basic GROUP BY group_i4
+      HAVING CASE avg(value_i4) WHEN 0 THEN 0 ELSE 1 END > 0
+         AND CASE sum(value_numeric) WHEN 3.75 THEN 1 ELSE 0 END = 1) AS s
+ORDER BY s.group_i4;
+
+SELECT s.group_i4
+FROM (SELECT group_i4 FROM aggregate_basic GROUP BY group_i4
+      HAVING CASE avg(value_i4) WHEN 0 THEN 0 ELSE 1 END > 0
+         AND CASE sum(value_numeric) WHEN 3.75 THEN 1 ELSE 0 END = 1) AS s
+ORDER BY s.group_i4;
+
 -- A COALESCE mixing the integer year with a NUMERIC constant has no engine
 -- representation, so HAVING does not compare it in float8, where the
 -- constant would round to 2024: no group matches.
@@ -685,6 +716,85 @@ GROUP BY f4
 HAVING max(f8) > 0
 ORDER BY f4 DESC;
 
+-- Infinity - Infinity is a NaN, which the engine may order below 0 where
+-- PostgreSQL orders it above. The filter puts k in a class with 1, which
+-- PostgreSQL drops from the sort keys, so its projection could compute k
+-- 999 for a row the engine passed; the float key has no ordered path for
+-- the engine's projection. The join is not offloaded, and PostgreSQL
+-- filters out id 7.
+EXPLAIN (COSTS OFF)
+SELECT a.id,
+       CASE WHEN a.f8 - 'Infinity' < 0 THEN 1
+            WHEN a.id = 7 THEN 999 ELSE 1 END AS k
+FROM float_keys AS a
+JOIN float_keys AS b ON a.id = b.id
+WHERE CASE WHEN a.f8 - 'Infinity' < 0 THEN 1
+           WHEN a.id = 7 THEN 999 ELSE 1 END = 1
+ORDER BY k, a.id DESC, b.f8;
+
+SELECT a.id,
+       CASE WHEN a.f8 - 'Infinity' < 0 THEN 1
+            WHEN a.id = 7 THEN 999 ELSE 1 END AS k
+FROM float_keys AS a
+JOIN float_keys AS b ON a.id = b.id
+WHERE CASE WHEN a.f8 - 'Infinity' < 0 THEN 1
+           WHEN a.id = 7 THEN 999 ELSE 1 END = 1
+ORDER BY k, a.id DESC, b.f8;
+
+-- A class with a NaN constant: PostgreSQL replaces a.f8 = b.f8 with
+-- a.f8 = 'NaN' and derives b.f8 = 'NaN' in an inner-side class across a
+-- LEFT JOIN. Because NaN tests match every NaN while engine float comparisons
+-- distinguish NaNs by sign, the entire level stays in PostgreSQL, whether the
+-- inequality is in an outer-join condition or only in the output list.
+INSERT INTO float_keys VALUES (9, NULL, 'NaN'), (9, NULL, -'NaN'::float8);
+EXPLAIN (COSTS OFF)
+SELECT a.id, b.id
+FROM float_keys AS a
+LEFT JOIN float_keys AS b
+  ON a.id = b.id AND a.f8 = b.f8 AND a.f8 <> b.f8
+WHERE a.f8 = 'NaN'::float8
+ORDER BY a.id;
+
+SELECT a.id, b.id
+FROM float_keys AS a
+LEFT JOIN float_keys AS b
+  ON a.id = b.id AND a.f8 = b.f8 AND a.f8 <> b.f8
+WHERE a.f8 = 'NaN'::float8
+ORDER BY a.id;
+
+EXPLAIN (COSTS OFF)
+SELECT a.id, a.f8 <> b.f8 AS different
+FROM float_keys AS a
+JOIN float_keys AS b ON a.id = b.id AND a.f8 = b.f8
+WHERE a.f8 = 'NaN'::float8
+ORDER BY a.id;
+
+SELECT a.id, a.f8 <> b.f8 AS different
+FROM float_keys AS a
+JOIN float_keys AS b ON a.id = b.id AND a.f8 = b.f8
+WHERE a.f8 = 'NaN'::float8
+ORDER BY a.id;
+
+-- PostgreSQL proves the subquery's f8 distinct from its GROUP BY and may
+-- stop the join it executes at the first match, while the engine would
+-- group the two NaNs of id 9 apart. The subquery is not offloaded on its
+-- own, so one row counts both.
+CREATE TEMP TABLE nan_probe (f8 double precision);
+INSERT INTO nan_probe VALUES ('NaN');
+EXPLAIN (COSTS OFF)
+SELECT h.f8, s.n
+FROM nan_probe AS h
+LEFT JOIN (SELECT f8, count(*) AS n
+           FROM float_keys WHERE id = 9 GROUP BY f8) AS s
+  ON h.f8 = s.f8;
+
+SELECT h.f8, s.n
+FROM nan_probe AS h
+LEFT JOIN (SELECT f8, count(*) AS n
+           FROM float_keys WHERE id = 9 GROUP BY f8) AS s
+  ON h.f8 = s.f8;
+
+DROP TABLE nan_probe;
 DROP TABLE float_keys;
 
 -- SUM(int8) accumulates in 128-bit integers: two int8 maxima exceed int8, and
@@ -1047,6 +1157,16 @@ EXPLAIN (COSTS OFF)
 EXECUTE numeric_param_output(1.0000000000000000001, 2);
 EXECUTE numeric_param_output(1.0000000000000000001, 2);
 DEALLOCATE numeric_param_output;
+
+-- Without ORDER BY too: the engine cannot output the parameter, so
+-- PostgreSQL's projection over the offloaded aggregate computes it.
+PREPARE numeric_param_total(numeric, numeric) AS
+SELECT CASE WHEN count(*) > 2 THEN $1 ELSE $2 END AS bound
+FROM aggregate_basic;
+EXPLAIN (COSTS OFF)
+EXECUTE numeric_param_total(1.0000000000000000001, 2);
+EXECUTE numeric_param_total(1.0000000000000000001, 2);
+DEALLOCATE numeric_param_total;
 
 -- Compared with an exact decimal sum it would be approximate, so the HAVING
 -- clause stays in PostgreSQL.

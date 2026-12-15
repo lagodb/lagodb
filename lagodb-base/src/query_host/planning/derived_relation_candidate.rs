@@ -5,8 +5,9 @@
 //! and, when it does not group itself, no aggregate, so neither the join nor
 //! the upper candidates see it, and a nested level installs no join path of
 //! its own. The relation is then the query's final relation: the CustomPath
-//! installed on it carries the derived relation, and ORDER BY and LIMIT
-//! above it are absorbed at their upper stages like those above a join
+//! installed on it carries the derived relation, with the path sorted by
+//! the query's ORDER BY beside it (`QueryOrdering`), and a LIMIT above it
+//! is absorbed at its upper stage like one above a join
 //! (`UpperPlanCandidate`).
 
 use pgrx::pg_sys;
@@ -15,6 +16,7 @@ use super::candidate::SingleRelationCandidate;
 use super::custom_path::RelPathList;
 use super::path_installation::QueryPathInstallation;
 use super::planner_info::PlannerInfoExt;
+use super::query_ordering::QueryOrdering;
 use super::query_shape::QueryShape;
 use super::relation_plan::RelationPlanBuilder;
 use super::relation_tree::RelationTreePlanner;
@@ -82,17 +84,16 @@ impl DerivedRelationCandidate {
         }) else {
             return Ok(());
         };
+        let ordering =
+            unsafe { QueryOrdering::for_final_relation(self.root, self.relation) };
         let builder =
-            RelationPlanBuilder::new(self.root, relation.reltarget, relation_tree);
+            RelationPlanBuilder::new(self.root, self.relation, relation_tree)
+                .with_ordering(ordering);
         let Some(planned) = (unsafe { builder.build() }) else {
             return Ok(());
         };
-        let mut installation = QueryPathInstallation::new(
-            self.relation,
-            relation.reltarget,
-            planned,
-            relation.rows,
-        );
+        let mut installation =
+            QueryPathInstallation::new(self.relation, planned, relation.rows);
         if let Some(old_index) = unsafe { self.absorbed_wrapper_index() } {
             installation = installation.replacing_if_not_worse(old_index);
         }

@@ -33,7 +33,7 @@ pub use join::{
     JoinKey, JoinNode, JoinType, MarkFilter, NullSensitiveAntiMode, RelationValueRef,
 };
 pub use limit::{LimitEstimate, LimitNode};
-pub use ordering::SortDirection;
+pub use ordering::{SortComparison, SortDirection, SortFamily, SortOperator};
 pub use project::{ProjectExpr, ProjectNode};
 pub use scalar_subquery::{Precomputed, ScalarSubquery};
 pub use semantics::{

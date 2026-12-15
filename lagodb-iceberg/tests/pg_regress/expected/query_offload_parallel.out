@@ -395,42 +395,40 @@ JOIN one_file AS r USING (key)
 ORDER BY left_id, right_id
 LIMIT 8
 $$, analyze_plan => true, mask_local_memory => true);
-                                 explain_text                                 
-------------------------------------------------------------------------------
- Limit (actual rows=N loops=N)
-   ->  Sort (actual rows=N loops=N)
-         Sort Key: l.id, r.id
-         Sort Method: top-N heapsort  Memory: NkB
-         ->  Result (actual rows=N loops=N)
-               ->  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
-                     Engine: DataFusion
-                     Execution Mode: Parallel
-                     Maximum Launched Workers: 2
-                     Parallel Runs: 1
-                     Maximum Worker Fragment Peak Memory Bytes: N
-                     Maximum Worker Participant Peak Memory Bytes: N
-                     Local Engine Peak Memory Bytes: N
-                     ->  Projection
-                           ->  Hash Join
-                                 Join Type: Inner
-                                 Hash Cond: l.key = r.key
-                                 ->  Table Scan on many_files l
-                                       Access Method: iceberg
-                                       Actual Input Batches: 33
-                                       Actual Input Rows: 33
-                                       Scan Tasks: 33
-                                       Data Files Selected: 33
-                                       Data Files Pruned: 0
-                                       Selected File Bytes: 67119
-                                 ->  Table Scan on one_file r
-                                       Access Method: iceberg
-                                       Actual Input Batches: 17
-                                       Actual Input Rows: 33
-                                       Scan Tasks: 1
-                                       Data Files Selected: 1
-                                       Data Files Pruned: 0
-                                       Selected File Bytes: 1513
-(33 rows)
+                           explain_text                           
+------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
+   Engine: DataFusion
+   Execution Mode: Parallel
+   Maximum Launched Workers: 2
+   Parallel Runs: 1
+   Maximum Worker Fragment Peak Memory Bytes: N
+   Maximum Worker Participant Peak Memory Bytes: N
+   Local Engine Peak Memory Bytes: N
+   ->  Limit
+         ->  Sort
+               Sort Key: l.id ASC NULLS LAST, r.id ASC NULLS LAST
+               ->  Projection
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: l.key = r.key
+                           ->  Table Scan on many_files l
+                                 Access Method: iceberg
+                                 Actual Input Batches: 33
+                                 Actual Input Rows: 33
+                                 Scan Tasks: 33
+                                 Data Files Selected: 33
+                                 Data Files Pruned: 0
+                                 Selected File Bytes: 67119
+                           ->  Table Scan on one_file r
+                                 Access Method: iceberg
+                                 Actual Input Batches: 17
+                                 Actual Input Rows: 33
+                                 Scan Tasks: 1
+                                 Data Files Selected: 1
+                                 Data Files Pruned: 0
+                                 Selected File Bytes: 1513
+(31 rows)
 
 SELECT l.id AS left_id, r.id AS right_id, l.key
 FROM many_files AS l

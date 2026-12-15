@@ -1,4 +1,5 @@
-//! PostgreSQL ordering direction across major-version planner APIs.
+//! PostgreSQL ordering direction and operator family across major-version
+//! planner APIs.
 
 use pgrx::pg_sys;
 
@@ -65,5 +66,34 @@ impl PgOrderingDirection {
             pg_sys::CompareType::COMPARE_GT => Some(Self::Descending),
             _ => None,
         }
+    }
+}
+
+/// The built-in btree operator family a PostgreSQL ordering compares with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgOrderingFamily {
+    /// A type's default family: character values compare under the
+    /// ordering's collation (`varstr_cmp`).
+    Collated,
+    /// `text_pattern_ops` or `bpchar_pattern_ops`: character values compare
+    /// by `memcmp` and then length whatever the collation
+    /// (`internal_text_pattern_compare`, `internal_bpchar_pattern_compare`).
+    Pattern,
+}
+
+impl PgOrderingFamily {
+    /// The family of a built-in btree operator family `opfamily`; `None` for
+    /// a user-defined one, whose operators the engine cannot know.
+    pub fn of_builtin(opfamily: pg_sys::Oid) -> Option<Self> {
+        if opfamily == pg_sys::InvalidOid
+            || u32::from(opfamily) >= pg_sys::FirstNormalObjectId
+        {
+            return None;
+        }
+        Some(match opfamily {
+            pg_sys::TEXT_PATTERN_BTREE_FAM_OID
+            | pg_sys::BPCHAR_PATTERN_BTREE_FAM_OID => Self::Pattern,
+            _ => Self::Collated,
+        })
     }
 }

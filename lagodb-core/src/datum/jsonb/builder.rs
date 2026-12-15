@@ -5,7 +5,6 @@
 //! provider/FFI boundary.
 
 mod datetime;
-mod numeric;
 
 use std::ffi::c_char;
 use std::fmt;
@@ -17,6 +16,7 @@ use std::slice;
 use pgrx::pg_sys::{self, JsonbIteratorToken as Token, jbvType};
 
 use crate::datum::json::JsonValueError;
+use crate::datum::numeric_from_float;
 
 /// The position of a scalar in its enclosing JSONB container.
 #[derive(Clone, Copy)]
@@ -214,9 +214,12 @@ impl<'a> JsonbBuilder<'a> {
             unsafe { self.string_unchecked(position, text) };
             return;
         }
+        // Nested JSONB values can be written back, including unchanged columns
+        // of an UPDATE. This is a storage conversion, not float display output:
+        // extra_float_digits <= 0 would round the value before it reaches JSONB.
         // SAFETY: the input is finite and the caller supplies its precision
         // and row context. PG errors reach the enclosing provider/FFI boundary.
-        let numeric = unsafe { Self::numeric_from_float(value, single_precision) };
+        let numeric = unsafe { numeric_from_float(value, single_precision) };
         // SAFETY: numeric_from_float allocated a finite Numeric in the row
         // context.
         unsafe { self.numeric(position, numeric) };

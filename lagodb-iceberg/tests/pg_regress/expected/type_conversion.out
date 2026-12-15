@@ -587,20 +587,19 @@ SET lagodb.query_offload_mode = 'force';
 EXPLAIN (COSTS OFF)
 SELECT a.id, a.entry, b.entries, a.document, a.documents, a.elapsed
 FROM iceberg_type_target a JOIN iceberg_type_target b USING (id);
-                         QUERY PLAN                          
--------------------------------------------------------------
- Result
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
-         ->  Projection
-               ->  Hash Join
-                     Join Type: Inner
-                     Hash Cond: a.id = b.id
-                     ->  Table Scan on iceberg_type_target a
-                           Access Method: iceberg
-                     ->  Table Scan on iceberg_type_target b
-                           Access Method: iceberg
-(11 rows)
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Projection
+         ->  Hash Join
+               Join Type: Inner
+               Hash Cond: a.id = b.id
+               ->  Table Scan on iceberg_type_target a
+                     Access Method: iceberg
+               ->  Table Scan on iceberg_type_target b
+                     Access Method: iceberg
+(10 rows)
 
 CREATE TEMP TABLE iceberg_type_output AS
 SELECT a.id, a.entry, b.entries, a.document, a.documents, a.elapsed

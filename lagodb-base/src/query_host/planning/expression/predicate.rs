@@ -143,6 +143,14 @@ impl QueryExpressionPlanner {
                 } else {
                     unsafe { self.lower(right.as_ptr().cast(), scope.as_scalar()) }?
                 };
+                // The engine orders and equates NaNs otherwise
+                // (`ScalarSemantics`); a NaN constant took the exact test
+                // above.
+                if decimal.is_none()
+                    && (Self::is_float(left_type) || Self::is_float(right_type))
+                {
+                    self.record_divergence(scope.source_root(), expression.cast());
+                }
                 Ok(ExecutionExpr::Comparison {
                     operator: op,
                     left: Box::new(left),
@@ -326,6 +334,12 @@ impl QueryExpressionPlanner {
         } else {
             matched
         })
+    }
+
+    /// Whether `value_type` is a float, whose NaNs the engine orders and
+    /// equates otherwise than PostgreSQL.
+    pub(super) const fn is_float(value_type: ExprType) -> bool {
+        matches!(value_type.type_oid, pg_sys::FLOAT4OID | pg_sys::FLOAT8OID)
     }
 
     unsafe fn lower_nan_comparison(

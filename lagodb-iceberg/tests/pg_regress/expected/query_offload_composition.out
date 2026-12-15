@@ -2,14 +2,17 @@
 -- QUERY_OFFLOAD_COMPOSITION
 --
 -- Cross-operator query offload coverage for managed Iceberg tables:
--- multi-operator join + aggregate + ORDER BY/LIMIT composition, semi/anti and
--- NOT IN aggregates, self joins, non-equi joins, derived varchar join keys,
--- character(n)/name key semantics, and resjunk projection boundaries.
+-- multi-operator join + aggregate + ORDER BY/LIMIT composition, ORDER BY keys
+-- the engine computes or compares without trailing blanks, OFFSET over a
+-- volatile target, semi/anti and NOT IN aggregates, self joins, non-equi
+-- joins, derived varchar join keys, character(n)/name key semantics, and
+-- resjunk projection boundaries.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_composition.sql covers cross-operator composition,
---     self/multi-way/non-equi join aggregates, character(n)/name keys, and
---     resjunk projection boundaries on managed Iceberg tables.
+--     ORDER BY/LIMIT over joins and aggregates, self/multi-way/non-equi join
+--     aggregates, character(n)/name keys and ordering, and resjunk projection
+--     boundaries on managed Iceberg tables.
 --   * query_offload_joins.sql covers join types, key representations,
 --     correlated scalar subqueries, grouped FROM subqueries, and physical join
 --     normalization.
@@ -51,6 +54,15 @@ CREATE TABLE comp_empty (
     key integer,
     measure integer
 ) USING iceberg;
+CREATE TABLE comp_ratio (
+    id integer,
+    q numeric(10, 4),
+    p numeric(30, 20)
+) USING iceberg;
+CREATE TABLE comp_close (
+    id integer,
+    p numeric(18, 16)
+) USING iceberg;
 INSERT INTO comp_left VALUES
     (1, 1, 10),
     (2, 2, 20),
@@ -68,6 +80,13 @@ INSERT INTO comp_aux VALUES
     (1, 'shared', 'shared', 'shared', 'shared', 'shared', 'shared'),
     (2, 'shared', 'shared', 'shared', 'shared', 'shared ', 'shared '),
     (4, 'four', 'four', 'four', 'four', 'four', 'four');
+INSERT INTO comp_ratio VALUES
+    (1, 3.3333, 0.33333333333333331483),
+    (2, 6.6666, NULL),
+    (3, 20.0000, NULL);
+INSERT INTO comp_close VALUES
+    (1, 3.5000000000000000),
+    (2, 3.5000000000000001);
 -- ============================================================================
 -- Join-to-aggregate composition: fanout, empty inputs, and outer joins.
 -- ============================================================================
@@ -536,7 +555,8 @@ ORDER BY l.name;
 (2 rows)
 
 -- ============================================================================
--- character(n) and name keys, padded constants, casts, and octet_length.
+-- character(n) and name keys, padded constants, casts, octet_length, and
+-- ORDER BY.
 -- ============================================================================
 -- A declared character(n) column stores values padded to its width, so
 -- bpchar equality is byte equality: 'shared' and 'shared ' form one group,
@@ -791,6 +811,161 @@ JOIN comp_bpchar AS r ON l.code = r.alt;
 (1 row)
 
 DROP TABLE comp_bpchar;
+-- ORDER BY compares character(n) values without their trailing blanks
+-- (bpcharcmp), so 'ab' sorts before E'ab\t' although its padded bytes sort
+-- after it. A C-collated key orders by its default operator family; ~<~
+-- (bpchar_pattern_ops) compares bytes under any collation.
+CREATE TABLE comp_bpchar_order (
+    code character(4) COLLATE "C",
+    label character(4)
+) USING iceberg;
+INSERT INTO comp_bpchar_order VALUES
+    ('ab', 'ab'),
+    (E'ab\t', E'ab\t'),
+    ('a', 'a'),
+    (NULL, NULL);
+EXPLAIN (COSTS OFF)
+SELECT replace(code::text, E'\t', '\t') AS code, count(*) AS rows
+FROM comp_bpchar_order
+GROUP BY comp_bpchar_order.code
+ORDER BY comp_bpchar_order.code;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(code) ASC NULLS LAST
+         ->  Projection
+               ->  Aggregate
+                     Group Key: code
+                     Aggregates: COUNT(*)
+                     ->  Table Scan on comp_bpchar_order
+                           Access Method: iceberg
+(10 rows)
+
+SELECT replace(code::text, E'\t', '\t') AS code, count(*) AS rows
+FROM comp_bpchar_order
+GROUP BY comp_bpchar_order.code
+ORDER BY comp_bpchar_order.code;
+ code | rows 
+------+------
+ a    |    1
+ ab   |    1
+ ab\t |    1
+      |    1
+(4 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT replace(label::text, E'\t', '\t') AS label, count(*) AS rows
+FROM comp_bpchar_order
+GROUP BY comp_bpchar_order.label
+ORDER BY comp_bpchar_order.label USING ~<~;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(label) ASC NULLS LAST
+         ->  Projection
+               ->  Aggregate
+                     Group Key: label
+                     Aggregates: COUNT(*)
+                     ->  Table Scan on comp_bpchar_order
+                           Access Method: iceberg
+(10 rows)
+
+SELECT replace(label::text, E'\t', '\t') AS label, count(*) AS rows
+FROM comp_bpchar_order
+GROUP BY comp_bpchar_order.label
+ORDER BY comp_bpchar_order.label USING ~<~;
+ label | rows 
+-------+------
+ a     |    1
+ ab    |    1
+ ab\t  |    1
+       |    1
+(4 rows)
+
+DROP TABLE comp_bpchar_order;
+-- text and varchar values relabel to character(n) without a function, and
+-- PostgreSQL compares a sort key by the operators of its pathkey's type,
+-- not the value's: label::bpchar orders 'a ' with 'a', before E'a\t', and
+-- label then orders 'a' before 'a '. The engine sorts the column's one
+-- value both ways.
+CREATE TABLE comp_text_order (
+    id integer,
+    label text COLLATE "C",
+    label_varchar varchar(4) COLLATE "C"
+) USING iceberg;
+INSERT INTO comp_text_order VALUES
+    (1, 'a ', 'a '),
+    (1, E'a\t', E'a\t'),
+    (1, 'a', 'a');
+EXPLAIN (COSTS OFF)
+SELECT replace(t.label, E'\t', '\t') AS label
+FROM comp_text_order AS t
+JOIN comp_left AS l ON l.id = t.id
+ORDER BY t.label::bpchar, t.label;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(t.label) ASC NULLS LAST, t.label ASC NULLS LAST
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: t.id = l.id
+                     ->  Table Scan on comp_text_order t
+                           Access Method: iceberg
+                     ->  Table Scan on comp_left l
+                           Access Method: iceberg
+(12 rows)
+
+SELECT replace(t.label, E'\t', '\t') AS label
+FROM comp_text_order AS t
+JOIN comp_left AS l ON l.id = t.id
+ORDER BY t.label::bpchar, t.label;
+ label 
+-------
+ a
+ a 
+ a\t
+(3 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT replace(t.label_varchar, E'\t', '\t') AS label
+FROM comp_text_order AS t
+JOIN comp_left AS l ON l.id = t.id
+ORDER BY t.label_varchar::bpchar DESC, t.label_varchar;
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(t.label_varchar) DESC NULLS FIRST, t.label_varchar ASC NULLS LAST
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: t.id = l.id
+                     ->  Table Scan on comp_text_order t
+                           Access Method: iceberg
+                     ->  Table Scan on comp_left l
+                           Access Method: iceberg
+(12 rows)
+
+SELECT replace(t.label_varchar, E'\t', '\t') AS label
+FROM comp_text_order AS t
+JOIN comp_left AS l ON l.id = t.id
+ORDER BY t.label_varchar::bpchar DESC, t.label_varchar;
+ label 
+-------
+ a\t
+ a
+ a 
+(3 rows)
+
+DROP TABLE comp_text_order;
 -- NAME equality and hashing (nameeq, hashname) see the bytes before the
 -- terminating NUL. Unlike character(n), trailing blanks stay significant.
 EXPLAIN (COSTS OFF)
@@ -833,7 +1008,7 @@ ORDER BY rows;
 (2 rows)
 
 -- ============================================================================
--- DISTINCT/ordered aggregates, ORDER BY/LIMIT, and resjunk projection bounds.
+-- DISTINCT/ordered aggregates, ordered engine paths, and COLLATE keys.
 -- ============================================================================
 -- DISTINCT aggregate followed by ORDER BY and LIMIT/OFFSET.
 EXPLAIN (COSTS OFF)
@@ -883,6 +1058,973 @@ LIMIT 1 OFFSET 1;
    1 |               1 |     100 | r1
 (1 row)
 
+-- The join's CustomScan also offers its rows sorted by the ORDER BY, so
+-- PostgreSQL needs no Sort and the LIMIT joins the engine plan. r.key is
+-- redundant after l.key in PostgreSQL's canonical pathkeys, and the engine
+-- computes the sum key, which the output column reads.
+EXPLAIN (COSTS OFF)
+SELECT l.id, r.id AS right_id, l.measure + r.measure AS total
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY l.key, r.key DESC, total DESC NULLS LAST, l.id, r.id
+LIMIT 4;
+                                                           QUERY PLAN                                                            
+---------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Limit
+         ->  Sort
+               Sort Key: l.key ASC NULLS LAST, (l.measure + r.measure) DESC NULLS LAST, l.id ASC NULLS LAST, r.id ASC NULLS LAST
+               ->  Projection
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: l.key = r.key
+                           ->  Table Scan on comp_left l
+                                 Access Method: iceberg
+                           ->  Table Scan on comp_right r
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT l.id, r.id AS right_id, l.measure + r.measure AS total
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY l.key, r.key DESC, total DESC NULLS LAST, l.id, r.id
+LIMIT 4;
+ id | right_id | total 
+----+----------+-------
+  1 |      101 |   110
+  2 |      103 |   320
+  2 |      102 |   220
+  3 |      102 |      
+(4 rows)
+
+-- The ordered path declares the relation's target, so PostgreSQL charges
+-- its projection as it charges the unordered one's, whatever order the
+-- keys come in.
+EXPLAIN (COSTS OFF)
+SELECT l.id + 1 AS a, r.id + 1 AS b,
+       (l.measure + r.measure) + (l.id + r.id) + 1 AS c
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY c, a, b
+LIMIT 1;
+                                                                                    QUERY PLAN                                                                                    
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Limit
+         ->  Sort
+               Sort Key: (((l.measure + r.measure) + (l.id + r.id)) + runtime value) ASC NULLS LAST, (l.id + runtime value) ASC NULLS LAST, (r.id + runtime value) ASC NULLS LAST
+               ->  Projection
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: l.key = r.key
+                           ->  Table Scan on comp_left l
+                                 Access Method: iceberg
+                           ->  Table Scan on comp_right r
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT l.id + 1 AS a, r.id + 1 AS b,
+       (l.measure + r.measure) + (l.id + r.id) + 1 AS c
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY c, a, b
+LIMIT 1;
+ a |  b  |  c  
+---+-----+-----
+ 2 | 102 | 213
+(1 row)
+
+-- COLLATE only relabels the column: the engine sorts the column it already
+-- emits, under the collation the ORDER BY gives it.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT l.id
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY r.label COLLATE "C" DESC, l.id;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Output: l.id, r.label
+   Engine: DataFusion
+   Maximum Batch Rows: 2
+   ->  Sort
+         Sort Key: r.label DESC NULLS FIRST, l.id ASC NULLS LAST
+         ->  Projection
+               Output: l.id, r.label
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: l.key = r.key
+                     ->  Table Scan on query_offload_composition.comp_left l
+                           Access Method: iceberg
+                           Scan ID: 0
+                           Output: l.id, l.key
+                     ->  Table Scan on query_offload_composition.comp_right r
+                           Access Method: iceberg
+                           Scan ID: 1
+                           Output: r.key, r.label
+(19 rows)
+
+SELECT l.id
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY r.label COLLATE "C" DESC, l.id;
+ id 
+----
+  2
+  3
+  2
+  3
+  1
+(5 rows)
+
+-- Entries that differ only in their collation are each computed by the
+-- engine, which sorts k2 under its own collation; the output reads the slots
+-- the sort orders.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT (CASE WHEN l.id % 2 = 0 THEN 'even' ELSE 'odd' END)
+           COLLATE "POSIX" AS k1,
+       (CASE WHEN l.id % 2 = 0 THEN 'even' ELSE 'odd' END) COLLATE "C" AS k2,
+       l.id
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY k2, l.id;
+                                                                             QUERY PLAN                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Output: (CASE WHEN ((l.id % 2) = 0) THEN 'even'::text ELSE 'odd'::text END), (CASE WHEN ((l.id % 2) = 0) THEN 'even'::text ELSE 'odd'::text END), l.id
+   Engine: DataFusion
+   Maximum Batch Rows: 2
+   ->  Sort
+         Sort Key: CASE WHEN ((l.id % Runtime Binding 1) = Runtime Binding 2) THEN Runtime Binding 3 ELSE Runtime Binding 4 END ASC NULLS LAST, l.id ASC NULLS LAST
+         ->  Projection
+               Output: CASE WHEN ((l.id % Runtime Binding 1) = Runtime Binding 2) THEN Runtime Binding 3 ELSE Runtime Binding 4 END, l.id
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: l.key = r.key
+                     ->  Table Scan on query_offload_composition.comp_left l
+                           Access Method: iceberg
+                           Scan ID: 0
+                           Output: l.id, l.key
+                     ->  Table Scan on query_offload_composition.comp_right r
+                           Access Method: iceberg
+                           Scan ID: 1
+                           Output: r.key
+(19 rows)
+
+SELECT (CASE WHEN l.id % 2 = 0 THEN 'even' ELSE 'odd' END)
+           COLLATE "POSIX" AS k1,
+       (CASE WHEN l.id % 2 = 0 THEN 'even' ELSE 'odd' END) COLLATE "C" AS k2,
+       l.id
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY k2, l.id;
+  k1  |  k2  | id 
+------+------+----
+ even | even |  2
+ even | even |  2
+ odd  | odd  |  1
+ odd  | odd  |  3
+ odd  | odd  |  3
+(5 rows)
+
+-- The engine computes every output entry, the total that orders the groups
+-- among them, which PostgreSQL's projection reads whole: sum(r.measure),
+-- read only inside the total, is no slot of its own.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT l.key, sum(l.measure) AS left_total,
+       sum(l.measure) + sum(r.measure) AS total
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+GROUP BY l.key
+ORDER BY total, l.key;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Output: l.key, (sum(l.measure)), ((sum(l.measure) + sum(r.measure)))
+   Engine: DataFusion
+   Maximum Batch Rows: 2
+   ->  Sort
+         Sort Key: (SUM(l.measure) + SUM(r.measure)) ASC NULLS LAST, l.key ASC NULLS LAST
+         ->  Projection
+               Output: l.key, SUM(l.measure), (SUM(l.measure) + SUM(r.measure))
+               ->  Aggregate
+                     Group Key: l.key
+                     Aggregates: SUM(l.measure), SUM(r.measure)
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: l.key = r.key
+                           ->  Table Scan on query_offload_composition.comp_left l
+                                 Access Method: iceberg
+                                 Scan ID: 0
+                                 Output: l.key, l.measure
+                           ->  Table Scan on query_offload_composition.comp_right r
+                                 Access Method: iceberg
+                                 Scan ID: 1
+                                 Output: r.key, r.measure
+(22 rows)
+
+SELECT l.key, sum(l.measure) AS left_total,
+       sum(l.measure) + sum(r.measure) AS total
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+GROUP BY l.key
+ORDER BY total, l.key;
+ key | left_total | total 
+-----+------------+-------
+   1 |         10 |   110
+   2 |         40 |  1040
+(2 rows)
+
+-- A grouping key under COLLATE orders by the stage output it already is.
+EXPLAIN (COSTS OFF)
+SELECT r.label COLLATE "C" AS label_c, count(*) AS n
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+GROUP BY r.label COLLATE "C"
+ORDER BY label_c DESC;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: r.label DESC NULLS FIRST
+         ->  Aggregate
+               Group Key: r.label
+               Aggregates: COUNT(*)
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: l.key = r.key
+                     ->  Table Scan on comp_left l
+                           Access Method: iceberg
+                     ->  Table Scan on comp_right r
+                           Access Method: iceberg
+(14 rows)
+
+SELECT r.label COLLATE "C" AS label_c, count(*) AS n
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+GROUP BY r.label COLLATE "C"
+ORDER BY label_c DESC;
+ label_c | n 
+---------+---
+ r2b     | 2
+ r2a     | 2
+ r1      | 1
+(3 rows)
+
+-- Grouping keys that differ only in their collation order each grouping set
+-- by its own output. PostgreSQL's own Sort reads the first output whose
+-- expression matches beneath the COLLATE, here c, also for p.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT label COLLATE "C" AS c, label COLLATE "POSIX" AS p, count(*) AS n
+FROM comp_aux
+GROUP BY GROUPING SETS ((1), (2))
+ORDER BY c NULLS FIRST, p DESC, n
+LIMIT 1;
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Output: ((label)::text), ((label)::text), (count(*))
+   Engine: DataFusion
+   Maximum Batch Rows: 2
+   ->  Limit
+         Count: Runtime Binding 1
+         ->  Sort
+               Sort Key: label ASC NULLS FIRST, label DESC NULLS FIRST, COUNT(*) ASC NULLS LAST
+               ->  Projection
+                     Output: label, label, COUNT(*)
+                     ->  Aggregate
+                           Grouping Sets: (label), (label)
+                           Aggregates: COUNT(*)
+                           ->  Table Scan on query_offload_composition.comp_aux
+                                 Access Method: iceberg
+                                 Scan ID: 0
+                                 Output: label
+(17 rows)
+
+SELECT label COLLATE "C" AS c, label COLLATE "POSIX" AS p, count(*) AS n
+FROM comp_aux
+GROUP BY GROUPING SETS ((1), (2))
+ORDER BY c NULLS FIRST, p DESC, n
+LIMIT 1;
+ c |   p    | n 
+---+--------+---
+   | shared | 2
+(1 row)
+
+-- ============================================================================
+-- Projection boundary (E/P), Float64 NUMERIC outputs, and equivalence-class
+-- guards.
+-- ============================================================================
+-- One evaluator per projection: hit and miss evaluate the same truncated
+-- NUMERIC quotient in the engine, so exactly one is 1 on each non-NULL row.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT l.id,
+       CASE WHEN l.measure::numeric / 3 = 3.3333 THEN 1 ELSE 0 END AS hit,
+       CASE WHEN l.measure::numeric / 3 <> 3.3333 THEN 1 ELSE 0 END AS miss
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY hit DESC, l.id;
+                                                                                                                                                                             QUERY PLAN                                                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Output: l.id, (CASE WHEN (((l.measure)::numeric / '3'::numeric) = 3.3333) THEN 1 ELSE 0 END), (CASE WHEN (((l.measure)::numeric / '3'::numeric) <> 3.3333) THEN 1 ELSE 0 END)
+   Engine: DataFusion
+   Maximum Batch Rows: 2
+   ->  Sort
+         Sort Key: CASE WHEN (((l.measure)::decimal(10, 0) / Runtime Binding 1::decimal(1, 0)) = Runtime Binding 2::decimal(14, 4)) THEN Runtime Binding 3 ELSE Runtime Binding 4 END DESC NULLS FIRST, l.id ASC NULLS LAST
+         ->  Projection
+               Output: l.id, CASE WHEN (((l.measure)::decimal(10, 0) / Runtime Binding 1::decimal(1, 0)) = Runtime Binding 2::decimal(14, 4)) THEN Runtime Binding 3 ELSE Runtime Binding 4 END, CASE WHEN (((l.measure)::decimal(10, 0) / Runtime Binding 5::decimal(1, 0)) <> Runtime Binding 6::decimal(14, 4)) THEN Runtime Binding 7 ELSE Runtime Binding 8 END
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: l.key = r.key
+                     ->  Table Scan on query_offload_composition.comp_left l
+                           Access Method: iceberg
+                           Scan ID: 0
+                           Output: l.id, l.key, l.measure
+                     ->  Table Scan on query_offload_composition.comp_right r
+                           Access Method: iceberg
+                           Scan ID: 1
+                           Output: r.key
+(19 rows)
+
+SELECT l.id,
+       CASE WHEN l.measure::numeric / 3 = 3.3333 THEN 1 ELSE 0 END AS hit,
+       CASE WHEN l.measure::numeric / 3 <> 3.3333 THEN 1 ELSE 0 END AS miss
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY hit DESC, l.id;
+ id | hit | miss 
+----+-----+------
+  1 |   1 |    0
+  2 |   0 |    1
+  2 |   0 |    1
+  3 |   0 |    0
+  3 |   0 |    0
+(5 rows)
+
+-- The engine evaluates a CASE branch only for the rows that reach it.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT l.id,
+       CASE WHEN l.measure = 10 THEN NULL ELSE 100 / (l.measure - 10) END AS share
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY share NULLS FIRST, l.id;
+                                                                                       QUERY PLAN                                                                                       
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Output: l.id, (CASE WHEN (l.measure = 10) THEN NULL::integer ELSE (100 / (l.measure - 10)) END)
+   Engine: DataFusion
+   Maximum Batch Rows: 2
+   ->  Sort
+         Sort Key: CASE WHEN (l.measure = Runtime Binding 1) THEN Runtime Binding 2 ELSE (Runtime Binding 3 / (l.measure - Runtime Binding 4)) END ASC NULLS FIRST, l.id ASC NULLS LAST
+         ->  Projection
+               Output: l.id, CASE WHEN (l.measure = Runtime Binding 1) THEN Runtime Binding 2 ELSE (Runtime Binding 3 / (l.measure - Runtime Binding 4)) END
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: l.key = r.key
+                     ->  Table Scan on query_offload_composition.comp_left l
+                           Access Method: iceberg
+                           Scan ID: 0
+                           Output: l.id, l.key, l.measure
+                     ->  Table Scan on query_offload_composition.comp_right r
+                           Access Method: iceberg
+                           Scan ID: 1
+                           Output: r.key
+(19 rows)
+
+SELECT l.id,
+       CASE WHEN l.measure = 10 THEN NULL ELSE 100 / (l.measure - 10) END AS share
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY share NULLS FIRST, l.id;
+ id | share 
+----+-------
+  1 |      
+  3 |      
+  3 |      
+  2 |    10
+  2 |    10
+(5 rows)
+
+-- An output only PostgreSQL's fallback evaluates leaves the projection to
+-- PostgreSQL; keys over columns still order the engine's output.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT l.id, quote_ident(r.label) AS quoted
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY l.id, r.id;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Output: l.id, quote_ident(r.label), r.id
+   Engine: DataFusion
+   Maximum Batch Rows: 2
+   ->  Sort
+         Sort Key: l.id ASC NULLS LAST, r.id ASC NULLS LAST
+         ->  Projection
+               Output: l.id, r.label, r.id
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: l.key = r.key
+                     ->  Table Scan on query_offload_composition.comp_left l
+                           Access Method: iceberg
+                           Scan ID: 0
+                           Output: l.id, l.key
+                     ->  Table Scan on query_offload_composition.comp_right r
+                           Access Method: iceberg
+                           Scan ID: 1
+                           Output: r.id, r.key, r.label
+(19 rows)
+
+SELECT l.id, quote_ident(r.label) AS quoted
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY l.id, r.id;
+ id | quoted 
+----+--------
+  1 | r1
+  2 | r2a
+  2 | r2b
+  3 | r2a
+  3 | r2b
+(5 rows)
+
+-- The engine computes every output entry, here a NUMERIC division over
+-- aggregates that orders the result, and sorts the slot the output reads.
+-- The label has the database's collation, but its key compares under the
+-- COLLATE "C" the ORDER BY gives it, which the engine orders by bytes.
+EXPLAIN (COSTS OFF)
+SELECT r.label,
+       (sum(r.measure)::numeric / sum(l.measure))::numeric(10, 2) AS ratio
+FROM comp_left AS l
+JOIN comp_right AS r USING (key)
+GROUP BY r.label
+ORDER BY ratio DESC, r.label COLLATE "C";
+                                                                     QUERY PLAN                                                                     
+----------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: (((SUM(r.measure))::decimal(19, 0) / (SUM(l.measure))::decimal(19, 0)))::numeric(10, 2) DESC NULLS FIRST, r.label ASC NULLS LAST
+         ->  Projection
+               ->  Aggregate
+                     Group Key: r.label
+                     Aggregates: SUM(r.measure), SUM(l.measure)
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: l.key = r.key
+                           ->  Table Scan on comp_left l
+                                 Access Method: iceberg
+                           ->  Table Scan on comp_right r
+                                 Access Method: iceberg
+(15 rows)
+
+SELECT r.label,
+       (sum(r.measure)::numeric / sum(l.measure))::numeric(10, 2) AS ratio
+FROM comp_left AS l
+JOIN comp_right AS r USING (key)
+GROUP BY r.label
+ORDER BY ratio DESC, r.label COLLATE "C";
+ label | ratio 
+-------+-------
+ r2b   | 30.00
+ r2a   | 20.00
+ r1    | 10.00
+(3 rows)
+
+-- An integer average has no fixed decimal type to order by, so there is no
+-- ordered path: PostgreSQL sorts the unordered one.
+EXPLAIN (COSTS OFF)
+SELECT l.key, avg(l.measure)::numeric(10, 2) AS mean
+FROM comp_left AS l
+GROUP BY l.key
+ORDER BY avg(l.measure), l.key;
+                 QUERY PLAN                  
+---------------------------------------------
+ Sort
+   Sort Key: (avg(measure)), key
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Group Key: key
+               Aggregates: AVG(measure)
+               ->  Table Scan on comp_left l
+                     Access Method: iceberg
+(9 rows)
+
+SELECT l.key, avg(l.measure)::numeric(10, 2) AS mean
+FROM comp_left AS l
+GROUP BY l.key
+ORDER BY avg(l.measure), l.key;
+ key | mean  
+-----+-------
+   1 | 10.00
+   2 | 20.00
+   3 | 40.00
+     | 50.00
+   6 | 60.00
+(5 rows)
+
+-- Float64 NUMERIC outputs use shortest round-trip text so values separated by
+-- the engine's DISTINCT or GROUP BY remain distinct after NUMERIC conversion.
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT s.m
+FROM (SELECT id, avg(id) + 10000000000000000::numeric AS m
+      FROM comp_left GROUP BY id) AS s
+ORDER BY s.m;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Sort
+   Sort Key: s.m
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Group Key: (AVG(id) + runtime value)
+               ->  Projection
+                     ->  Aggregate
+                           Group Key: id
+                           Aggregates: AVG(id)
+                           ->  Table Scan on comp_left
+                                 Access Method: iceberg
+(12 rows)
+
+SELECT DISTINCT s.m
+FROM (SELECT id, avg(id) + 10000000000000000::numeric AS m
+      FROM comp_left GROUP BY id) AS s
+ORDER BY s.m;
+         m         
+-------------------
+ 10000000000000000
+ 10000000000000002
+ 10000000000000004
+ 10000000000000006
+(4 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT s.m, count(*) AS n
+FROM (SELECT id, avg(id) + 10000000000000000::numeric AS m
+      FROM comp_left GROUP BY id) AS s
+GROUP BY s.m
+ORDER BY s.m;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Sort
+   Sort Key: s.m
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Aggregate
+               Group Key: (AVG(id) + runtime value)
+               Aggregates: COUNT(*)
+               ->  Projection
+                     ->  Aggregate
+                           Group Key: id
+                           Aggregates: AVG(id)
+                           ->  Table Scan on comp_left
+                                 Access Method: iceberg
+(13 rows)
+
+SELECT s.m, count(*) AS n
+FROM (SELECT id, avg(id) + 10000000000000000::numeric AS m
+      FROM comp_left GROUP BY id) AS s
+GROUP BY s.m
+ORDER BY s.m;
+         m         | n 
+-------------------+---
+ 10000000000000000 | 1
+ 10000000000000002 | 1
+ 10000000000000004 | 3
+ 10000000000000006 | 1
+(4 rows)
+
+-- A Float64 inequality in JOIN ON and a Float64 equality in the output list
+-- form no equivalence class: the join offloads.
+EXPLAIN (COSTS OFF)
+SELECT a.id, a.p, a.p = s.m AS matched
+FROM comp_close AS a
+JOIN (SELECT avg(id) AS m FROM comp_left) AS s ON a.p <= s.m
+WHERE a.p = 3.5
+ORDER BY a.p, a.id;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: a.id ASC NULLS LAST
+         ->  Projection
+               ->  Nested Loop
+                     Join Type: Inner
+                     Join Filter: (a.p <= AVG(comp_left.id))
+                     ->  Table Scan on comp_close a
+                           Access Method: iceberg
+                           Filter: (p = 3.5)
+                           Pushed Filter: (p = 3.5)
+                     ->  Aggregate
+                           Aggregates: AVG(comp_left.id)
+                           ->  Table Scan on comp_left
+                                 Access Method: iceberg
+(16 rows)
+
+SELECT a.id, a.p, a.p = s.m AS matched
+FROM comp_close AS a
+JOIN (SELECT avg(id) AS m FROM comp_left) AS s ON a.p <= s.m
+WHERE a.p = 3.5
+ORDER BY a.p, a.id;
+ id |         p          | matched 
+----+--------------------+---------
+  1 | 3.5000000000000000 | t
+(1 row)
+
+-- Equivalence-class guards (negative boundary): a top-level WHERE, JOIN ON,
+-- or nested HAVING equality over a divergent expression declines offload so
+-- PostgreSQL's derived clauses and sort-key elimination stay sound.
+-- Decimal division in JOIN ON.
+EXPLAIN (COSTS OFF)
+SELECT l.id, c.q, l.measure::numeric / 3 AS quotient
+FROM comp_left AS l
+JOIN comp_ratio AS c ON l.measure::numeric / 3 = c.q
+ORDER BY quotient, l.id;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Sort
+   Sort Key: c.q, l.id
+   ->  Hash Join
+         Hash Cond: (((l.measure)::numeric / '3'::numeric) = c.q)
+         ->  Seq Scan on comp_left l
+         ->  Hash
+               ->  Seq Scan on comp_ratio c
+(7 rows)
+
+SELECT l.id, c.q, l.measure::numeric / 3 AS quotient
+FROM comp_left AS l
+JOIN comp_ratio AS c ON l.measure::numeric / 3 = c.q
+ORDER BY quotient, l.id;
+ id |    q    |      quotient       
+----+---------+---------------------
+  6 | 20.0000 | 20.0000000000000000
+(1 row)
+
+-- Compound EC member over decimal division in WHERE (pathkey_is_redundant).
+EXPLAIN (COSTS OFF)
+SELECT l.id,
+       CASE WHEN l.measure::numeric / 3 = 3.3333 THEN 1
+            WHEN l.id = 1 THEN 999 ELSE 1 END AS k
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+WHERE CASE WHEN l.measure::numeric / 3 = 3.3333 THEN 1
+           WHEN l.id = 1 THEN 999 ELSE 1 END = 1
+ORDER BY k, l.id;
+                                                          QUERY PLAN                                                           
+-------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: l.id
+   ->  Nested Loop
+         Join Filter: (l.key = r.key)
+         ->  Seq Scan on comp_left l
+               Filter: (CASE WHEN (((measure)::numeric / '3'::numeric) = 3.3333) THEN 1 WHEN (id = 1) THEN 999 ELSE 1 END = 1)
+         ->  Seq Scan on comp_right r
+(7 rows)
+
+SELECT l.id,
+       CASE WHEN l.measure::numeric / 3 = 3.3333 THEN 1
+            WHEN l.id = 1 THEN 999 ELSE 1 END AS k
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+WHERE CASE WHEN l.measure::numeric / 3 = 3.3333 THEN 1
+           WHEN l.id = 1 THEN 999 ELSE 1 END = 1
+ORDER BY k, l.id;
+ id | k 
+----+---
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+(4 rows)
+
+-- Compound EC member over extract(year from date) with a BC date (0 vs -1)
+-- and volatile target forcing PostgreSQL projection.
+CREATE TABLE comp_era (
+    id integer,
+    d date
+) USING iceberg;
+INSERT INTO comp_era VALUES
+    (1, DATE '0001-01-01'),
+    (2, DATE '0001-01-01 BC');
+EXPLAIN (COSTS OFF)
+SELECT a.id,
+       CASE WHEN extract(year FROM a.d) < 0 THEN 1 ELSE 2 END AS k,
+       random() >= 0 AS sampled
+FROM comp_era AS a
+JOIN comp_era AS b ON a.id = b.id
+WHERE CASE WHEN extract(year FROM a.d) < 0 THEN 1 ELSE 2 END = 2
+ORDER BY k, a.id;
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Merge Join
+   Merge Cond: (a.id = b.id)
+   ->  Sort
+         Sort Key: a.id
+         ->  Seq Scan on comp_era a
+               Filter: (CASE WHEN (EXTRACT(year FROM d) < '0'::numeric) THEN 1 ELSE 2 END = 2)
+   ->  Sort
+         Sort Key: b.id
+         ->  Seq Scan on comp_era b
+(9 rows)
+
+SELECT a.id,
+       CASE WHEN extract(year FROM a.d) < 0 THEN 1 ELSE 2 END AS k,
+       random() >= 0 AS sampled
+FROM comp_era AS a
+JOIN comp_era AS b ON a.id = b.id
+WHERE CASE WHEN extract(year FROM a.d) < 0 THEN 1 ELSE 2 END = 2
+ORDER BY k, a.id;
+ id | k | sampled 
+----+---+---------
+  1 | 2 | t
+(1 row)
+
+DROP TABLE comp_era;
+-- Float64 NUMERIC join equality (2/6 rounds to c.p in float8, unequal in PG).
+EXPLAIN (COSTS OFF)
+SELECT c.id, c.p
+FROM (SELECT avg((id % 3 = 0)::integer) AS mean FROM comp_left) AS s
+JOIN comp_ratio AS c ON s.mean = c.p
+ORDER BY c.p, c.id;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: c.p, c.id
+   ->  Nested Loop
+         Join Filter: ((avg((((id % 3) = 0))::integer)) = c.p)
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               PostgreSQL Expression Fallbacks: 1
+               ->  Aggregate
+                     Aggregates: AVG(PostgreSQL expression)
+                     ->  Table Scan on comp_left
+                           Access Method: iceberg
+         ->  Seq Scan on comp_ratio c
+(12 rows)
+
+SELECT c.id, c.p
+FROM (SELECT avg((id % 3 = 0)::integer) AS mean FROM comp_left) AS s
+JOIN comp_ratio AS c ON s.mean = c.p
+ORDER BY c.p, c.id;
+ id | p 
+----+---
+(0 rows)
+
+-- Multi-way EC substitution: PostgreSQL joins b on s.m = b.p instead of the
+-- written exact a.p + 0 = b.p.
+SET join_collapse_limit = 1;
+EXPLAIN (COSTS OFF)
+SELECT a.id AS aid, b.id AS bid, a.p + 0::numeric = b.p AS exact_match
+FROM (SELECT avg(id) AS m FROM comp_left) AS s
+JOIN comp_close AS a ON s.m = a.p + 0::numeric
+JOIN comp_close AS b ON a.p + 0::numeric = b.p;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Nested Loop
+   Join Filter: ((avg(id)) = b.p)
+   ->  Nested Loop
+         Join Filter: ((avg(id)) = (a.p + '0'::numeric))
+         ->  Custom Scan (LagoDB Query Offload)
+               Engine: DataFusion
+               ->  Aggregate
+                     Aggregates: AVG(id)
+                     ->  Table Scan on comp_left
+                           Access Method: iceberg
+         ->  Seq Scan on comp_close a
+   ->  Seq Scan on comp_close b
+(12 rows)
+
+SELECT a.id AS aid, b.id AS bid, a.p + 0::numeric = b.p AS exact_match
+FROM (SELECT avg(id) AS m FROM comp_left) AS s
+JOIN comp_close AS a ON s.m = a.p + 0::numeric
+JOIN comp_close AS b ON a.p + 0::numeric = b.p;
+ aid | bid | exact_match 
+-----+-----+-------------
+   1 |   1 | t
+(1 row)
+
+RESET join_collapse_limit;
+-- EC constant pushed into a subquery's HAVING (avg(id) = 3.5000000000000001).
+EXPLAIN (COSTS OFF)
+SELECT a.id, a.p
+FROM comp_close AS a
+JOIN (SELECT avg(id) AS m FROM comp_left) AS s ON a.p = s.m
+WHERE s.m = 3.5000000000000001
+ORDER BY a.id;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Sort
+   Sort Key: a.id
+   ->  Nested Loop
+         ->  Seq Scan on comp_close a
+               Filter: (p = 3.5000000000000001)
+         ->  Aggregate
+               Filter: (avg(comp_left.id) = 3.5000000000000001)
+               ->  Seq Scan on comp_left
+(8 rows)
+
+SELECT a.id, a.p
+FROM comp_close AS a
+JOIN (SELECT avg(id) AS m FROM comp_left) AS s ON a.p = s.m
+WHERE s.m = 3.5000000000000001
+ORDER BY a.id;
+ id | p 
+----+---
+(0 rows)
+
+-- Float64 NUMERIC arithmetic equality pushed into a subquery's HAVING.
+EXPLAIN (COSTS OFF)
+SELECT s.id, s.m + 10000000000000000::numeric AS k
+FROM (SELECT id, avg(id) AS m FROM comp_left GROUP BY id) AS s
+WHERE s.m + 10000000000000000::numeric = 10000000000000004::numeric
+ORDER BY k, s.id DESC;
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: s.id DESC
+   ->  Subquery Scan on s
+         ->  HashAggregate
+               Group Key: comp_left.id
+               Filter: ((avg(comp_left.id) + '10000000000000000'::numeric) = '10000000000000004'::numeric)
+               ->  Seq Scan on comp_left
+(7 rows)
+
+SELECT s.id, s.m + 10000000000000000::numeric AS k
+FROM (SELECT id, avg(id) AS m FROM comp_left GROUP BY id) AS s
+WHERE s.m + 10000000000000000::numeric = 10000000000000004::numeric
+ORDER BY k, s.id DESC;
+ id |                 k                  
+----+------------------------------------
+  4 | 10000000000000004.0000000000000000
+(1 row)
+
+-- Ancestor boolean EC folded by simplify_boolean_equality when pushed into
+-- the subquery.
+EXPLAIN (COSTS OFF)
+SELECT s.b, s.id, s.m >= 3.0000000000000001::numeric AS k
+FROM (SELECT id, TRUE AS b, avg(id) AS m FROM comp_left GROUP BY id) AS s
+WHERE s.b = (s.m >= 3.0000000000000001::numeric)
+ORDER BY s.b, k, s.id DESC;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Sort Key: s.b, s.id DESC
+   ->  Subquery Scan on s
+         ->  HashAggregate
+               Group Key: comp_left.id
+               Filter: (avg(comp_left.id) >= 3.0000000000000001)
+               ->  Seq Scan on comp_left
+(7 rows)
+
+SELECT s.b, s.id, s.m >= 3.0000000000000001::numeric AS k
+FROM (SELECT id, TRUE AS b, avg(id) AS m FROM comp_left GROUP BY id) AS s
+WHERE s.b = (s.m >= 3.0000000000000001::numeric)
+ORDER BY s.b, k, s.id DESC;
+ b | id | k 
+---+----+---
+ t |  6 | t
+ t |  5 | t
+ t |  4 | t
+(3 rows)
+
+-- ============================================================================
+-- OFFSET over volatile targets and resjunk projection boundaries.
+-- ============================================================================
+-- PostgreSQL's Limit reads each row OFFSET skips through the projection
+-- below it (ExecLimit), so a volatile target runs for skipped rows too: the
+-- LIMIT stays PostgreSQL's, and the returned row draws the second value.
+CREATE SEQUENCE comp_draw;
+EXPLAIN (COSTS OFF)
+SELECT l.key, max(r.measure) AS maximum, nextval('comp_draw') AS draw
+FROM comp_left AS l
+JOIN comp_right AS r USING (key)
+GROUP BY l.key
+ORDER BY l.key
+LIMIT 1 OFFSET 1;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Limit
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Sort
+               Sort Key: l.key ASC NULLS LAST
+               ->  Aggregate
+                     Group Key: l.key
+                     Aggregates: MAX(r.measure)
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: l.key = r.key
+                           ->  Table Scan on comp_left l
+                                 Access Method: iceberg
+                           ->  Table Scan on comp_right r
+                                 Access Method: iceberg
+(15 rows)
+
+SELECT l.key, max(r.measure) AS maximum, nextval('comp_draw') AS draw
+FROM comp_left AS l
+JOIN comp_right AS r USING (key)
+GROUP BY l.key
+ORDER BY l.key
+LIMIT 1 OFFSET 1;
+ key | maximum | draw 
+-----+---------+------
+   2 |     300 |    2
+(1 row)
+
+-- A SubPlan in the output runs in PostgreSQL's projection, and the
+-- volatility check does not look into its query. The SubPlan is costly, so
+-- PostgreSQL evaluates it after the sort (make_sort_input_target), for each
+-- row the Limit reads: the LIMIT stays PostgreSQL's as well, and the
+-- returned row draws the second value again.
+EXPLAIN (COSTS OFF)
+SELECT l.id, r.id AS right_id,
+       (SELECT nextval('comp_draw')
+        FROM generate_series(1, 100) AS g
+        WHERE g = l.id) AS draw
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY l.id, r.id
+LIMIT 1 OFFSET 1;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Limit
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Sort
+               Sort Key: l.id ASC NULLS LAST, r.id ASC NULLS LAST
+               ->  Projection
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: l.key = r.key
+                           ->  Table Scan on comp_left l
+                                 Access Method: iceberg
+                           ->  Table Scan on comp_right r
+                                 Access Method: iceberg
+         SubPlan 1
+           ->  Function Scan on generate_series g
+                 Filter: (g = l.id)
+(16 rows)
+
+SELECT l.id, r.id AS right_id,
+       (SELECT nextval('comp_draw')
+        FROM generate_series(1, 100) AS g
+        WHERE g = l.id) AS draw
+FROM comp_left AS l
+JOIN comp_right AS r ON l.key = r.key
+ORDER BY l.id, r.id
+LIMIT 1 OFFSET 1;
+ id | right_id | draw 
+----+----------+------
+  2 |      102 |    4
+(1 row)
+
+DROP SEQUENCE comp_draw;
 -- ORDER BY needs measure as a resjunk input while the final output contains
 -- only id. Since Sort cannot perform that target-list change, PostgreSQL
 -- creates a real (dummypp=false) ProjectionPath above it. Query offload may

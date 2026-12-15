@@ -50,14 +50,16 @@ impl PathRankingCost {
     }
 }
 
-/// Fields describing an unordered query-offload `CustomPath` to add to a
-/// PostgreSQL relation.
+/// Fields describing a query-offload `CustomPath` to add to a PostgreSQL
+/// relation.
 pub(super) struct QueryPathSpec {
     pub(super) target: *mut pg_sys::PathTarget,
     pub(super) private: *mut pg_sys::List,
     pub(super) cost: PlanCost,
     pub(super) rows: f64,
     pub(super) parameter_info: *mut pg_sys::ParamPathInfo,
+    /// The sort pathkeys the engine's rows satisfy; NIL when unordered.
+    pub(super) pathkeys: *mut pg_sys::List,
 }
 
 /// A PostgreSQL path viewed through at most one dummy projection that
@@ -65,6 +67,11 @@ pub(super) struct QueryPathSpec {
 /// `create_projection_path` strips any child `ProjectionPath` and asserts no
 /// two `ProjectionPath`s stack across PG 15–18, so a single check suffices.
 /// Semantic wrappers such as Sort, Limit and SubqueryScan are never skipped.
+///
+/// A dummy projection still evaluates its target, now in the CustomScan's
+/// own projection: it proves no Result node is needed, not that an operator
+/// above it may move below it. Absorbing such an operator must keep the
+/// projection's evaluations, as `UpperPlanCandidate` does for OFFSET.
 #[derive(Clone, Copy)]
 pub(super) struct TransparentPath {
     path: *mut pg_sys::Path,
@@ -82,11 +89,6 @@ impl TransparentPath {
         Some(Self {
             path: unsafe { (*projection).subpath },
         })
-    }
-
-    pub(super) unsafe fn sort(self) -> Option<*mut pg_sys::SortPath> {
-        (unsafe { (*self.path).type_ } == pg_sys::NodeTag::T_SortPath)
-            .then_some(self.path.cast())
     }
 
     pub(super) unsafe fn limit(self) -> Option<*mut pg_sys::LimitPath> {
@@ -144,8 +146,8 @@ impl RelPathList {
         None
     }
 
-    /// Add a new unordered query-offload `CustomPath` through PostgreSQL's
-    /// normal `add_path` dominance tournament.
+    /// Add a new query-offload `CustomPath` through PostgreSQL's normal
+    /// `add_path` dominance tournament.
     pub(super) unsafe fn add(self, spec: QueryPathSpec) {
         let custom_path = unsafe {
             Self::alloc(
@@ -155,16 +157,16 @@ impl RelPathList {
                 PathRankingCost::new(spec.cost),
                 spec.rows,
                 spec.parameter_info,
-                ptr::null_mut(),
+                spec.pathkeys,
             )
         };
         unsafe { pg_sys::add_path(self.rel, custom_path.cast()) };
     }
 
-    /// Add a new unordered query-offload `CustomPath`, replacing the existing
-    /// path at `old_index` only when the new path is no worse on every
-    /// PostgreSQL dominance axis (`disabled_nodes`, total cost, startup cost,
-    /// rows, pathkeys, parameterization and parallel safety).
+    /// Add a new query-offload `CustomPath` (ordered or unordered), replacing
+    /// the existing unordered path at `old_index` only when the new path is no
+    /// worse on every PostgreSQL dominance axis (`disabled_nodes`, total cost,
+    /// startup cost, rows, pathkeys, parameterization and parallel safety).
     ///
     /// On PostgreSQL 16+, `cost_subqueryscan` charges zero overhead for a
     /// trivial `SubqueryScan`, so an inner query-offload `CustomPath` ties an
@@ -187,7 +189,7 @@ impl RelPathList {
                 PathRankingCost::new(spec.cost),
                 spec.rows,
                 spec.parameter_info,
-                ptr::null_mut(),
+                spec.pathkeys,
             )
         };
         let new_path = custom_path.cast::<pg_sys::Path>();
@@ -284,11 +286,13 @@ impl RelPathList {
             ranking_cost.apply(path);
             path.pathkeys = pathkeys;
 
-            // The encoded query fixes both its tuple layout and the corresponding
-            // PostgreSQL scan expressions.  PostgreSQL must therefore place a
-            // ProjectionPath above this path when it needs a different target,
-            // rather than mutating the CustomPath target in place.
-            (*custom_path).flags = 0;
+            // The scan tuple carries the encoded tuple-layout slots
+            // (`custom_scan_tlist`) and the executor projects any target list
+            // over them (`ExecScan`), so PostgreSQL may give the CustomScan
+            // another target instead of a Result node. PlanCustomPath then
+            // receives a NIL target list and PostgreSQL assigns the projection
+            // afterwards (create_projection_plan).
+            (*custom_path).flags = pg_sys::CUSTOMPATH_SUPPORT_PROJECTION;
             (*custom_path).custom_paths = ptr::null_mut();
             #[cfg(any(feature = "pg17", feature = "pg18"))]
             {

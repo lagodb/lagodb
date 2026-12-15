@@ -274,10 +274,10 @@ FROM (
 ORDER BY item_id, stock_date;
                                                                                                                                QUERY PLAN                                                                                                                                
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: w.item_id, w.stock_date
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: item_id ASC NULLS LAST, stock_date ASC NULLS LAST
          ->  Projection
                ->  WindowAgg
                      Window: SUM(quantity) OVER (PARTITION BY item_id ORDER BY stock_date ASC NULLS LAST ROWS UNBOUNDED PRECEDING), COUNT(*) OVER (PARTITION BY item_id), MAX(quantity) OVER (PARTITION BY item_id), dense_rank() OVER (ORDER BY item_id ASC NULLS LAST)

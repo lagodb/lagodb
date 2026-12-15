@@ -5,6 +5,11 @@
 -- keyless joins with NUMERIC rounding and ASCII upper/lower under C collation,
 -- and DISTINCT composed with grouping for managed Iceberg query offload.
 --
+-- PostgreSQL 18 wraps pulled-up Vars under GROUPING SETS in PlaceHolderVars
+-- (REPLACE_WRAP_ALL), keeping Left Semi in the region_sale IN subquery and
+-- choosing Sort -> MixedAggregate for the C-collated ROLLUP decline; _1.out is
+-- the PostgreSQL 15-17 output (Inner join and GroupAggregate -> Sort).
+--
 -- Scope vs. sibling regression suites:
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, derived grouped
 --     subqueries, and DISTINCT-over-grouping on managed Iceberg tables.
@@ -296,8 +301,8 @@ ORDER BY d.warehouse;
 -- ============================================================================
 
 CREATE TABLE region_sale (
-    state character(2),
-    county varchar(16),
+    state character(2) COLLATE "C",
+    county varchar(16) COLLATE "C",
     profit numeric(7, 2)
 ) USING iceberg;
 

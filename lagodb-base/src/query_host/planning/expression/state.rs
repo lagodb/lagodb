@@ -1,7 +1,8 @@
 //! Transactional expression-planning state, runtime bindings and expression
 //! scopes.
 
-use std::mem;
+use std::ffi::c_void;
+use std::{mem, ptr};
 
 use lagodb_core::expr::{
     ColumnRef, ExprType, RuntimeValueExpr, RuntimeValueId, RuntimeValueSource,
@@ -9,7 +10,7 @@ use lagodb_core::expr::{
 };
 use lagodb_core::query_contract::{OutputId, ScanId};
 use lagodb_query::plan::{BpcharWidth, ExecutionExpr, FixedDecimalType};
-use pgrx::pg_sys;
+use pgrx::{pg_guard, pg_sys};
 
 use super::{
     ColumnRegistration, PlanCheckpoint, PredicateDomain, QueryExpressionPlanner,
@@ -259,11 +260,13 @@ impl QueryExpressionPlanner {
         let checkpoint = PlanCheckpoint {
             runtime_count: self.runtime_specs.len(),
             column_registration_count: self.column_registrations.len(),
+            divergent_count: self.divergent.len(),
         };
         let result = operation(self);
         if result.is_err() {
             self.runtime_exprs.truncate(checkpoint.runtime_count);
             self.runtime_specs.truncate(checkpoint.runtime_count);
+            self.divergent.truncate(checkpoint.divergent_count);
             while self.column_registrations.len()
                 > checkpoint.column_registration_count
             {
@@ -334,6 +337,78 @@ impl QueryExpressionPlanner {
             .collect()
     }
 
+    /// Record that `expression`, of `root`'s scope, was lowered with the
+    /// engine's own semantics where they may differ from PostgreSQL's: a
+    /// fixed-decimal quotient, Float64 NUMERIC arithmetic, a NUMERIC operand
+    /// the engine compares in Float64
+    /// ([`NumericRepr::Float64`](lagodb_query::plan::NumericRepr::Float64)
+    /// or a runtime value read as one), `extract(year from date)` (astronomical
+    /// BC numbering and NULL above year 262142), or a float comparison or `IN`
+    /// list with the engine's own NaN order. A value computed from it may
+    /// differ from the one PostgreSQL computes.
+    pub(super) fn record_divergence(
+        &mut self,
+        root: *mut pg_sys::PlannerInfo,
+        expression: *mut pg_sys::Expr,
+    ) {
+        self.divergent.push(DivergentLowering { root, expression });
+    }
+
+    /// The position the next divergence recorded takes, for
+    /// [`Self::attribute_divergence`].
+    pub(super) fn divergence_mark(&self) -> usize {
+        self.divergent.len()
+    }
+
+    /// Attribute the divergences recorded since `mark` to `expression`, of
+    /// `root`'s scope, which contains them. A simple `CASE` binds its test
+    /// value to the `CaseTestExpr` placeholders of its `WHEN` conditions, and
+    /// `equal()` tells a placeholder only by its type, not by its `CASE`: a
+    /// record of an expression reading one would match another `CASE`'s.
+    pub(super) fn attribute_divergence(
+        &mut self,
+        mark: usize,
+        root: *mut pg_sys::PlannerInfo,
+        expression: *mut pg_sys::Expr,
+    ) {
+        if self.divergent.len() > mark {
+            self.divergent.truncate(mark);
+            self.record_divergence(root, expression);
+        }
+    }
+
+    /// Whether the engine evaluates any expression with semantics that may
+    /// differ from PostgreSQL's.
+    pub(in crate::query_host::planning) fn has_divergence(&self) -> bool {
+        !self.divergent.is_empty()
+    }
+
+    /// Whether `expression`, of `root`'s scope, contains an expression the
+    /// engine lowered with semantics that may differ from PostgreSQL's.
+    ///
+    /// # Safety
+    ///
+    /// `expression` must be a live planner-owned expression tree.
+    pub(in crate::query_host::planning) unsafe fn lowers_divergently(
+        &self,
+        root: *mut pg_sys::PlannerInfo,
+        expression: *mut pg_sys::Expr,
+    ) -> bool {
+        let mut context = DivergenceSearch {
+            divergent: &self.divergent,
+            root,
+        };
+        unsafe {
+            divergence_walker(expression.cast(), ptr::from_mut(&mut context).cast())
+        }
+    }
+
+    /// The number of runtime values planned so far, each identified by its
+    /// position.
+    pub(in crate::query_host::planning) fn runtime_value_count(&self) -> usize {
+        self.runtime_specs.len()
+    }
+
     pub(in crate::query_host::planning) fn take_runtime_layout(
         &mut self,
     ) -> Box<[RuntimeValueSpec]> {
@@ -377,4 +452,41 @@ impl QueryExpressionPlanner {
             _ => value_type,
         }
     }
+}
+
+/// One expression lowered with the engine's own semantics.
+pub(super) struct DivergentLowering {
+    root: *mut pg_sys::PlannerInfo,
+    expression: *mut pg_sys::Expr,
+}
+
+struct DivergenceSearch<'a> {
+    divergent: &'a [DivergentLowering],
+    root: *mut pg_sys::PlannerInfo,
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn divergence_walker(
+    node: *mut pg_sys::Node,
+    context: *mut c_void,
+) -> bool {
+    // PostgreSQL calls expression walkers with null for absent expressions.
+    if node.is_null() {
+        return false;
+    }
+    // SAFETY: the synchronous walk `lowers_divergently` started lends its
+    // search.
+    let search = unsafe { &*context.cast::<DivergenceSearch<'_>>() };
+    if search.divergent.iter().any(|lowering| {
+        lowering.root == search.root
+            && unsafe {
+                pg_sys::equal(
+                    lowering.expression.cast::<c_void>(),
+                    node.cast::<c_void>(),
+                )
+            }
+    }) {
+        return true;
+    }
+    unsafe { pg_sys::expression_tree_walker(node, Some(divergence_walker), context) }
 }

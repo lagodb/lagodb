@@ -6,6 +6,7 @@ mod coefficient;
 mod comparison;
 mod decimal128;
 mod decimal256;
+mod float;
 mod layout;
 mod scaled;
 
@@ -14,6 +15,7 @@ use pgrx::pg_sys;
 pub use comparison::Decimal128ComparisonValue;
 pub use decimal128::{Decimal128NumericCodec, Decimal128NumericDecoder};
 pub use decimal256::Decimal256NumericCodec;
+pub use float::numeric_from_float;
 pub use scaled::{
     NumericCoefficientWidth, NumericRounding, NumericScaledDomain, NumericScaledValue,
 };

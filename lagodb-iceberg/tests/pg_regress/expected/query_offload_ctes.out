@@ -239,35 +239,34 @@ SELECT p.item_id, p.stock_value, s.quantity
 FROM priced AS p
 JOIN stocked AS s ON s.item_id = p.item_id
 ORDER BY 1;
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Sort
-   Sort Key: s_1.item_id
-   ->  Result
-         ->  Custom Scan (LagoDB Query Offload)
-               Engine: DataFusion
-               ->  Projection
-                     ->  Materialize CTEs
-                           ->  CTE
-                                 CTE Name: cte1
-                                 ->  Aggregate
-                                       Group Key: inventory.item_id
-                                       Aggregates: SUM(inventory.quantity)
-                                       ->  Table Scan on inventory
-                                             Access Method: iceberg
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: inventory.item_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: inventory.item_id
+                                 Aggregates: SUM(inventory.quantity)
+                                 ->  Table Scan on inventory
+                                       Access Method: iceberg
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: i.item_id = inventory.item_id
                            ->  Hash Join
                                  Join Type: Inner
-                                 Hash Cond: i.item_id = inventory.item_id
-                                 ->  Hash Join
-                                       Join Type: Inner
-                                       Hash Cond: inventory.item_id = i.item_id
-                                       ->  CTE Scan
-                                             CTE Name: cte1
-                                       ->  Table Scan on item i
-                                             Access Method: iceberg
+                                 Hash Cond: inventory.item_id = i.item_id
                                  ->  CTE Scan
                                        CTE Name: cte1
-(26 rows)
+                                 ->  Table Scan on item i
+                                       Access Method: iceberg
+                           ->  CTE Scan
+                                 CTE Name: cte1
+(25 rows)
 
 WITH stocked AS MATERIALIZED (
     SELECT item_id, sum(quantity) AS quantity
@@ -441,40 +440,39 @@ WHERE t.total > (SELECT avg(t2.total) * 1.2
                  FROM customer_total AS t2
                  WHERE t2.channel = t.channel)
 ORDER BY 1;
-                                                        QUERY PLAN                                                         
----------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: t.customer_id
-   ->  Result
-         ->  Custom Scan (LagoDB Query Offload)
-               Engine: DataFusion
-               ->  Projection
-                     ->  Materialize CTEs
-                           ->  CTE
-                                 CTE Name: cte1
-                                 ->  Aggregate
-                                       Group Key: sale.customer_id, sale.channel
-                                       Aggregates: SUM(sale.amount)
-                                       ->  Table Scan on sale
-                                             Access Method: iceberg
-                           ->  Hash Join
-                                 Join Type: Inner
-                                 Hash Cond: sale.customer_id = c.customer_id
-                                 ->  Filter
-                                       Filter: (SUM(sale.amount) > (AVG(SUM(sale.amount)) * runtime value::decimal(2, 1)))
-                                       ->  Hash Join
-                                             Join Type: Left
-                                             Hash Cond: sale.channel = sale.channel
+                                                     QUERY PLAN                                                      
+---------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: sale.customer_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: sale.customer_id, sale.channel
+                                 Aggregates: SUM(sale.amount)
+                                 ->  Table Scan on sale
+                                       Access Method: iceberg
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: sale.customer_id = c.customer_id
+                           ->  Filter
+                                 Filter: (SUM(sale.amount) > (AVG(SUM(sale.amount)) * runtime value::decimal(2, 1)))
+                                 ->  Hash Join
+                                       Join Type: Left
+                                       Hash Cond: sale.channel = sale.channel
+                                       ->  CTE Scan
+                                             CTE Name: cte1
+                                       ->  Aggregate
+                                             Group Key: sale.channel
+                                             Aggregates: AVG(SUM(sale.amount))
                                              ->  CTE Scan
                                                    CTE Name: cte1
-                                             ->  Aggregate
-                                                   Group Key: sale.channel
-                                                   Aggregates: AVG(SUM(sale.amount))
-                                                   ->  CTE Scan
-                                                         CTE Name: cte1
-                                 ->  Table Scan on customer c
-                                       Access Method: iceberg
-(31 rows)
+                           ->  Table Scan on customer c
+                                 Access Method: iceberg
+(30 rows)
 
 WITH customer_total AS (
     SELECT customer_id, channel, sum(amount) AS total
@@ -510,40 +508,39 @@ WHERE c.customer_id < (SELECT sum(t2.total) / 10
                        FROM customer_total AS t2
                        WHERE t2.customer_id = c.customer_id)
 ORDER BY 1, 3;
-                                                                QUERY PLAN                                                                
-------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: t.customer_id, t.total
-   ->  Result
-         ->  Custom Scan (LagoDB Query Offload)
-               Engine: DataFusion
-               ->  Projection
-                     ->  Materialize CTEs
-                           ->  CTE
+                                                             QUERY PLAN                                                             
+------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: sale.customer_id ASC NULLS LAST, SUM(sale.amount) ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: sale.customer_id, sale.channel
+                                 Aggregates: SUM(sale.amount)
+                                 ->  Table Scan on sale
+                                       Access Method: iceberg
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: sale.customer_id = c.customer_id
+                           ->  CTE Scan
                                  CTE Name: cte1
-                                 ->  Aggregate
-                                       Group Key: sale.customer_id, sale.channel
-                                       Aggregates: SUM(sale.amount)
-                                       ->  Table Scan on sale
+                           ->  Filter
+                                 Filter: ((c.customer_id)::decimal(10, 0) < (SUM(SUM(sale.amount)) / runtime value::decimal(2, 0)))
+                                 ->  Hash Join
+                                       Join Type: Left
+                                       Hash Cond: c.customer_id = sale.customer_id
+                                       ->  Table Scan on customer c
                                              Access Method: iceberg
-                           ->  Hash Join
-                                 Join Type: Inner
-                                 Hash Cond: sale.customer_id = c.customer_id
-                                 ->  CTE Scan
-                                       CTE Name: cte1
-                                 ->  Filter
-                                       Filter: ((c.customer_id)::decimal(10, 0) < (SUM(SUM(sale.amount)) / runtime value::decimal(2, 0)))
-                                       ->  Hash Join
-                                             Join Type: Left
-                                             Hash Cond: c.customer_id = sale.customer_id
-                                             ->  Table Scan on customer c
-                                                   Access Method: iceberg
-                                             ->  Aggregate
-                                                   Group Key: sale.customer_id
-                                                   Aggregates: SUM(SUM(sale.amount))
-                                                   ->  CTE Scan
-                                                         CTE Name: cte1
-(31 rows)
+                                       ->  Aggregate
+                                             Group Key: sale.customer_id
+                                             Aggregates: SUM(SUM(sale.amount))
+                                             ->  CTE Scan
+                                                   CTE Name: cte1
+(30 rows)
 
 WITH customer_total AS (
     SELECT customer_id, channel, sum(amount) AS total
@@ -1160,11 +1157,12 @@ $$);
    InitPlan 1
      ->  Custom Scan (LagoDB Query Offload)
            Engine: DataFusion
-           ->  Aggregate
-                 Aggregates: MAX(amount)
-                 ->  Table Scan on sale
-                       Access Method: iceberg
-(30 rows)
+           ->  Projection
+                 ->  Aggregate
+                       Aggregates: MAX(amount)
+                       ->  Table Scan on sale
+                             Access Method: iceberg
+(31 rows)
 
 WITH best AS MATERIALIZED (
     SELECT customer_id
@@ -1223,11 +1221,12 @@ $$);
    InitPlan 2
      ->  Custom Scan (LagoDB Query Offload)
            Engine: DataFusion
-           ->  Aggregate
-                 Aggregates: MAX(item_id)
-                 ->  Table Scan on item
-                       Access Method: iceberg
-(30 rows)
+           ->  Projection
+                 ->  Aggregate
+                       Aggregates: MAX(item_id)
+                       ->  Table Scan on item
+                             Access Method: iceberg
+(31 rows)
 
 SELECT r.customer_id, r.total, c.region
 FROM (SELECT s.customer_id, sum(s.amount) AS total

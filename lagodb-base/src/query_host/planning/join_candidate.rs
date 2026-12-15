@@ -8,6 +8,7 @@ use pgrx::pg_sys;
 use super::candidate::SingleRelationCandidate;
 use super::path_installation::QueryPathInstallation;
 use super::planner_info::PlannerInfoExt;
+use super::query_ordering::QueryOrdering;
 use super::query_shape::QueryShape;
 use super::relation_plan::RelationPlanBuilder;
 use super::relation_tree::RelationTreePlanner;
@@ -19,7 +20,6 @@ pub(super) struct JoinCandidate {
     join_rel: *mut pg_sys::RelOptInfo,
     outer_rel: *mut pg_sys::RelOptInfo,
     inner_rel: *mut pg_sys::RelOptInfo,
-    path_target: *mut pg_sys::PathTarget,
     join_type: JoinType,
     restrict_list: *mut pg_sys::List,
     parameter_info: *mut pg_sys::ParamPathInfo,
@@ -137,7 +137,6 @@ impl JoinCandidate {
             join_rel,
             outer_rel,
             inner_rel,
-            path_target: unsafe { (*join_rel).reltarget },
             join_type,
             restrict_list,
             parameter_info,
@@ -159,19 +158,17 @@ impl JoinCandidate {
         }) else {
             return Ok(());
         };
+        let ordering =
+            unsafe { QueryOrdering::for_final_relation(self.root, self.join_rel) };
         let builder =
-            RelationPlanBuilder::new(self.root, self.path_target, relation_tree);
+            RelationPlanBuilder::new(self.root, self.join_rel, relation_tree)
+                .with_ordering(ordering);
         let Some(planned) = (unsafe { builder.build() }) else {
             return Ok(());
         };
-        QueryPathInstallation::new(
-            self.join_rel,
-            self.path_target,
-            planned,
-            self.rows,
-        )
-        .with_parameter_info(self.parameter_info)
-        .install()
+        QueryPathInstallation::new(self.join_rel, planned, self.rows)
+            .with_parameter_info(self.parameter_info)
+            .install()
     }
 
     unsafe fn covers_complete_query(

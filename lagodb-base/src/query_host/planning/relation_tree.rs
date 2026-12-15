@@ -1,5 +1,6 @@
 //! Shared PostgreSQL relation-tree extraction for query offload.
 
+mod class_admission;
 mod consumed_plans;
 mod costing;
 mod cte;
@@ -14,6 +15,7 @@ mod subplan;
 mod subquery;
 mod upper;
 
+use std::cell::OnceCell;
 use std::ptr;
 
 use lagodb_core::expr::planning::PlanRelationResolver;
@@ -57,6 +59,10 @@ struct PlannerRelationScope {
     /// The correlation of a correlated subquery scope read without it. Its
     /// relations' restrictions and join rows then differ from PostgreSQL's.
     correlation: Option<ScopeCorrelation>,
+    /// Whether this level may receive a member of an ancestor's class as a
+    /// clause that is no equality, found when first needed
+    /// (`RelationTreePlanner::receives_folded_equalities`).
+    receives_folded_equalities: OnceCell<bool>,
 }
 
 /// Origin needed for planner-scope-local equivalence-class inspection.
@@ -246,6 +252,9 @@ impl RelationTreePlanner {
         scan_start: usize,
         mappings: &mut Vec<(pg_sys::Index, ScanId)>,
     ) -> Option<PlannerRelationScope> {
+        if unsafe { Self::plans_with_float_nan(root) } {
+            return None;
+        }
         let planner = unsafe { &*root };
         let mut relations_by_rti = vec![None; planner.simple_rel_array_size as usize];
         let mut next_scan = scan_start;
@@ -330,6 +339,7 @@ impl RelationTreePlanner {
             root,
             relations_by_rti: relations_by_rti.into_boxed_slice(),
             correlation: None,
+            receives_folded_equalities: OnceCell::new(),
         })
     }
 

@@ -23,18 +23,12 @@ use arrow_schema::DataType;
 use lagodb_core::datum::{
     ArrayDatumBuffer, ArrayDatumLayout, BoundColumnDatumCodec, ColumnDatumTarget,
     CompositeDatumCodec, Decimal128NumericDecoder, Decimal256NumericCodec, PgTextIo,
-    PgType,
+    PgType, numeric_from_float,
 };
 use pgrx::pg_sys;
 
 use super::binding::{ReadBinding, ReadNodeKind, ScalarReadKind};
 
-unsafe extern "C-unwind" {
-    // DirectFunctionCall needs the native C entry point; pg_sys exposes a
-    // guarded Rust wrapper.
-    #[link_name = "float8_numeric"]
-    fn pg_float8_numeric(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum;
-}
 use super::list::{NativeListRead, NativeListReader};
 use super::scalar::{
     ValidatedJsonInput, bytea_datum_from_slice, copy_prevalidated_json_text,
@@ -448,14 +442,12 @@ impl ArrayReader {
             Self::Decimal128(a, decoder) => {
                 present!(a, |v| unsafe { decoder.decode(v) })
             }
-            // PostgreSQL's float8 -> numeric cast, rounding to DBL_DIG digits.
-            Self::NumericFromFloat64(a) => present!(a, |v| unsafe {
-                pg_sys::DirectFunctionCall1Coll(
-                    Some(pg_float8_numeric),
-                    pg_sys::InvalidOid,
-                    pg_sys::Datum::from(v.to_bits()),
-                )
-            }),
+            // The engine's Float64 for a NUMERIC result, as the NUMERIC of its
+            // shortest round-trip text: distinct numbers the engine grouped
+            // apart stay distinct.
+            Self::NumericFromFloat64(a) => {
+                present!(a, |v| unsafe { numeric_from_float(v, false) })
+            }
             Self::NumericFromInt32(a, decoder) => {
                 present!(a, |v| unsafe { decoder.decode(i128::from(v)) })
             }

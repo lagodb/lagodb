@@ -17,7 +17,9 @@ use arrow_schema::{DataType, TimeUnit};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::utils::merge_schema;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator};
+use datafusion::logical_expr::{
+    Distinct, Expr, ExprSchemable, LogicalPlan, Operator,
+};
 use lagodb_core::datum::Utf8ServerEncoding;
 
 use super::AdmissionDeclineReason;
@@ -39,9 +41,25 @@ impl RepresentationSemantics {
         &self,
         plan: &LogicalPlan,
     ) -> Result<(), AdmissionDeclineReason> {
-        let inputs = plan.inputs();
-        for input in &inputs {
-            self.check_plan(input)?;
+        let mut result = Ok(());
+        plan.apply_with_subqueries(|node| {
+            result = self.check_node(node);
+            Ok(if result.is_ok() {
+                TreeNodeRecursion::Continue
+            } else {
+                TreeNodeRecursion::Stop
+            })
+        })
+        .map_err(AdmissionDeclineReason::ExpressionType)?;
+        result
+    }
+
+    fn check_node(&self, plan: &LogicalPlan) -> Result<(), AdmissionDeclineReason> {
+        // `apply_with_subqueries` wraps embedded expression subqueries in a
+        // synthetic `LogicalPlan::Subquery` before descending into the inner
+        // plan, which carries the same schema and all real operators.
+        if matches!(plan, LogicalPlan::Subquery(_)) {
+            return Ok(());
         }
         // Every scan, intermediate and output schema of the fragment.
         if !self.strings
@@ -53,16 +71,58 @@ impl RepresentationSemantics {
         {
             return Err(AdmissionDeclineReason::NonUtf8String);
         }
+        let inputs = plan.inputs();
         let schema = merge_schema(&inputs);
-        // Query DISTINCT lowers to Aggregate grouping keys, and a
-        // NULL-sensitive anti join hashes its two keys. Check these at the
-        // relational boundary; a bare column expression performs no
-        // comparison. An ordinary join's keys are still `=` comparisons in
-        // its filter here: `extract_equijoin_predicate` moves them later.
+        // Relational operators that hash, deduplicate, join or sort keys
+        // directly (without a BinaryExpr comparison): Aggregate (including
+        // GROUPING SETS), Distinct (UNION/INTERSECT/EXCEPT), Join equijoin
+        // keys (INTERSECT/EXCEPT), query Sort and NULL-sensitive anti joins.
+        // Ordinary join keys are still `=` comparisons in `filter` here until
+        // DataFusion's optimizer extracts them later.
         match plan {
             LogicalPlan::Aggregate(aggregate) => {
-                for key in &aggregate.group_expr {
-                    Self::check_equality_key(key, &schema)?;
+                // `Aggregate::try_new` / `try_new_with_schema` place the
+                // flattened grouping fields (plus any integer `__grouping_id`
+                // for GROUPING SETS) ahead of `aggr_expr`, so this prefix
+                // covers both plain GROUP BY and GROUPING SETS without
+                // hashing or allocating.
+                let group_fields =
+                    aggregate.schema.fields().len() - aggregate.aggr_expr.len();
+                if aggregate.schema.fields()[..group_fields]
+                    .iter()
+                    .any(|field| Self::nanoseconds(field.data_type()))
+                {
+                    return Err(AdmissionDeclineReason::NanosecondComparison);
+                }
+            }
+            LogicalPlan::Distinct(distinct) => match distinct {
+                Distinct::All(input) => {
+                    if input
+                        .schema()
+                        .fields()
+                        .iter()
+                        .any(|field| Self::nanoseconds(field.data_type()))
+                    {
+                        return Err(AdmissionDeclineReason::NanosecondComparison);
+                    }
+                }
+                Distinct::On(distinct_on) => {
+                    for key in &distinct_on.on_expr {
+                        Self::check_compared_key(key, &schema)?;
+                    }
+                }
+            },
+            LogicalPlan::Join(join) => {
+                let left_schema = join.left.schema().as_ref();
+                let right_schema = join.right.schema().as_ref();
+                for (left, right) in &join.on {
+                    Self::check_compared_key(left, left_schema)?;
+                    Self::check_compared_key(right, right_schema)?;
+                }
+            }
+            LogicalPlan::Sort(sort) => {
+                for key in &sort.expr {
+                    Self::check_compared_key(&key.expr, &schema)?;
                 }
             }
             LogicalPlan::Extension(extension) => {
@@ -71,8 +131,8 @@ impl RepresentationSemantics {
                     .as_any()
                     .downcast_ref::<NullSensitiveAntiJoin>()
                 {
-                    Self::check_equality_key(anti.outer_key(), &schema)?;
-                    Self::check_equality_key(anti.subquery_key(), &schema)?;
+                    Self::check_compared_key(anti.outer_key(), &schema)?;
+                    Self::check_compared_key(anti.subquery_key(), &schema)?;
                 }
             }
             _ => {}
@@ -90,7 +150,10 @@ impl RepresentationSemantics {
         result
     }
 
-    fn check_equality_key(
+    /// A key the plan groups, hashes or sorts by. PG decoding floors
+    /// nanoseconds to microseconds, so distinct source values PostgreSQL
+    /// reads as one value would form separate groups or order peers.
+    fn check_compared_key(
         expression: &Expr,
         schema: &DFSchema,
     ) -> Result<(), AdmissionDeclineReason> {
@@ -132,6 +195,16 @@ impl RepresentationSemantics {
                 }
                 Expr::InList(list) => Self::nanoseconds(&list.expr.get_type(schema)?)
                     .then_some(AdmissionDeclineReason::NanosecondComparison),
+                Expr::WindowFunction(window) => {
+                    let ordered = window.params.order_by.iter().map(|order| &order.expr);
+                    for expression in window.params.partition_by.iter().chain(ordered) {
+                        if Self::nanoseconds(&expression.get_type(schema)?) {
+                            decline = Some(AdmissionDeclineReason::NanosecondComparison);
+                            return Ok(TreeNodeRecursion::Stop);
+                        }
+                    }
+                    None
+                }
                 Expr::AggregateFunction(aggregate) => {
                     let ordered = aggregate
                         .params

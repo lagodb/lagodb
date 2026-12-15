@@ -26,8 +26,9 @@ pub use ir::{
     PostgresEvalInput, PostgresExprVolatility, Precomputed, ProjectExpr, ProjectNode,
     QueryFragment, QueryNode, QueryPlanError, RelationValueRef, ScalarFunctionKind,
     ScalarFunctionNotation, ScalarSemantics, ScalarSubquery, ScanNode,
-    SetOperationKind, SetOperationNode, SortDirection, SortExpr, SortNode,
-    WindowCall, WindowFrame, WindowFunction, WindowNode, WindowOrderExpr,
+    SetOperationKind, SetOperationNode, SortComparison, SortDirection, SortExpr,
+    SortFamily, SortNode, SortOperator, WindowCall, WindowFrame, WindowFunction,
+    WindowNode, WindowOrderExpr,
 };
 pub use lagodb_core::query_contract::OutputId;
 pub use layout::{QueryTupleLayout, QueryTupleSlot};

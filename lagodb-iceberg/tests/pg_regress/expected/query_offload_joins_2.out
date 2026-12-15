@@ -440,22 +440,21 @@ SELECT l.id AS left_id, r.id AS right_id
 FROM join_left AS l
 RIGHT JOIN join_right AS r USING (key_i4)
 ORDER BY right_id, left_id NULLS LAST;
-                        QUERY PLAN                        
-----------------------------------------------------------
- Sort
-   Sort Key: r.id, l.id
-   ->  Result
-         ->  Custom Scan (LagoDB Query Offload)
-               Engine: DataFusion
-               ->  Projection
-                     ->  Hash Join
-                           Join Type: Left
-                           Hash Cond: r.key_i4 = l.key_i4
-                           ->  Table Scan on join_right r
-                                 Access Method: iceberg
-                           ->  Table Scan on join_left l
-                                 Access Method: iceberg
-(13 rows)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: r.id ASC NULLS LAST, l.id ASC NULLS LAST
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Left
+                     Hash Cond: r.key_i4 = l.key_i4
+                     ->  Table Scan on join_right r
+                           Access Method: iceberg
+                     ->  Table Scan on join_left l
+                           Access Method: iceberg
+(12 rows)
 
 SELECT l.id AS left_id, r.id AS right_id
 FROM join_left AS l
@@ -747,26 +746,25 @@ WHERE EXISTS (
 )
 ORDER BY l.id
 $$);
-                           explain_text                           
-------------------------------------------------------------------
+                        explain_text                        
+------------------------------------------------------------
  Sort
    Sort Key: l.id
    ->  Seq Scan on join_left l
          Filter: (SubPlan 1)
          SubPlan 1
-           ->  Result
-                 ->  Custom Scan (LagoDB Query Offload)
-                       Engine: DataFusion
-                       ->  Projection
-                             ->  Hash Join
-                                   Join Type: Inner
-                                   Hash Cond: r.key_i4 = a.key_i4
-                                   ->  Table Scan on join_right r
-                                         Access Method: iceberg
-                                         Filter: (key_i8 = $1)
-                                   ->  Table Scan on join_aux a
-                                         Access Method: iceberg
-(17 rows)
+           ->  Custom Scan (LagoDB Query Offload)
+                 Engine: DataFusion
+                 ->  Projection
+                       ->  Hash Join
+                             Join Type: Inner
+                             Hash Cond: r.key_i4 = a.key_i4
+                             ->  Table Scan on join_right r
+                                   Access Method: iceberg
+                                   Filter: (key_i8 = $1)
+                             ->  Table Scan on join_aux a
+                                   Access Method: iceberg
+(16 rows)
 
 SELECT l.id
 FROM join_left AS l
@@ -1135,8 +1133,8 @@ WHERE s.__lagodb_output_0 <= (
     WHERE r.key_i4 = s.key_i4 AND random() >= 0
 )
 ORDER BY s.id;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
  Sort
    Sort Key: s.id
    ->  Seq Scan on join_scalar s
@@ -1145,12 +1143,13 @@ ORDER BY s.id;
            ->  Custom Scan (LagoDB Query Offload)
                  Engine: DataFusion
                  PostgreSQL Expression Fallbacks: 1
-                 ->  Aggregate
-                       Aggregates: SUM(key_numeric)
-                       ->  Table Scan on join_right r
-                             Access Method: iceberg
-                             Filter: (random() >= '0'::double precision) AND (key_i4 = $2)
-(13 rows)
+                 ->  Projection
+                       ->  Aggregate
+                             Aggregates: SUM(key_numeric)
+                             ->  Table Scan on join_right r
+                                   Access Method: iceberg
+                                   Filter: (random() >= '0'::double precision) AND (key_i4 = $2)
+(14 rows)
 
 EXPLAIN (COSTS OFF)
 SELECT s.id

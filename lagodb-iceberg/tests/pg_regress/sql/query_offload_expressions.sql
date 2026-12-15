@@ -656,64 +656,65 @@ WHERE amount > 0.9 * (SELECT avg(amount) FROM compound_initplan WHERE id < 0)
 GROUP BY id
 ORDER BY id;
 
--- Rescans of an offload inside a Nested Loop: the plain aggregate reuses its
--- physical plan, while the join's HashJoin carries a dynamic filter, so each
--- rescan rebuilds the physical plan and rebinds the bound first. EXPLAIN does
--- not count compilations; the dynamic filter metrics show the rebuild rule
--- applies.
+-- Rescans of an offload inside a Nested Loop: LEFT JOIN ON true pins the
+-- two-row VALUES scan as outer on PG15-18 so the CustomScan is always inner
+-- and rescanned twice. The plain aggregate reuses its physical plan, while the
+-- join's HashJoin carries a dynamic filter, so each rescan rebuilds the
+-- physical plan and rebinds the bound first. EXPLAIN does not count
+-- compilations; the dynamic filter metrics show the rebuild rule applies.
 SET enable_material = off;
 SELECT pg_temp.explain_text($$
 SELECT v.n, s.cnt
 FROM (VALUES (1), (2)) AS v(n)
-CROSS JOIN (
+LEFT JOIN (
     SELECT count(*) AS cnt
     FROM compound_initplan
     WHERE amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
-) AS s
+) AS s ON true
 ORDER BY v.n
 $$);
 SELECT v.n, s.cnt
 FROM (VALUES (1), (2)) AS v(n)
-CROSS JOIN (
+LEFT JOIN (
     SELECT count(*) AS cnt
     FROM compound_initplan
     WHERE amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
-) AS s
+) AS s ON true
 ORDER BY v.n;
 
 SELECT pg_temp.explain_text($$
 SELECT v.n, s.cnt
 FROM (VALUES (1), (2)) AS v(n)
-CROSS JOIN (
+LEFT JOIN (
     SELECT count(*) AS cnt
     FROM compound_initplan AS a
     JOIN compound_initplan AS b ON a.id = b.id
     WHERE a.amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
       AND b.grp <= 2
-) AS s
+) AS s ON true
 ORDER BY v.n
 $$);
 SELECT v.n, s.cnt
 FROM (VALUES (1), (2)) AS v(n)
-CROSS JOIN (
+LEFT JOIN (
     SELECT count(*) AS cnt
     FROM compound_initplan AS a
     JOIN compound_initplan AS b ON a.id = b.id
     WHERE a.amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
       AND b.grp <= 2
-) AS s
+) AS s ON true
 ORDER BY v.n;
 SELECT DISTINCT trim(regexp_replace(line, ':\s*\d+$', '')) AS dynamic_filter_metric
 FROM pg_temp.explain_text($$
 SELECT v.n, s.cnt
 FROM (VALUES (1), (2)) AS v(n)
-CROSS JOIN (
+LEFT JOIN (
     SELECT count(*) AS cnt
     FROM compound_initplan AS a
     JOIN compound_initplan AS b ON a.id = b.id
     WHERE a.amount > 0.5 * (SELECT avg(amount) FROM compound_initplan WHERE grp <= 2)
       AND b.grp <= 2
-) AS s
+) AS s ON true
 $$, analyze_plan => true, verbose_plan => true) AS line
 WHERE line ~ 'Metric: dynamic_filter_'
 ORDER BY dynamic_filter_metric;
@@ -741,7 +742,10 @@ ORDER BY o.id;
 -- the comparison only (comparison_type()), while FixedDecimalType::common()
 -- stays unchanged so full-width i128 products in CASE never violate
 -- <76-digit Decimal256 domain bounds.
-EXPLAIN (COSTS OFF)
+-- Uses explain_text filtering so PG15 vs PG16+ cross-join side order does not
+-- require a separate expected variant.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
 WITH max_sales AS (
     SELECT max(csales) AS max_total
     FROM (
@@ -754,7 +758,9 @@ SELECT grp, sum(qty * amount) AS total
 FROM compound_initplan, max_sales
 GROUP BY grp
 HAVING sum(qty * amount) > (50 / 100.0) * max(max_total)
-ORDER BY grp;
+ORDER BY grp
+$$) AS ln
+WHERE ln ~ 'LagoDB Query Offload|Filter:|Aggregates:';
 
 WITH max_sales AS (
     SELECT max(csales) AS max_total
@@ -905,9 +911,13 @@ FROM expression_bpchar;
 SELECT count(DISTINCT CASE WHEN id <= 4 THEN code END) AS distinct_c4
 FROM expression_bpchar;
 
-EXPLAIN (COSTS OFF)
+-- Uses explain_text filtering to avoid PG15 vs PG16+ presorted-aggregate Sort.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
 SELECT count(DISTINCT CASE WHEN id <= 4 THEN code ELSE wide END) AS mixed_distinct
-FROM expression_bpchar;
+FROM expression_bpchar
+$$) AS ln
+WHERE ln ~ 'LagoDB Query Offload|Aggregate|Seq Scan';
 
 SELECT count(DISTINCT CASE WHEN id <= 4 THEN code ELSE wide END) AS mixed_distinct
 FROM expression_bpchar;

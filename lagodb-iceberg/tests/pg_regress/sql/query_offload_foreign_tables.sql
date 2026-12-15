@@ -471,6 +471,119 @@ SELECT DISTINCT ts FROM nanos;
 SELECT count(*) AS distinct_rows
 FROM (SELECT DISTINCT ts FROM nanos) AS timestamps;
 
+-- Values that decode to one microsecond are PostgreSQL peers (ids 5, 6, 7),
+-- so neither a query Sort (through a join entering QueryOrdering) nor a window
+-- orders or partitions by ts in the engine.
+EXPLAIN (COSTS OFF)
+SELECT a.id
+FROM nanos a
+JOIN nanos b ON a.id = b.id
+WHERE a.id BETWEEN 5 AND 7
+ORDER BY a.ts, a.id DESC;
+
+SELECT a.id
+FROM nanos a
+JOIN nanos b ON a.id = b.id
+WHERE a.id BETWEEN 5 AND 7
+ORDER BY a.ts, a.id DESC;
+
+-- Uses explain_text to normalize PG18's named WindowAgg wording.
+SELECT pg_temp.explain_text($$
+SELECT id, row_number() OVER (PARTITION BY ts ORDER BY id) AS rn
+FROM nanos
+WHERE id BETWEEN 5 AND 7
+ORDER BY id
+$$);
+
+SELECT id, row_number() OVER (PARTITION BY ts ORDER BY id) AS rn
+FROM nanos
+WHERE id BETWEEN 5 AND 7
+ORDER BY id;
+
+-- Nanosecond set operations stay in PostgreSQL for deduplicating variants
+-- (UNION hits Distinct::All; EXCEPT hits both left-side Distinct::All and
+-- Join.on), while UNION ALL still offloads.
+EXPLAIN (COSTS OFF)
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    UNION ALL
+    SELECT ts FROM nanos WHERE id = 6
+) AS s;
+
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    UNION ALL
+    SELECT ts FROM nanos WHERE id = 6
+) AS s;
+
+-- Uses explain_text filtering to assert PG fallback without encoding PG16-18
+-- native UNION/EXCEPT node changes (HashAggregate vs Unique/Sort, HashSetOp
+-- vs SetOp).
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    UNION
+    SELECT ts FROM nanos WHERE id = 6
+) AS s
+$$) AS ln
+WHERE ln ~ 'LagoDB Query Offload|Foreign Scan|Pushed Filter';
+
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    UNION
+    SELECT ts FROM nanos WHERE id = 6
+) AS s;
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    EXCEPT
+    SELECT ts FROM nanos WHERE id = 6
+) AS s
+$$) AS ln
+WHERE ln ~ 'LagoDB Query Offload|Foreign Scan|Pushed Filter';
+
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    EXCEPT
+    SELECT ts FROM nanos WHERE id = 6
+) AS s;
+
+-- GROUPING SETS wrap keys in Expr::GroupingSet and must also decline
+-- nanosecond timestamps rather than grouping by raw nanoseconds.
+EXPLAIN (COSTS OFF)
+SELECT ts, count(*)
+FROM nanos
+WHERE id BETWEEN 5 AND 7
+GROUP BY ROLLUP(ts);
+
+SELECT ts, count(*)
+FROM nanos
+WHERE id BETWEEN 5 AND 7
+GROUP BY ROLLUP(ts)
+ORDER BY ts NULLS LAST;
+
+-- A HAVING scalar subquery reading a CTE compiles to Expr::ScalarSubquery;
+-- physical admission must descend into the embedded subquery plan as well.
+-- Uses explain_text to normalize PG15-16 `InitPlan N (returns $M)` wording.
+SELECT pg_temp.explain_text($$
+WITH c AS (SELECT id, ts FROM nanos WHERE id BETWEEN 5 AND 7)
+SELECT id, count(*)
+FROM c
+GROUP BY id
+HAVING count(*) < (SELECT count(DISTINCT ts) FROM c)
+ORDER BY id
+$$);
+
+WITH c AS (SELECT id, ts FROM nanos WHERE id BETWEEN 5 AND 7)
+SELECT id, count(*)
+FROM c
+GROUP BY id
+HAVING count(*) < (SELECT count(DISTINCT ts) FROM c)
+ORDER BY id;
+
 DROP TABLE nanos_offload, nanos_pg;
 
 -- Require the JOIN's output plan to be offloaded before checking its error.

@@ -541,20 +541,19 @@ SELECT a.id, a.record, a.items, a.labels, a.indexed, a.structured, b.numbers,
        a.numbers AS imported_numbers
 FROM rows_v2 a
 JOIN explicit_jsonb b ON a.id = b.id;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Result
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
-         ->  Projection
-               ->  Hash Join
-                     Join Type: Inner
-                     Hash Cond: a.id = b.id
-                     ->  Table Scan on rows_v2 a
-                           Foreign Data Wrapper: lagodb_iceberg
-                     ->  Table Scan on explicit_jsonb b
-                           Foreign Data Wrapper: lagodb_iceberg
-(11 rows)
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Projection
+         ->  Hash Join
+               Join Type: Inner
+               Hash Cond: a.id = b.id
+               ->  Table Scan on rows_v2 a
+                     Foreign Data Wrapper: lagodb_iceberg
+               ->  Table Scan on explicit_jsonb b
+                     Foreign Data Wrapper: lagodb_iceberg
+(10 rows)
 
 -- CTAS retains nested outputs from both sides and native arrays from
 -- imported and explicitly declared foreign columns in the same query.
@@ -628,20 +627,19 @@ SELECT a.id,
        coalesce(a.record, b.labels) AS first_value
 FROM rows_v2 a
 JOIN rows_v2 b ON a.id = b.id;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Result
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
-         ->  Projection
-               ->  Hash Join
-                     Join Type: Inner
-                     Hash Cond: a.id = b.id
-                     ->  Table Scan on rows_v2 a
-                           Foreign Data Wrapper: lagodb_iceberg
-                     ->  Table Scan on rows_v2 b
-                           Foreign Data Wrapper: lagodb_iceberg
-(11 rows)
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Projection
+         ->  Hash Join
+               Join Type: Inner
+               Hash Cond: a.id = b.id
+               ->  Table Scan on rows_v2 a
+                     Foreign Data Wrapper: lagodb_iceberg
+               ->  Table Scan on rows_v2 b
+                     Foreign Data Wrapper: lagodb_iceberg
+(10 rows)
 
 CREATE TEMP TABLE nested_branch_rows AS
 SELECT a.id,
@@ -697,22 +695,21 @@ EXPLAIN (COSTS OFF)
 SELECT b.items AS right_items, a.id, a.items AS left_items, a.items AS repeated
 FROM rows_v2 a
 LEFT JOIN rows_v2 b ON a.id = b.id AND b.id = 1;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Result
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
-         ->  Projection
-               ->  Hash Join
-                     Join Type: Left
-                     Hash Cond: a.id = b.id
-                     ->  Table Scan on rows_v2 a
-                           Foreign Data Wrapper: lagodb_iceberg
-                     ->  Table Scan on rows_v2 b
-                           Foreign Data Wrapper: lagodb_iceberg
-                           Filter: (id = 1)
-                           Pushed Filter: (id = 1)
-(13 rows)
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Projection
+         ->  Hash Join
+               Join Type: Left
+               Hash Cond: a.id = b.id
+               ->  Table Scan on rows_v2 a
+                     Foreign Data Wrapper: lagodb_iceberg
+               ->  Table Scan on rows_v2 b
+                     Foreign Data Wrapper: lagodb_iceberg
+                     Filter: (id = 1)
+                     Pushed Filter: (id = 1)
+(12 rows)
 
 CREATE TEMP TABLE nested_outer_rows AS
 SELECT b.items AS right_items, a.id, a.items AS left_items, a.items AS repeated
@@ -871,6 +868,231 @@ FROM (SELECT DISTINCT ts FROM nanos) AS timestamps;
 ---------------
              5
 (1 row)
+
+-- Values that decode to one microsecond are PostgreSQL peers (ids 5, 6, 7),
+-- so neither a query Sort (through a join entering QueryOrdering) nor a window
+-- orders or partitions by ts in the engine.
+EXPLAIN (COSTS OFF)
+SELECT a.id
+FROM nanos a
+JOIN nanos b ON a.id = b.id
+WHERE a.id BETWEEN 5 AND 7
+ORDER BY a.ts, a.id DESC;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Sort
+   Sort Key: a.ts, a.id DESC
+   ->  Custom Scan (LagoDB Query Offload)
+         Engine: DataFusion
+         ->  Projection
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: a.id = b.id
+                     ->  Table Scan on nanos a
+                           Foreign Data Wrapper: lagodb_iceberg
+                           Filter: (id >= 5) AND (id <= 7)
+                           Pushed Filter: ((id >= 5) AND (id <= 7))
+                     ->  Table Scan on nanos b
+                           Foreign Data Wrapper: lagodb_iceberg
+(14 rows)
+
+SELECT a.id
+FROM nanos a
+JOIN nanos b ON a.id = b.id
+WHERE a.id BETWEEN 5 AND 7
+ORDER BY a.ts, a.id DESC;
+ id 
+----
+  7
+  6
+  5
+(3 rows)
+
+-- Uses explain_text to normalize PG18's named WindowAgg wording.
+SELECT pg_temp.explain_text($$
+SELECT id, row_number() OVER (PARTITION BY ts ORDER BY id) AS rn
+FROM nanos
+WHERE id BETWEEN 5 AND 7
+ORDER BY id
+$$);
+                      explain_text                      
+--------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  WindowAgg
+         ->  Sort
+               Sort Key: ts, id
+               ->  Foreign Scan on nanos
+                     Pushed Filter: id >= 5 AND id <= 7
+(7 rows)
+
+SELECT id, row_number() OVER (PARTITION BY ts ORDER BY id) AS rn
+FROM nanos
+WHERE id BETWEEN 5 AND 7
+ORDER BY id;
+ id | rn 
+----+----
+  5 |  1
+  6 |  2
+  7 |  3
+(3 rows)
+
+-- Nanosecond set operations stay in PostgreSQL for deduplicating variants
+-- (UNION hits Distinct::All; EXCEPT hits both left-side Distinct::All and
+-- Join.on), while UNION ALL still offloads.
+EXPLAIN (COSTS OFF)
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    UNION ALL
+    SELECT ts FROM nanos WHERE id = 6
+) AS s;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  UNION ALL
+         ->  Projection
+               ->  Table Scan on nanos
+                     Foreign Data Wrapper: lagodb_iceberg
+                     Filter: (id = 5)
+                     Pushed Filter: (id = 5)
+         ->  Projection
+               ->  Table Scan on nanos
+                     Foreign Data Wrapper: lagodb_iceberg
+                     Filter: (id = 6)
+                     Pushed Filter: (id = 6)
+(13 rows)
+
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    UNION ALL
+    SELECT ts FROM nanos WHERE id = 6
+) AS s;
+            ts            
+--------------------------
+ Thu Jan 01 00:00:00 1970
+ Thu Jan 01 00:00:00 1970
+(2 rows)
+
+-- Uses explain_text filtering to assert PG fallback without encoding PG16-18
+-- native UNION/EXCEPT node changes (HashAggregate vs Unique/Sort, HashSetOp
+-- vs SetOp).
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    UNION
+    SELECT ts FROM nanos WHERE id = 6
+) AS s
+$$) AS ln
+WHERE ln ~ 'LagoDB Query Offload|Foreign Scan|Pushed Filter';
+             plan_line             
+-----------------------------------
+ ->  Foreign Scan on nanos
+ Pushed Filter: id = 5
+ ->  Foreign Scan on nanos nanos_1
+ Pushed Filter: id = 6
+(4 rows)
+
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    UNION
+    SELECT ts FROM nanos WHERE id = 6
+) AS s;
+            ts            
+--------------------------
+ Thu Jan 01 00:00:00 1970
+(1 row)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    EXCEPT
+    SELECT ts FROM nanos WHERE id = 6
+) AS s
+$$) AS ln
+WHERE ln ~ 'LagoDB Query Offload|Foreign Scan|Pushed Filter';
+             plan_line             
+-----------------------------------
+ ->  Foreign Scan on nanos
+ Pushed Filter: id = 5
+ ->  Foreign Scan on nanos nanos_1
+ Pushed Filter: id = 6
+(4 rows)
+
+SELECT ts FROM (
+    SELECT ts FROM nanos WHERE id = 5
+    EXCEPT
+    SELECT ts FROM nanos WHERE id = 6
+) AS s;
+ ts 
+----
+(0 rows)
+
+-- GROUPING SETS wrap keys in Expr::GroupingSet and must also decline
+-- nanosecond timestamps rather than grouping by raw nanoseconds.
+EXPLAIN (COSTS OFF)
+SELECT ts, count(*)
+FROM nanos
+WHERE id BETWEEN 5 AND 7
+GROUP BY ROLLUP(ts);
+                 QUERY PLAN                 
+--------------------------------------------
+ MixedAggregate
+   Hash Key: ts
+   Group Key: ()
+   ->  Foreign Scan on nanos
+         Pushed Filter: id >= 5 AND id <= 7
+(5 rows)
+
+SELECT ts, count(*)
+FROM nanos
+WHERE id BETWEEN 5 AND 7
+GROUP BY ROLLUP(ts)
+ORDER BY ts NULLS LAST;
+            ts            | count 
+--------------------------+-------
+ Thu Jan 01 00:00:00 1970 |     3
+                          |     3
+(2 rows)
+
+-- A HAVING scalar subquery reading a CTE compiles to Expr::ScalarSubquery;
+-- physical admission must descend into the embedded subquery plan as well.
+-- Uses explain_text to normalize PG15-16 `InitPlan N (returns $M)` wording.
+SELECT pg_temp.explain_text($$
+WITH c AS (SELECT id, ts FROM nanos WHERE id BETWEEN 5 AND 7)
+SELECT id, count(*)
+FROM c
+GROUP BY id
+HAVING count(*) < (SELECT count(DISTINCT ts) FROM c)
+ORDER BY id
+$$);
+                  explain_text                  
+------------------------------------------------
+ Sort
+   Sort Key: c.id
+   CTE c
+     ->  Foreign Scan on nanos
+           Pushed Filter: id >= 5 AND id <= 7
+   InitPlan 2
+     ->  Aggregate
+           ->  CTE Scan on c c_1
+   ->  HashAggregate
+         Group Key: c.id
+         Filter: (count(*) < (InitPlan 2).col1)
+         ->  CTE Scan on c
+(12 rows)
+
+WITH c AS (SELECT id, ts FROM nanos WHERE id BETWEEN 5 AND 7)
+SELECT id, count(*)
+FROM c
+GROUP BY id
+HAVING count(*) < (SELECT count(DISTINCT ts) FROM c)
+ORDER BY id;
+ id | count 
+----+-------
+(0 rows)
 
 DROP TABLE nanos_offload, nanos_pg;
 -- Require the JOIN's output plan to be offloaded before checking its error.

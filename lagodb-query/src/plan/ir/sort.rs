@@ -3,7 +3,9 @@
 use lagodb_core::expr::ExprType;
 use lagodb_core::query_contract::OutputId;
 
-use super::ordering::{OrderingSemantics, SortDirection};
+use super::ordering::{
+    OrderingSemantics, SortComparison, SortDirection, SortOperator,
+};
 use super::{QueryNode, QueryPlanError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,30 +15,40 @@ pub struct SortExpr {
     execution_type: ExprType,
     direction: SortDirection,
     nulls_first: bool,
+    operator: SortOperator,
+    comparison: SortComparison,
 }
 
 impl SortExpr {
     /// A key ordering `output`, of PostgreSQL type `result_type`, by its
-    /// engine values of `execution_type`. The output carries neither type,
-    /// which only the input's facts hold, so the key carries them as a
-    /// grouping key does ([`GroupExpr`](super::GroupExpr)), and plan
-    /// validation proves them against those facts.
+    /// engine values of `execution_type`, compared as PostgreSQL's
+    /// `operator` compares them. The
+    /// output carries neither type, which only the input's facts hold, so
+    /// the key carries them as a grouping key does
+    /// ([`GroupExpr`](super::GroupExpr)), and plan validation proves them
+    /// against those facts.
     pub fn try_new(
         output: OutputId,
         result_type: ExprType,
         execution_type: ExprType,
         direction: SortDirection,
         nulls_first: bool,
+        operator: SortOperator,
     ) -> Result<Self, QueryPlanError> {
-        if !OrderingSemantics::supports_query_sort(result_type, execution_type) {
-            return Err(QueryPlanError::UnsupportedSortKey);
-        }
+        let comparison = OrderingSemantics::query_sort_comparison(
+            result_type,
+            execution_type,
+            operator,
+        )
+        .ok_or(QueryPlanError::UnsupportedSortKey)?;
         Ok(Self {
             output,
             result_type,
             execution_type,
             direction,
             nulls_first,
+            operator,
+            comparison,
         })
     }
 
@@ -63,6 +75,19 @@ impl SortExpr {
     #[inline]
     pub const fn nulls_first(self) -> bool {
         self.nulls_first
+    }
+
+    /// The PostgreSQL comparison the key follows.
+    #[inline]
+    pub const fn operator(self) -> SortOperator {
+        self.operator
+    }
+
+    /// How the engine compares the key's values, which its types and
+    /// operator determine.
+    #[inline]
+    pub const fn comparison(self) -> SortComparison {
+        self.comparison
     }
 }
 

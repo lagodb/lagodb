@@ -268,6 +268,11 @@ impl QueryExpressionPlanner {
         let result_type = left_type
             .arithmetic(operator, right_type)
             .ok_or(ExpressionDecline::UnsupportedSemantics)?;
+        // The engine truncates the quotient at its result scale, where
+        // PostgreSQL chooses the scale by value.
+        if operator == DecimalOperator::Divide {
+            self.record_divergence(scope.source_root(), expression.cast());
+        }
         Ok(ExecutionExpr::DecimalArithmetic {
             operator,
             left: Box::new(left),

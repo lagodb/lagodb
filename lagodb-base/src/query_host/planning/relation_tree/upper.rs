@@ -22,9 +22,10 @@
 //! a CTE reference, emits disjoint ones. Each stage's row estimate is
 //! PostgreSQL's for its upper relation.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::ptr;
 
+use lagodb_core::expr::pg::PgExprRef;
 use lagodb_core::query_contract::{OutputId, ScalarId};
 use lagodb_query::plan::{ExecutionExpr, ProjectExpr};
 use pgrx::pg_sys;
@@ -36,6 +37,9 @@ use crate::query_host::planning::aggregate_stage::AggregateStageBuilder;
 use crate::query_host::planning::expression::{
     ExpressionScope, OutputValue, PredicateDomain, QueryExpressionPlanner,
 };
+use crate::query_host::planning::level_output::{LevelOutputs, SlotOutput};
+use crate::query_host::planning::planned_query::PlannedQuery;
+use crate::query_host::planning::query_ordering::QueryOrdering;
 use crate::query_host::planning::query_shape::QueryShape;
 use crate::query_host::planning::upper_catalog::UpperOutputCatalog;
 use crate::query_host::planning::window_stage::WindowStageBuilder;
@@ -103,6 +107,9 @@ struct UpperRelation {
     catalog: Option<UpperOutputCatalog>,
     /// The aggregate outputs that are never NULL, such as `count(*)`.
     non_null: Vec<OutputId>,
+    /// Whether a grouping or DISTINCT stage of the level groups by a key
+    /// the engine compares as a float (`AggregateParts::groups_floats`).
+    float_keys: bool,
 }
 
 impl UpperRelation {
@@ -116,30 +123,41 @@ impl UpperRelation {
 
 /// One value of the top-level CustomScan's tuple: a target subexpression
 /// the engine computes, over which PostgreSQL projects the path target.
+#[derive(Clone)]
 pub(in crate::query_host::planning) struct UpperSlot {
     pub(in crate::query_host::planning) expression: *mut pg_sys::Expr,
     pub(in crate::query_host::planning) value: ExecutionExpr,
     pub(in crate::query_host::planning) nullable: bool,
 }
 
-/// The top level's stages through one hook's stage, with the slots of its
+/// The top level's stages through one hook's stage, with the outputs of its
 /// CustomScan.
 pub(in crate::query_host::planning) struct PlannedUpperQuery {
     pub(in crate::query_host::planning) tree: PlannedRelationTree,
-    pub(in crate::query_host::planning) slots: Vec<UpperSlot>,
+    pub(in crate::query_host::planning) outputs: LevelOutputs,
 }
 
 impl RelationTreePlanner {
     /// The top level of `root` through `last`, over its final scan/join
-    /// relation, emitting the slots `path_target` reads.
-    /// A target equal to a stage's value is one slot; any other target reads
-    /// the grouping expressions, Aggrefs, GroupingFuncs, WindowFuncs and
-    /// columns PostgreSQL projects it over (`set_customscan_references`),
-    /// each computed once.
+    /// relation, with the outputs of a path declaring `path_target`
+    /// (`LevelOutputs`).
+    ///
+    /// Under PostgreSQL's projection the output emits the slots
+    /// `path_target` reads: a target equal to a stage's value is one slot;
+    /// any other target reads the grouping expressions, Aggrefs,
+    /// GroupingFuncs, WindowFuncs and columns PostgreSQL projects it over
+    /// (`set_customscan_references`), each computed once. Its PathTarget
+    /// cost charges that work (`set_pathtarget_cost_width`, Aggrefs and
+    /// WindowFuncs free like Vars); above DISTINCT the slots are the
+    /// targets. With `ordering`, the level's ORDER BY, the engine's
+    /// projection emits the final target's entries
+    /// ([`LevelOutputs::engine_slots`]), which PostgreSQL projects onto the
+    /// path in place of the path target.
     pub(in crate::query_host::planning) unsafe fn build_upper_query(
         root: *mut pg_sys::PlannerInfo,
         last: UpperStage,
         path_target: *mut pg_sys::PathTarget,
+        ordering: Option<QueryOrdering>,
     ) -> Option<PlannedUpperQuery> {
         let scan_join_rel = unsafe { Self::find_final_relation(root) }?;
         let (mut planner, input) =
@@ -149,7 +167,24 @@ impl RelationTreePlanner {
         let upper = unsafe {
             planner.build_upper_stages(root, input, last, &targets, width)
         }?;
+        // PostgreSQL proves a subquery's rows distinct from its GROUP BY or
+        // DISTINCT (`rel_is_distinct_for`), and a join it executes over them
+        // stops at the first match (`inner_unique`) or becomes an inner join
+        // (`reduce_unique_semijoins`). Engine keys compared as floats leave
+        // one row per NaN bit pattern, all equal to PostgreSQL. A relation
+        // tree that imports the level instead joins with the engine's
+        // equality, the one its grouping keeps rows distinct by.
+        if upper.float_keys && !unsafe { (*root).parent_root }.is_null() {
+            return None;
+        }
         let scope = upper.scalar_scope(root);
+        let nullable = |value: &ExecutionExpr| {
+            !matches!(
+                value,
+                ExecutionExpr::Output(output) | ExecutionExpr::DecimalOutput { output, .. }
+                    if upper.non_null.contains(output)
+            )
+        };
         let mut slots: Vec<UpperSlot> = Vec::new();
         for &target in &targets {
             let read = match &upper.catalog {
@@ -166,34 +201,78 @@ impl RelationTreePlanner {
             };
             for expression in read {
                 if slots.iter().any(|slot| unsafe {
-                    pg_sys::equal(
-                        slot.expression.cast::<c_void>(),
-                        expression.cast::<c_void>(),
-                    )
+                    PgExprRef::from_raw(slot.expression)
+                        .structurally_equals(PgExprRef::from_raw(expression))
                 }) {
                     continue;
                 }
                 let value =
                     unsafe { planner.expressions.lower(expression.cast(), scope) }
                         .ok()?;
-                let nullable = !matches!(
-                    value,
-                    ExecutionExpr::Output(output) | ExecutionExpr::DecimalOutput { output, .. }
-                        if upper.non_null.contains(&output)
-                );
                 slots.push(UpperSlot {
                     expression,
+                    nullable: nullable(&value),
                     value,
-                    nullable,
                 });
             }
         }
         if slots.is_empty() {
             return None;
         }
+        let sound = unsafe {
+            Self::postgres_projection_is_sound(
+                root,
+                ptr::null_mut(),
+                &planner.expressions,
+            )
+        };
+        let postgres_values = planner.expressions.runtime_value_count();
+        let engine = ordering
+            .as_ref()
+            .and_then(|_| unsafe {
+                LevelOutputs::engine_slots(
+                    root,
+                    &mut planner.expressions,
+                    scope,
+                    &slots,
+                    nullable,
+                )
+            })
+            .map(|engine| unsafe {
+                SlotOutput::of_slots(
+                    root,
+                    engine,
+                    path_target,
+                    PlannedQuery::NO_POSTGRES_PROJECTION,
+                    planner.expressions.runtime_value_count(),
+                )
+            });
+        let postgres_projection_cost = if last == UpperStage::Distinct {
+            PlannedQuery::NO_POSTGRES_PROJECTION
+        } else {
+            unsafe { (*path_target).cost }
+        };
+        let postgres = sound.then(|| unsafe {
+            SlotOutput::of_slots(
+                root,
+                slots,
+                path_target,
+                postgres_projection_cost,
+                postgres_values,
+            )
+        });
+        let outputs = unsafe {
+            LevelOutputs::select(
+                ordering,
+                &planner.expressions,
+                scope,
+                postgres,
+                engine,
+            )
+        };
         Some(PlannedUpperQuery {
             tree: planner.finish(upper.node)?,
-            slots,
+            outputs,
         })
     }
 
@@ -330,6 +409,7 @@ impl RelationTreePlanner {
             node: input,
             catalog: None,
             non_null: Vec::new(),
+            float_keys: false,
         };
         if shape.groups() {
             let mut referenced = reads.clone();
@@ -394,7 +474,18 @@ impl RelationTreePlanner {
         let catalog = stage.catalog();
         self.next_output = first_output + stage.output_count();
         let parts = stage.into_parts()?;
+        // PostgreSQL builds no equivalence class from a level's own HAVING:
+        // `subquery_planner` moves a clause without aggregates to WHERE. A
+        // nested level's HAVING also holds the restrictions its parent
+        // pushed into it (`subquery_push_qual`), which read as written ones.
+        if !having_qual.is_null()
+            && !unsafe { (*root).parent_root }.is_null()
+            && !unsafe { self.keeps_equivalences(root, having_qual) }
+        {
+            return None;
+        }
         let non_null = parts.non_null_outputs().collect();
+        let float_keys = parts.groups_floats();
         let mut node = RelationNode::aggregate(input.node, parts, groups);
         if let Some(predicate) = having {
             let estimated_rows = unsafe { UpperStage::GroupAgg.rows(root) }?;
@@ -419,6 +510,7 @@ impl RelationTreePlanner {
             node,
             catalog: Some(catalog),
             non_null,
+            float_keys,
         })
     }
 
@@ -454,6 +546,9 @@ impl RelationTreePlanner {
                     unsafe { self.expressions.lower(condition.cast(), scope) }
                         .ok()?,
                 );
+                if !unsafe { self.keeps_equivalences(root, condition.cast()) } {
+                    return None;
+                }
             }
             let rows = node.estimated_rows();
             node = RelationNode::Window {
@@ -474,6 +569,7 @@ impl RelationTreePlanner {
             node,
             catalog: Some(catalog),
             non_null: input.non_null,
+            float_keys: input.float_keys,
         })
     }
 
@@ -502,6 +598,7 @@ impl RelationTreePlanner {
         self.next_output = first_output + stage.output_count();
         let parts = stage.into_parts()?;
         Some(UpperRelation {
+            float_keys: input.float_keys || parts.groups_floats(),
             node: RelationNode::aggregate(input.node, parts, rows),
             catalog: Some(catalog),
             non_null: Vec::new(),

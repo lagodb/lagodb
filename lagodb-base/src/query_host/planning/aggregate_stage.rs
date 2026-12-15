@@ -47,6 +47,17 @@ impl AggregateParts {
             .map(AggCall::output)
     }
 
+    /// Whether a key is compared as a float: hash grouping tells NaNs apart
+    /// by their bits, while PostgreSQL's equality makes every NaN one value.
+    pub(super) fn groups_floats(&self) -> bool {
+        self.groups.iter().any(|group| {
+            matches!(
+                group.execution_type().type_oid,
+                pg_sys::FLOAT4OID | pg_sys::FLOAT8OID
+            )
+        })
+    }
+
     /// The PostgreSQL types of the node's outputs.
     pub(super) fn output_types(&self) -> impl Iterator<Item = ExprType> + '_ {
         self.groups

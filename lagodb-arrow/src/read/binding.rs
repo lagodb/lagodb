@@ -44,7 +44,8 @@ pub enum ReadRepresentation {
     /// `timestamp` / `timestamptz`. Separated from [`Self::Canonical`] because
     /// sub-microsecond truncation is lossy rather than 1-to-1 isomorphic.
     TimestampNanosFloor,
-    /// Query-engine `Float64` result materialized as PostgreSQL `numeric`.
+    /// Query-engine `Float64` result materialized as PostgreSQL `numeric`
+    /// from its shortest round-trip text, so distinct numbers stay distinct.
     NumericFromFloat64,
     /// Query-engine `Int32` result materialized as PostgreSQL `numeric`.
     NumericFromInt32,

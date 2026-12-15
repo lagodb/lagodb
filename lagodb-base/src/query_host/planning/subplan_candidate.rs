@@ -6,6 +6,7 @@ use pgrx::pg_sys;
 
 use super::candidate::{ScannableRelation, SingleRelationCandidate};
 use super::path_installation::QueryPathInstallation;
+use super::query_ordering::QueryOrdering;
 use super::query_shape::QueryShape;
 use super::relation_plan::RelationPlanBuilder;
 use super::relation_tree::RelationTreePlanner;
@@ -15,7 +16,6 @@ use crate::query_host::gucs::QueryOffloadMode;
 pub(super) struct SubPlanCandidate {
     root: *mut pg_sys::PlannerInfo,
     relation: ScannableRelation,
-    path_target: *mut pg_sys::PathTarget,
 }
 
 impl SubPlanCandidate {
@@ -58,7 +58,6 @@ impl SubPlanCandidate {
                     ptr::null_mut(),
                 )
             }?,
-            path_target: relation_ref.reltarget,
         })
     }
 
@@ -78,18 +77,19 @@ impl SubPlanCandidate {
         if !relation_tree.contains_join() {
             return Ok(());
         }
-        let builder =
-            RelationPlanBuilder::new(self.root, self.path_target, relation_tree);
+        let ordering = unsafe {
+            QueryOrdering::for_final_relation(self.root, self.relation.input_rel)
+        };
+        let builder = RelationPlanBuilder::new(
+            self.root,
+            self.relation.input_rel,
+            relation_tree,
+        )
+        .with_ordering(ordering);
         let Some(planned) = (unsafe { builder.build() }) else {
             return Ok(());
         };
         let rows = unsafe { (*self.relation.input_rel).rows };
-        QueryPathInstallation::new(
-            self.relation.input_rel,
-            self.path_target,
-            planned,
-            rows,
-        )
-        .install()
+        QueryPathInstallation::new(self.relation.input_rel, planned, rows).install()
     }
 }

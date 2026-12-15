@@ -6,7 +6,6 @@
 //! that callback moves them to `CustomScan.custom_exprs` and
 //! `CustomScan.custom_scan_tlist`, so they belong to this host envelope.
 
-use std::ffi::c_void;
 use std::ptr;
 
 use lagodb_core::expr::pg::expr_list;
@@ -163,17 +162,6 @@ impl<'plan> QueryPathPrivate<'plan> {
         }
     }
 
-    /// Tuple-layout position whose scan-target expression equals `expression`.
-    pub(super) fn scan_target_position(
-        &self,
-        expression: *mut pg_sys::Expr,
-    ) -> Option<usize> {
-        // SAFETY: both nodes are live planner expressions; `equal` only reads.
-        self.scan_target_exprs.iter().position(|&candidate| unsafe {
-            pg_sys::equal(candidate.cast::<c_void>(), expression.cast::<c_void>())
-        })
-    }
-
     /// Re-encode this path after an upper operator has wrapped the query IR.
     /// Provider plans, scan-target expressions and existing runtime
     /// expressions remain shared planner-owned nodes; only their containing
@@ -185,8 +173,10 @@ impl<'plan> QueryPathPrivate<'plan> {
     /// context and correspond exactly to runtime slots appended to `query`.
     pub(super) unsafe fn encode_replacement(
         &self,
-        selected: &SelectedQueryPlan<'_>,
         query: &QueryPlanData,
+        execution: ExecutionProfile,
+        parallel_safe: bool,
+        scans: &[PlannedTableScan<'_>],
         additional_runtime_exprs: &[*mut pg_sys::Expr],
     ) -> Result<*mut pg_sys::List, QueryHostError> {
         let runtime_exprs =
@@ -194,9 +184,9 @@ impl<'plan> QueryPathPrivate<'plan> {
         unsafe {
             Self::encode(
                 query,
-                selected.execution_profile(),
-                selected.parallel_safe(),
-                selected.scans(),
+                execution,
+                parallel_safe,
+                scans,
                 &runtime_exprs,
                 &self.scan_target_exprs,
                 self.plan_handoff(),

@@ -3,15 +3,15 @@
 use std::ffi::c_void;
 
 use lagodb_core::expr::{
-    ExprType, PgOrderingDirection, RuntimeValueId, RuntimeValueSource,
-    RuntimeValueSpec,
+    ExprType, RuntimeValueId, RuntimeValueSource, RuntimeValueSpec,
 };
 use lagodb_query::plan::{
     LimitEstimate, LimitNode, PlanCost, QueryFragment, QueryNode, QueryPlanData,
-    QueryPlanError, SelectedQueryPlan, SortExpr, SortNode,
+    QueryPlanError,
 };
 use pgrx::pg_sys;
 
+use super::candidate::SingleRelationCandidate;
 use super::custom_path::{RelPathList, TransparentPath};
 use super::path_private::QueryPathPrivate;
 use crate::query_host::error::QueryHostError;
@@ -19,6 +19,9 @@ use crate::query_host::error::QueryHostError;
 /// Absorb only a PostgreSQL wrapper whose direct child is the already selected
 /// LagoDB query path. PostgreSQL remains the authority for pathkeys, rows and
 /// wrapper cost; this adapter only translates the proven operator semantics.
+/// ORDER BY needs no wrapper: the candidates offer a path already ordered by
+/// the level's sort pathkeys (`QueryOrdering`), which PostgreSQL then uses
+/// without a Sort.
 pub(super) struct UpperPlanCandidate;
 
 struct LimitBindings {
@@ -30,75 +33,19 @@ struct LimitBindings {
 
 impl UpperPlanCandidate {
     pub(super) unsafe fn install(
-        root: *mut pg_sys::PlannerInfo,
         stage: pg_sys::UpperRelationKind::Type,
         output_rel: *mut pg_sys::RelOptInfo,
         extra: *mut c_void,
     ) -> Result<bool, QueryHostError> {
-        match stage {
-            pg_sys::UpperRelationKind::UPPERREL_ORDERED => unsafe {
-                Self::install_sort(root, output_rel)
-            },
-            pg_sys::UpperRelationKind::UPPERREL_FINAL => unsafe {
-                Self::install_limit(
-                    output_rel,
-                    extra.cast::<pg_sys::FinalPathExtraData>(),
-                )
-            },
-            _ => Ok(false),
+        if stage != pg_sys::UpperRelationKind::UPPERREL_FINAL {
+            return Ok(false);
         }
-    }
-
-    unsafe fn install_sort(
-        root: *mut pg_sys::PlannerInfo,
-        output_rel: *mut pg_sys::RelOptInfo,
-    ) -> Result<bool, QueryHostError> {
-        let paths = unsafe { (*output_rel).pathlist };
-        let count = unsafe { pg_sys::list_length(paths) };
-        for index in 0..count {
-            let exposed =
-                unsafe { pg_sys::list_nth(paths, index) }.cast::<pg_sys::Path>();
-            let Some(wrapper) = (unsafe {
-                TransparentPath::inspect(exposed).and_then(|path| path.sort())
-            }) else {
-                continue;
-            };
-            let child = unsafe { (*wrapper).subpath };
-            let Some(custom) = (unsafe {
-                TransparentPath::inspect(child).and_then(|path| path.query_custom())
-            }) else {
-                continue;
-            };
-            let path =
-                unsafe { QueryPathPrivate::decode(&*(*custom).custom_private) }?;
-            let selected = path.selected_plan()?;
-            let Some(keys) = (unsafe { Self::sort_keys(root, &path, &selected) })
-            else {
-                continue;
-            };
-            let (fragment, layout, runtime_values) =
-                selected.query().clone().into_parts();
-            let sort = SortNode::new(fragment.into_root(), keys.into_boxed_slice())
-                .map_err(QueryHostError::invalid_plan)?;
-            let query = QueryPlanData::new(
-                QueryFragment::new(QueryNode::Sort(sort)),
-                layout,
-                runtime_values,
-                selected.scans().len(),
+        unsafe {
+            Self::install_limit(
+                output_rel,
+                extra.cast::<pg_sys::FinalPathExtraData>(),
             )
-            .map_err(QueryHostError::invalid_plan)?;
-            let encoded = unsafe { path.encode_replacement(&selected, &query, &[]) }?;
-            let cost =
-                PlanCost::try_new(unsafe { (*exposed).startup_cost }, unsafe {
-                    (*exposed).total_cost
-                })
-                .map_err(QueryHostError::invalid_plan)?;
-            unsafe {
-                RelPathList::new(output_rel).replace_at(index, encoded, cost);
-            }
-            return Ok(true);
         }
-        Ok(false)
     }
 
     unsafe fn install_limit(
@@ -129,6 +76,22 @@ impl UpperPlanCandidate {
             }) else {
                 continue;
             };
+            // The CustomScan projects the child's target over the engine's
+            // rows, and PostgreSQL's Limit fetches each skipped row through
+            // that projection too (`ExecLimit`). Absorbed, the skipped rows
+            // never reach it, so a volatile target would run fewer times.
+            // contain_volatile_functions does not look into SubPlans, whose
+            // plans PostgreSQL alone executes, so a target with one keeps
+            // PostgreSQL's Limit as well.
+            let target = unsafe { (*(*child).pathtarget).exprs };
+            if !unsafe { (*limit_path).limitOffset }.is_null()
+                && (unsafe { pg_sys::contain_volatile_functions(target.cast()) }
+                    || !unsafe {
+                        SingleRelationCandidate::expression_list_is_safe(target)
+                    })
+            {
+                continue;
+            }
             let path =
                 unsafe { QueryPathPrivate::decode(&*(*custom).custom_private) }?;
             let selected = path.selected_plan()?;
@@ -140,7 +103,10 @@ impl UpperPlanCandidate {
             else {
                 continue;
             };
-            let mut query = selected.query().clone();
+            // The plan was decoded for this call alone, so the Limit takes
+            // it over rather than copying it.
+            let parallel_safe = selected.parallel_safe();
+            let (mut query, execution, scans) = selected.into_parts();
             let start = query
                 .try_append_runtime_values(&bindings.specs)
                 .ok_or_else(|| {
@@ -166,11 +132,17 @@ impl UpperPlanCandidate {
                 QueryFragment::new(QueryNode::Limit(limit)),
                 layout,
                 runtime_values,
-                selected.scans().len(),
+                scans.len(),
             )
             .map_err(QueryHostError::invalid_plan)?;
             let encoded = unsafe {
-                path.encode_replacement(&selected, &query, &bindings.expressions)
+                path.encode_replacement(
+                    &query,
+                    execution,
+                    parallel_safe,
+                    &scans,
+                    &bindings.expressions,
+                )
             }?;
             let cost =
                 PlanCost::try_new(unsafe { (*exposed).startup_cost }, unsafe {
@@ -201,64 +173,6 @@ impl UpperPlanCandidate {
             _ => Some(unsafe { pg_sys::clamp_row_est(input_rows * 0.10) }),
         };
         LimitEstimate::try_new(output_rows, offset_rows, count_rows)
-    }
-
-    unsafe fn sort_keys(
-        root: *mut pg_sys::PlannerInfo,
-        path: &QueryPathPrivate<'_>,
-        selected: &SelectedQueryPlan<'_>,
-    ) -> Option<Vec<SortExpr>> {
-        let parse = unsafe { &*(*root).parse };
-        let clause_count = unsafe { pg_sys::list_length(parse.sortClause) };
-        if clause_count == 0 {
-            return None;
-        }
-        let execution_types = selected.query().slot_execution_types().ok()?;
-        let mut keys = Vec::with_capacity(clause_count as usize);
-        for clause_index in 0..clause_count {
-            let clause = unsafe { pg_sys::list_nth(parse.sortClause, clause_index) }
-                .cast::<pg_sys::SortGroupClause>();
-            let target = unsafe {
-                Self::target_for_sort_ref(parse.targetList, (*clause).tleSortGroupRef)
-            }?;
-            // The path envelope aligns scan targets with the tuple layout.
-            let position = path.scan_target_position(unsafe { (*target).expr })?;
-            let slot = selected.query().tuple_layout().slots()[position];
-            let direction =
-                PgOrderingDirection::from_builtin_sort_operator(unsafe {
-                    (*clause).sortop
-                })?;
-            keys.push(
-                SortExpr::try_new(
-                    slot.output(),
-                    ExprType {
-                        type_oid: slot.type_oid(),
-                        typmod: slot.typmod(),
-                        collation: slot.collation(),
-                    },
-                    execution_types[position],
-                    direction,
-                    unsafe { (*clause).nulls_first },
-                )
-                .ok()?,
-            );
-        }
-        Some(keys)
-    }
-
-    unsafe fn target_for_sort_ref(
-        target_list: *mut pg_sys::List,
-        sort_ref: pg_sys::Index,
-    ) -> Option<*mut pg_sys::TargetEntry> {
-        let count = unsafe { pg_sys::list_length(target_list) };
-        for index in 0..count {
-            let target = unsafe { pg_sys::list_nth(target_list, index) }
-                .cast::<pg_sys::TargetEntry>();
-            if unsafe { (*target).ressortgroupref } == sort_ref {
-                return Some(target);
-            }
-        }
-        None
     }
 
     unsafe fn limit_bindings(

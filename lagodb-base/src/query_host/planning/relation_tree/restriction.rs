@@ -74,6 +74,11 @@ impl RelationTreePlanner {
                 )
             }
             .ok()?;
+            if !unsafe {
+                self.keeps_equivalences(root, restrictions.ordinary_clauses.cast())
+            } {
+                return None;
+            }
             Some(RelationScanFilter {
                 exact,
                 source: restrictions.ordinary_clauses.cast(),
@@ -121,6 +126,9 @@ impl RelationTreePlanner {
                     }
                     .ok()?,
                 );
+                if !unsafe { self.keeps_equivalences(root, clause.cast()) } {
+                    return None;
+                }
             }
             RelationNode::Filter {
                 input: Box::new(node),

@@ -39,6 +39,7 @@ impl QueryExpressionPlanner {
         domain: PredicateDomain,
     ) -> ExpressionPlanResult<ExecutionExpr> {
         let scope = scope.as_scalar();
+        let operands = [left, right];
         let constants =
             unsafe { [Self::is_direct_const(left), Self::is_direct_const(right)] };
         let ((left, left_repr), (right, right_repr)) = match constants {
@@ -64,6 +65,19 @@ impl QueryExpressionPlanner {
         domain
             .numeric_repr_comparison(operator, left_repr, right_repr)
             .ok_or(ExpressionDecline::UnsupportedSemantics)?;
+        // A Float64 operand compares in Float64, an exact one converted to
+        // it, not as PostgreSQL compares the NUMERIC values.
+        for ((operand, constant), repr) in operands
+            .into_iter()
+            .zip(constants)
+            .zip([left_repr, right_repr])
+        {
+            if !constant
+                && matches!(repr, NumericRepr::Float64 | NumericRepr::Float64Value)
+            {
+                self.record_divergence(scope.source_root(), operand);
+            }
+        }
         Ok(ExecutionExpr::Comparison {
             operator,
             left: Box::new(left),
@@ -151,6 +165,7 @@ impl QueryExpressionPlanner {
         if ![left_repr, right_repr].contains(&NumericRepr::Float64) {
             return Err(ExpressionDecline::UnsupportedSemantics);
         }
+        self.record_divergence(scope.source_root(), expression.cast());
         Ok(ExecutionExpr::Function {
             kind,
             arguments: vec![left, right].into_boxed_slice(),

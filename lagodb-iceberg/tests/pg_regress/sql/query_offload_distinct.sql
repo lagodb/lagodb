@@ -172,6 +172,47 @@ ORDER BY value_text NULLS LAST,
          value_uuid NULLS LAST,
          value_bytea NULLS LAST;
 
+-- Query-level DISTINCT followed by ORDER BY sorts boolean, uuid, bytea, date,
+-- time, and timestamp keys in the engine: each has one Arrow representation
+-- ordered as PostgreSQL's btree comparison, peers included, so rows 1, 2, and
+-- 5 tie on every preceding key and reach id DESC.
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT id,
+                value_bool,
+                value_uuid,
+                value_bytea,
+                value_date,
+                value_time,
+                value_timestamp,
+                value_timestamptz
+FROM distinct_basic
+ORDER BY value_bool DESC NULLS LAST,
+         value_uuid,
+         value_bytea DESC,
+         value_date,
+         value_time DESC,
+         value_timestamp,
+         value_timestamptz DESC,
+         id DESC;
+
+SELECT DISTINCT id,
+                value_bool,
+                value_uuid,
+                value_bytea,
+                value_date,
+                value_time,
+                value_timestamp,
+                value_timestamptz
+FROM distinct_basic
+ORDER BY value_bool DESC NULLS LAST,
+         value_uuid,
+         value_bytea DESC,
+         value_date,
+         value_time DESC,
+         value_timestamp,
+         value_timestamptz DESC,
+         id DESC;
+
 -- ============================================================================
 -- Exact residual, provider pruning, and DISTINCT ON boundary.
 -- ============================================================================
@@ -205,7 +246,7 @@ ORDER BY value_i4 NULLS LAST, id;
 
 CREATE TABLE distinct_text_keys (
     value_bpchar bpchar,
-    value_char char(3)
+    value_char char(3) COLLATE "C"
 ) USING iceberg;
 
 INSERT INTO distinct_text_keys VALUES

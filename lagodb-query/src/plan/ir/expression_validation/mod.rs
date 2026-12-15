@@ -95,18 +95,6 @@ impl<'a> PlanExpressionValidator<'a> {
         self.validate_node(node).map(|_| ())
     }
 
-    /// The engine type of each of `outputs`, which `node` emits.
-    pub(in crate::plan) fn execution_types(
-        &self,
-        node: &QueryNode,
-        outputs: impl Iterator<Item = OutputId>,
-    ) -> Result<Box<[ExprType]>, QueryPlanError> {
-        let facts = self.validate_node(node)?;
-        outputs
-            .map(|output| facts.output(output).map(|fact| fact.execution_type))
-            .collect()
-    }
-
     fn validate_node(&self, node: &QueryNode) -> Result<NodeFacts, QueryPlanError> {
         match node {
             QueryNode::Scan(scan) => {

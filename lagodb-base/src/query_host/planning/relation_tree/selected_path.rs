@@ -404,6 +404,9 @@ impl RelationTreePlanner {
                 )
             }
             .ok()?;
+            if !unsafe { self.keeps_equivalences(root, restriction.clause.cast()) } {
+                return None;
+            }
             match placement {
                 JoinRestrictionPlacement::Match => {
                     predicates.join_restrictions.push(restriction_ptr);

@@ -213,6 +213,67 @@ ORDER BY value_text NULLS LAST,
             |            |            |                          |                              |                                      | 
 (3 rows)
 
+-- Query-level DISTINCT followed by ORDER BY sorts boolean, uuid, bytea, date,
+-- time, and timestamp keys in the engine: each has one Arrow representation
+-- ordered as PostgreSQL's btree comparison, peers included, so rows 1, 2, and
+-- 5 tie on every preceding key and reach id DESC.
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT id,
+                value_bool,
+                value_uuid,
+                value_bytea,
+                value_date,
+                value_time,
+                value_timestamp,
+                value_timestamptz
+FROM distinct_basic
+ORDER BY value_bool DESC NULLS LAST,
+         value_uuid,
+         value_bytea DESC,
+         value_date,
+         value_time DESC,
+         value_timestamp,
+         value_timestamptz DESC,
+         id DESC;
+                                                                                                                       QUERY PLAN                                                                                                                       
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: value_bool DESC NULLS LAST, value_uuid ASC NULLS LAST, value_bytea DESC NULLS FIRST, value_date ASC NULLS LAST, value_time DESC NULLS FIRST, value_timestamp ASC NULLS LAST, value_timestamptz DESC NULLS FIRST, id DESC NULLS FIRST
+         ->  Projection
+               ->  Aggregate
+                     Group Key: value_bool, value_uuid, value_bytea, value_date, value_time, value_timestamp, value_timestamptz, id
+                     ->  Table Scan on distinct_basic
+                           Access Method: iceberg
+(9 rows)
+
+SELECT DISTINCT id,
+                value_bool,
+                value_uuid,
+                value_bytea,
+                value_date,
+                value_time,
+                value_timestamp,
+                value_timestamptz
+FROM distinct_basic
+ORDER BY value_bool DESC NULLS LAST,
+         value_uuid,
+         value_bytea DESC,
+         value_date,
+         value_time DESC,
+         value_timestamp,
+         value_timestamptz DESC,
+         id DESC;
+ id | value_bool |              value_uuid              | value_bytea | value_date | value_time |     value_timestamp      |      value_timestamptz       
+----+------------+--------------------------------------+-------------+------------+------------+--------------------------+------------------------------
+  5 | t          | 00000000-0000-0000-0000-000000000001 | \x01        | 01-01-2024 | 10:00:00   | Mon Jan 01 10:00:00 2024 | Mon Jan 01 02:00:00 2024 PST
+  2 | t          | 00000000-0000-0000-0000-000000000001 | \x01        | 01-01-2024 | 10:00:00   | Mon Jan 01 10:00:00 2024 | Mon Jan 01 02:00:00 2024 PST
+  1 | t          | 00000000-0000-0000-0000-000000000001 | \x01        | 01-01-2024 | 10:00:00   | Mon Jan 01 10:00:00 2024 | Mon Jan 01 02:00:00 2024 PST
+  3 | f          | 00000000-0000-0000-0000-000000000002 | \x02        | 01-02-2024 | 11:00:00   | Tue Jan 02 11:00:00 2024 | Tue Jan 02 03:00:00 2024 PST
+  4 |            |                                      |             |            |            |                          | 
+(5 rows)
+
 -- ============================================================================
 -- Exact residual, provider pruning, and DISTINCT ON boundary.
 -- ============================================================================
@@ -281,7 +342,7 @@ ORDER BY value_i4 NULLS LAST, id;
 -- ============================================================================
 CREATE TABLE distinct_text_keys (
     value_bpchar bpchar,
-    value_char char(3)
+    value_char char(3) COLLATE "C"
 ) USING iceberg;
 INSERT INTO distinct_text_keys VALUES
     ('a', 'ab'), ('a ', 'ab '), ('b', 'b'), (NULL, NULL);
@@ -291,10 +352,10 @@ FROM distinct_text_keys
 ORDER BY value_char NULLS LAST;
                      QUERY PLAN                     
 ----------------------------------------------------
- Sort
-   Sort Key: value_char
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(value_char) ASC NULLS LAST
          ->  Aggregate
                Group Key: value_char
                ->  Table Scan on distinct_text_keys

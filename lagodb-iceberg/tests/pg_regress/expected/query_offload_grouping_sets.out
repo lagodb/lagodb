@@ -5,6 +5,11 @@
 -- keyless joins with NUMERIC rounding and ASCII upper/lower under C collation,
 -- and DISTINCT composed with grouping for managed Iceberg query offload.
 --
+-- PostgreSQL 18 wraps pulled-up Vars under GROUPING SETS in PlaceHolderVars
+-- (REPLACE_WRAP_ALL), keeping Left Semi in the region_sale IN subquery and
+-- choosing Sort -> MixedAggregate for the C-collated ROLLUP decline; _1.out is
+-- the PostgreSQL 15-17 output (Inner join and GroupAggregate -> Sort).
+--
 -- Scope vs. sibling regression suites:
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, derived grouped
 --     subqueries, and DISTINCT-over-grouping on managed Iceberg tables.
@@ -252,23 +257,22 @@ FROM item AS i
 CROSS JOIN inventory AS v
 WHERE v.stock_date = DATE '2000-02-15' AND v.item_id = 1
 ORDER BY i.item_id, v.warehouse;
-                                              QUERY PLAN                                              
-------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: i.item_id, v.warehouse COLLATE "C"
-   ->  Result
-         ->  Custom Scan (LagoDB Query Offload)
-               Engine: DataFusion
-               ->  Projection
-                     ->  Nested Loop
-                           Join Type: Inner
-                           ->  Table Scan on item i
-                                 Access Method: iceberg
-                           ->  Table Scan on inventory v
-                                 Access Method: iceberg
-                                 Filter: (stock_date = '02-15-2000'::date) AND (item_id = 1)
-                                 Pushed Filter: ((stock_date = '02-15-2000'::date) AND (item_id = 1))
-(14 rows)
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: i.item_id ASC NULLS LAST, v.warehouse ASC NULLS LAST
+         ->  Projection
+               ->  Nested Loop
+                     Join Type: Inner
+                     ->  Table Scan on item i
+                           Access Method: iceberg
+                     ->  Table Scan on inventory v
+                           Access Method: iceberg
+                           Filter: (stock_date = '02-15-2000'::date) AND (item_id = 1)
+                           Pushed Filter: ((stock_date = '02-15-2000'::date) AND (item_id = 1))
+(13 rows)
 
 SELECT i.item_id, v.warehouse,
        round(i.price * 1.15, 1) AS rounded,
@@ -299,12 +303,12 @@ JOIN inventory AS w ON w.item_id = e.item_id
 WHERE e.warehouse = 'east' AND w.warehouse = 'west'
   AND w.stock_date > e.stock_date + 20
 ORDER BY 1, 2, 3;
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
- Sort
-   Sort Key: e.item_id, e.stock_date, w.stock_date
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: e.item_id ASC NULLS LAST, e.stock_date ASC NULLS LAST, w.stock_date ASC NULLS LAST
          ->  Projection
                ->  Hash Join
                      Join Type: Inner
@@ -622,8 +626,8 @@ ORDER BY d.warehouse;
 -- Derived-subquery semi-join (PlaceHolderVar) under ROLLUP and nullable PHV.
 -- ============================================================================
 CREATE TABLE region_sale (
-    state character(2),
-    county varchar(16),
+    state character(2) COLLATE "C",
+    county varchar(16) COLLATE "C",
     profit numeric(7, 2)
 ) USING iceberg;
 INSERT INTO region_sale VALUES
@@ -660,12 +664,12 @@ WHERE state IN (
 GROUP BY ROLLUP (state, county)
 ORDER BY lvl DESC, state NULLS LAST, rk, county NULLS LAST
 $$);
-                                                                                                                                 explain_text                                                                                                                                 
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: (((GROUPING(region_sale.state)) + (GROUPING(region_sale.county)))) DESC, region_sale.state, (rank()), region_sale.county
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+                                                                                                                                                                                                                 explain_text                                                                                                                                                                                                                 
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: (GROUPING(region_sale.state) + GROUPING(region_sale.county)) DESC NULLS FIRST, rtrim(region_sale.state) ASC NULLS LAST, rank() OVER (PARTITION BY (GROUPING(region_sale.state) + GROUPING(region_sale.county)), CASE WHEN (GROUPING(region_sale.county) = runtime value) THEN region_sale.state ELSE NULL::bpchar END ORDER BY SUM(region_sale.profit) DESC NULLS FIRST) ASC NULLS LAST, region_sale.county ASC NULLS LAST
          ->  Projection
                ->  WindowAgg
                      Window: rank() OVER (PARTITION BY (GROUPING(region_sale.state) + GROUPING(region_sale.county)), CASE WHEN (GROUPING(region_sale.county) = runtime value) THEN region_sale.state ELSE NULL::bpchar END ORDER BY SUM(region_sale.profit) DESC NULLS FIRST)
@@ -733,10 +737,10 @@ LEFT JOIN (
 GROUP BY ROLLUP (r.state, s.tag)
 ORDER BY r.state NULLS LAST, s.tag NULLS LAST
 $$);
-                                     explain_text                                     
---------------------------------------------------------------------------------------
+                                              explain_text                                              
+--------------------------------------------------------------------------------------------------------
  Sort
-   Sort Key: r.state, (COALESCE(region_sale.county, 'none'::character varying))
+   Sort Key: r.state COLLATE "C", (COALESCE(region_sale.county, 'none'::character varying)) COLLATE "C"
    ->  MixedAggregate
          Hash Key: r.state, (COALESCE(region_sale.county, 'none'::character varying))
          Hash Key: r.state
