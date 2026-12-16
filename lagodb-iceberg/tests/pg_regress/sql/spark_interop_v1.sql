@@ -92,4 +92,4 @@ DROP SCHEMA spark_interop_v1 CASCADE;
 DROP SERVER spark_v1_rest CASCADE;
 DROP TABLESPACE :"object_tablespace";
 RESET client_min_messages;
-\! rm -rf "$LAGODB_REGRESS_TABLESPACE_PATH"/*
+\! rmdir "$LAGODB_REGRESS_TABLESPACE_PATH"

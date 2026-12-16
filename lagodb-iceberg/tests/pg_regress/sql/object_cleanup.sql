@@ -61,11 +61,14 @@ WHERE producer = 'iceberg-drop';
 --
 
 DROP TABLESPACE IF EXISTS regress_object;
-\! mkdir -p /tmp/iceberg_regress_object
-\! rm -rf /tmp/iceberg_regress_object/*
+SELECT '/tmp/iceberg_regress_object_' || gen_random_uuid()
+       AS regress_object_dir
+\gset
+\setenv LAGODB_REGRESS_OBJECT_DIR :regress_object_dir
+\! mkdir -p "$LAGODB_REGRESS_OBJECT_DIR"
 
 CREATE TABLESPACE regress_object
-LOCATION '/tmp/iceberg_regress_object';
+LOCATION :'regress_object_dir';
 
 -- Populate this backend's negative (local) tablespace-route cache before
 -- publishing the first storage-volume binding, verifying cache invalidation.
@@ -292,5 +295,5 @@ ROLLBACK;
 RESET search_path;
 DROP SCHEMA object_cleanup_test CASCADE;
 DROP TABLESPACE regress_object;
-\! rm -rf /tmp/iceberg_regress_object
+\! rmdir "$LAGODB_REGRESS_OBJECT_DIR"
 DROP EXTENSION lagodb_iceberg CASCADE;

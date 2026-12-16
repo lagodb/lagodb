@@ -107,14 +107,23 @@ BEGIN
     END LOOP;
 END;
 $$;
--- As in join_hash.sql, structured EXPLAIN is read as a document so that one
--- property can be checked without snapshotting the whole plan.
-CREATE FUNCTION pg_temp.explain_json(query text, options text) RETURNS jsonb
+-- JSON EXPLAIN helper (as in PostgreSQL join_hash.sql) for physical operator
+-- runtime metrics or exact cost comparisons where text EXPLAIN would bloat or
+-- mask the asserted properties.
+CREATE FUNCTION pg_temp.explain_json(
+    query text,
+    options text DEFAULT 'ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF'
+) RETURNS jsonb
 LANGUAGE plpgsql AS $$
 DECLARE
     plan jsonb;
+    option_list text;
 BEGIN
-    EXECUTE format('EXPLAIN (%s, FORMAT JSON) %s', options, query) INTO plan;
+    option_list := CASE
+        WHEN options IS NULL OR btrim(options) = '' THEN 'FORMAT JSON'
+        ELSE options || ', FORMAT JSON'
+    END;
+    EXECUTE format('EXPLAIN (%s) %s', option_list, query) INTO plan;
     RETURN plan;
 END;
 $$;

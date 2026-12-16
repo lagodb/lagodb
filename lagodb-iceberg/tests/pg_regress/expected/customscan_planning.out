@@ -2,8 +2,8 @@
 -- CUSTOMSCAN PLANNING
 --
 -- Managed Iceberg CustomScan path eligibility, security and join-clause
--- movability gates, scan-tuple projection layouts, and plan-reference
--- (rtoffset) remapping.
+-- movability gates, scan-tuple projection layouts, plan-reference (rtoffset)
+-- remapping, and native Table AM SeqScan fallback.
 --
 -- Scope and boundaries:
 --   - Managed tables (USING iceberg) only; foreign Iceberg tables use the
@@ -744,6 +744,94 @@ ORDER BY o.id, sub.k, sub.payload;
  102 | 102 | lake_102
 (2 rows)
 
+--
+-- Native Table AM SeqScan lifecycle (customscan_mode = 'off')
+--
+SET lagodb.customscan_mode = 'off';
+-- Empty managed table scan (no snapshot / no data files).
+CREATE TABLE empty_seqscan_lake (id integer) USING iceberg;
+EXPLAIN (COSTS OFF)
+SELECT id FROM empty_seqscan_lake;
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on empty_seqscan_lake
+(1 row)
+
+SELECT id FROM empty_seqscan_lake;
+ id 
+----
+(0 rows)
+
+-- Unparameterized Nested Loop Left Join rescans the inner SeqScan directly
+-- across every outer row without Materialize shielding scan_rescan.
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_material = off;
+EXPLAIN (COSTS OFF)
+SELECT o.id, l.k, l.payload
+FROM rto_outer o
+LEFT JOIN rto_lake l ON l.k = o.id
+ORDER BY o.id, l.k;
+             QUERY PLAN              
+-------------------------------------
+ Sort
+   Sort Key: o.id, l.k
+   ->  Nested Loop Left Join
+         Join Filter: (l.k = o.id)
+         ->  Seq Scan on rto_outer o
+         ->  Seq Scan on rto_lake l
+(6 rows)
+
+SELECT o.id, l.k, l.payload
+FROM rto_outer o
+LEFT JOIN rto_lake l ON l.k = o.id
+ORDER BY o.id, l.k;
+ id  |  k  | payload  
+-----+-----+----------
+   3 |   3 | lake_3
+  50 |     | 
+ 102 | 102 | lake_102
+(3 rows)
+
+RESET enable_material;
+RESET enable_mergejoin;
+RESET enable_hashjoin;
+-- ExecSupportsBackwardScan treats SeqScan as backward-capable, so a SCROLL
+-- cursor reaches scan_getnextslot(Backward) directly and must be rejected;
+-- ORDER BY inserts Sort above the scan and supports backward fetches.
+CREATE TABLE seqscan_cursor_lake (k integer) USING iceberg;
+INSERT INTO seqscan_cursor_lake VALUES (1), (2);
+BEGIN;
+DECLARE seq_scroll SCROLL CURSOR FOR SELECT k FROM seqscan_cursor_lake;
+FETCH FORWARD 2 FROM seq_scroll;
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+FETCH BACKWARD 1 FROM seq_scroll;
+ERROR:  Iceberg table scans do not support backward fetches
+ROLLBACK;
+BEGIN;
+DECLARE sorted_scroll SCROLL CURSOR FOR
+SELECT k FROM seqscan_cursor_lake ORDER BY k;
+FETCH ALL FROM sorted_scroll;
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+FETCH BACKWARD ALL FROM sorted_scroll;
+ k 
+---
+ 2
+ 1
+(2 rows)
+
+CLOSE sorted_scroll;
+COMMIT;
 --
 -- Cleanup
 --

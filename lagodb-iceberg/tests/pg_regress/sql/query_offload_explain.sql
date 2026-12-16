@@ -23,18 +23,6 @@ CREATE SCHEMA query_offload_explain;
 SET search_path = query_offload_explain, public;
 \i include/explain_text.sql
 
--- As in join_hash.sql, structured EXPLAIN is read as a document so that one
--- property can be checked without snapshotting the whole plan.
-CREATE FUNCTION pg_temp.explain_json(query text, options text) RETURNS jsonb
-LANGUAGE plpgsql AS $$
-DECLARE
-    plan jsonb;
-BEGIN
-    EXECUTE format('EXPLAIN (%s, FORMAT JSON) %s', options, query) INTO plan;
-    RETURN plan;
-END;
-$$;
-
 SET lagodb.query_batch_rows = 2;
 SET lagodb.customscan_mode = 'off';
 SET lagodb.query_offload_mode = 'force';

@@ -1,19 +1,18 @@
--- Caller supplies object_tablespace. This include reads the shared fixture and
--- exports LAGODB_REGRESS_TABLESPACE_PATH for teardown by the caller.
+-- Caller supplies object_tablespace. This include reads the shared fixture,
+-- creates an exclusive tablespace directory, and exports
+-- LAGODB_REGRESS_TABLESPACE_PATH for rmdir teardown by the caller.
 SELECT endpoint AS object_endpoint, bucket AS object_bucket,
        region AS object_region,
        access_key_id AS object_access_key,
-       secret_access_key AS object_secret_key
+       secret_access_key AS object_secret_key,
+       '/tmp/iceberg_' || :'object_tablespace' || '_' || gen_random_uuid()
+           AS object_tablespace_path
 FROM lagodb_regress.object_storage_fixture
 \gset
 
-SET client_min_messages = warning;
 DROP TABLESPACE IF EXISTS :"object_tablespace";
-RESET client_min_messages;
-\set object_tablespace_path /tmp/iceberg_ :object_tablespace
 \setenv LAGODB_REGRESS_TABLESPACE_PATH :object_tablespace_path
 \! mkdir -p "$LAGODB_REGRESS_TABLESPACE_PATH"
-\! rm -rf "$LAGODB_REGRESS_TABLESPACE_PATH"/*
 CREATE TABLESPACE :"object_tablespace" LOCATION :'object_tablespace_path';
 SELECT replace(:'object_tablespace', '_', '-') || '-' || gen_random_uuid()
        AS object_volume

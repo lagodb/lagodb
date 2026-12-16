@@ -33,12 +33,18 @@
 
 -- Two local tablespaces: local_a holds explicit non-default Iceberg tables;
 -- local_b serves as an empty relocation target for ALTER DATABASE SET TABLESPACE.
-\! mkdir -p /tmp/iceberg_regress_db_policy_local_a /tmp/iceberg_regress_db_policy_local_b
-\! rm -rf /tmp/iceberg_regress_db_policy_local_a/* /tmp/iceberg_regress_db_policy_local_b/*
+SELECT '/tmp/iceberg_regress_db_policy_local_a_' || gen_random_uuid()
+           AS local_a_dir,
+       '/tmp/iceberg_regress_db_policy_local_b_' || gen_random_uuid()
+           AS local_b_dir
+\gset
+\setenv LAGODB_REGRESS_LOCAL_A_DIR :local_a_dir
+\setenv LAGODB_REGRESS_LOCAL_B_DIR :local_b_dir
+\! mkdir -p "$LAGODB_REGRESS_LOCAL_A_DIR" "$LAGODB_REGRESS_LOCAL_B_DIR"
 CREATE TABLESPACE regress_db_policy_local_a
-    LOCATION '/tmp/iceberg_regress_db_policy_local_a';
+    LOCATION :'local_a_dir';
 CREATE TABLESPACE regress_db_policy_local_b
-    LOCATION '/tmp/iceberg_regress_db_policy_local_b';
+    LOCATION :'local_b_dir';
 
 -- Template status prevents background workers from connecting during clone
 -- and relocation checks.
@@ -222,4 +228,4 @@ DROP DATABASE iceberg_policy_source WITH (FORCE);
 DROP TABLESPACE regress_db_policy_local_b;
 DROP TABLESPACE regress_db_policy_local_a;
 DROP TABLESPACE :"object_tablespace";
-\! rm -rf "$LAGODB_REGRESS_TABLESPACE_PATH" /tmp/iceberg_regress_db_policy_local_a /tmp/iceberg_regress_db_policy_local_b
+\! rmdir "$LAGODB_REGRESS_TABLESPACE_PATH" "$LAGODB_REGRESS_LOCAL_A_DIR" "$LAGODB_REGRESS_LOCAL_B_DIR"

@@ -595,5 +595,5 @@ ORDER BY extension_name, worker_name;
 --
 
 DROP TABLESPACE :"object_tablespace";
-\! rm -rf "$LAGODB_REGRESS_TABLESPACE_PATH"
+\! rmdir "$LAGODB_REGRESS_TABLESPACE_PATH"
 DROP EXTENSION lagodb_iceberg CASCADE;

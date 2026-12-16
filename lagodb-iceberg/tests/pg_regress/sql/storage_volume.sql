@@ -1,10 +1,43 @@
+--
+-- STORAGE_VOLUME
+--
+-- lagodb_base storage-volume administration, background-worker registry reload
+-- and credential replacement, real object-store I/O probing, immutable
+-- tablespace binding and DDL placement rules (relations and PostgreSQL
+-- database directories), and tablespace-drop retirement lifecycle.
+--
+-- Scope vs. sibling regression suites:
+--   * storage_volume.sql covers the lagodb-storage singleton worker, volume
+--     registry reloads, credential replacement, probe_storage_volume I/O,
+--     tablespace binding/DDL/database-directory guards, and retirement state.
+--   * database_storage_policy.sql covers managed Iceberg CREATE DATABASE ...
+--     TEMPLATE and ALTER DATABASE ... SET TABLESPACE storage-ownership guards.
+--   * object_cleanup.sql covers managed Iceberg remote DROP/TRUNCATE cleanup
+--     and lagodb.maintenance_queue semantics.
+--   * worker.sql covers lagodb_base database-local worker supervision and
+--     cancellation.
+--
+-- Managed vs. foreign tables:
+--   Storage volumes back tablespaces for managed Iceberg tables; plain heap
+--   tables cannot enter volume-backed tablespaces. Foreign Iceberg tables use
+--   FDW server/user-mapping options and are covered in iceberg_fdw_*.sql.
+--
 
--- Storage volume registry reload and replacement.
+DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
+CREATE EXTENSION lagodb_iceberg;
+CREATE SCHEMA storage_volume_test;
+SET search_path = storage_volume_test, public;
+
+-- ============================================================================
+-- Storage service worker, IPC socket, and default GUC.
+-- ============================================================================
+
 -- The storage process starts before database-local extension workers and loads
 -- its desired registry exclusively from the machine-managed volume snapshot.
-SELECT count(*) = 1 AS worker_running
+SELECT backend_type, count(*) AS workers
 FROM pg_stat_activity
-WHERE backend_type = 'lagodb-storage';
+WHERE backend_type = 'lagodb-storage'
+GROUP BY backend_type;
 
 SELECT current_setting('data_directory') || '/lagodb/storage.sock'
        AS lagodb_regress_storage_socket
@@ -13,22 +46,16 @@ SELECT current_setting('data_directory') || '/lagodb/storage.sock'
 \! test -S "$LAGODB_REGRESS_STORAGE_SOCKET" && echo "socket_exists: true" || echo "socket_exists: false"
 \setenv LAGODB_REGRESS_STORAGE_SOCKET
 
-SELECT current_setting(
-           'lagodb.storage_volume_retirement_grace_period_seconds'
-) = '604800' AS volume_retirement_grace_period_default;
+SHOW lagodb.storage_volume_retirement_grace_period_seconds;
 
-SELECT loaded_volume_count AS loaded_before
-FROM lagodb.storage_service_status
-\gset
+-- ============================================================================
+-- Registry reload, rename, credential replacement, and object I/O probe.
+-- ============================================================================
 
-CREATE TEMP TABLE storage_volume_reload_baseline AS
-SELECT reload_generation,
-       loaded_volume_count::bigint AS initial_loaded_volume_count
-FROM lagodb.storage_service_status;
-
-CREATE FUNCTION pg_temp.storage_volume_wait_for_reload(
-    require_loaded boolean,
-    require_replacement boolean
+CREATE FUNCTION pg_temp.wait_for_storage_reload(
+    min_generation bigint,
+    min_loaded bigint DEFAULT 0,
+    require_replacement boolean DEFAULT false
 ) RETURNS void
 LANGUAGE plpgsql
 AS $$
@@ -41,17 +68,8 @@ BEGIN
         INTO current_status
         FROM lagodb.storage_service_status;
 
-        EXIT WHEN current_status.reload_generation > (
-                      SELECT reload_generation
-                      FROM storage_volume_reload_baseline
-                  )
-                  AND (
-                      NOT require_loaded
-                      OR current_status.loaded_volume_count >= (
-                          SELECT initial_loaded_volume_count + 1
-                          FROM storage_volume_reload_baseline
-                      )
-                  )
+        EXIT WHEN current_status.reload_generation > min_generation
+                  AND current_status.loaded_volume_count >= min_loaded
                   AND (
                       NOT require_replacement
                       OR current_status.last_reload_replaced >= 1
@@ -71,11 +89,19 @@ BEGIN
 END
 $$;
 
-SET client_min_messages = warning;
+SELECT reload_generation AS gen_before,
+       loaded_volume_count AS loaded_before
+FROM lagodb.storage_service_status
+\gset
+
 DROP TABLESPACE IF EXISTS iceberg_volume_reload;
-RESET client_min_messages;
-\! mkdir -p /tmp/lagodb_iceberg_regress_reload
-CREATE TABLESPACE iceberg_volume_reload LOCATION '/tmp/lagodb_iceberg_regress_reload';
+SELECT '/tmp/lagodb_iceberg_regress_reload_' || gen_random_uuid()
+       AS reload_tablespace_dir
+\gset
+\setenv LAGODB_REGRESS_RELOAD_DIR :reload_tablespace_dir
+\! mkdir -p "$LAGODB_REGRESS_RELOAD_DIR"
+CREATE TABLESPACE iceberg_volume_reload
+    LOCATION :'reload_tablespace_dir';
 
 SELECT format('s3://%s/storage-volume-credentials/', bucket) AS credential_location,
        jsonb_build_object(
@@ -102,99 +128,115 @@ SELECT lagodb.create_storage_volume(
 ) AS created_name
 \gset
 
-SELECT count(*) = 1 AS config_visible
+SELECT provider, credential_type, lifecycle, bound_tablespace_name, binding_present
+FROM lagodb.storage_volumes
+WHERE storage_volume_name = :'volume_name';
+
+SELECT internal_volume_id AS volume_id
 FROM lagodb.storage_volumes
 WHERE storage_volume_name = :'volume_name'
-  AND provider = 's3'
-  AND credential_type = 'anonymous'
-  AND bound_tablespace_oid IS NOT NULL;
+\gset
 
-SELECT pg_temp.storage_volume_wait_for_reload(true, false);
+SELECT pg_temp.wait_for_storage_reload(:gen_before, :loaded_before + 1, false);
 
-SELECT loaded_volume_count >= :loaded_before::bigint + 1
-           AND last_error IS NULL AS registry_loaded
+SELECT loaded_volume_count >= :loaded_before + 1 AS loaded_increased,
+       last_error
 FROM lagodb.storage_service_status;
 
+-- Renaming a storage volume updates its external name while preserving its
+-- internal identity.
 SELECT :'volume_name' || '-renamed' AS renamed_volume
 \gset
 SELECT lagodb.rename_storage_volume(:'volume_name', :'renamed_volume');
-SELECT count(*) = 1 AS rename_visible
+SELECT provider, credential_type, lifecycle, bound_tablespace_name,
+       internal_volume_id = :'volume_id' AS id_preserved
 FROM lagodb.storage_volumes
-WHERE storage_volume_name = :'renamed_volume'
-  AND internal_volume_id IS NOT NULL;
+WHERE storage_volume_name = :'renamed_volume';
 
-UPDATE storage_volume_reload_baseline AS baseline
-SET reload_generation = status.reload_generation
-FROM lagodb.storage_service_status AS status;
+-- Volume mutations are nontransactional and cannot run in a transaction block.
+BEGIN;
+SELECT lagodb.rename_storage_volume(:'renamed_volume', :'volume_name');
+ROLLBACK;
+
+-- Replacing credentials publishes a new backend entry for the same volume.
+SELECT reload_generation AS gen_before
+FROM lagodb.storage_service_status
+\gset
 
 SELECT lagodb.update_storage_volume_credentials(
     :'renamed_volume',
     :'volume_credentials'::jsonb
 );
-SELECT count(*) = 1 AS credential_update_visible
+SELECT provider, credential_type, lifecycle, binding_present
 FROM lagodb.storage_volumes
-WHERE storage_volume_name = :'renamed_volume'
-  AND credential_type = 'aws';
+WHERE storage_volume_name = :'renamed_volume';
 
-SELECT pg_temp.storage_volume_wait_for_reload(true, true);
+SELECT pg_temp.wait_for_storage_reload(:gen_before, :loaded_before + 1, true);
 
-SELECT loaded_volume_count >= :loaded_before::bigint + 1
-           AND last_reload_replaced >= 1
-           AND last_error IS NULL AS replacement_loaded
+SELECT loaded_volume_count >= :loaded_before + 1 AS loaded_increased,
+       last_reload_replaced >= 1 AS replaced,
+       last_error
 FROM lagodb.storage_service_status;
 
-UPDATE storage_volume_reload_baseline AS baseline
-SET reload_generation = status.reload_generation
-FROM lagodb.storage_service_status AS status;
+-- Explicit reload advances the generation without error.
+SELECT reload_generation AS gen_before
+FROM lagodb.storage_service_status
+\gset
 
 SELECT lagodb.reload_storage_volumes();
+SELECT pg_temp.wait_for_storage_reload(:gen_before, 0, false);
 
-SELECT pg_temp.storage_volume_wait_for_reload(false, false);
+SELECT reload_generation > :gen_before AS generation_advanced,
+       last_error
+FROM lagodb.storage_service_status;
 
 -- The AWS access-key configuration must perform actual object I/O.
-SELECT list_succeeded AND write_succeeded AND read_succeeded
-       AND delete_succeeded AND succeeded AND error IS NULL AS aws_probe_ok
+SELECT list_succeeded, write_succeeded, read_succeeded, delete_succeeded,
+       succeeded, error
 FROM lagodb.probe_storage_volume(:'renamed_volume');
 
-SELECT count(*) = 1 AS worker_still_running
+SELECT backend_type, count(*) AS workers
 FROM pg_stat_activity
-WHERE backend_type = 'lagodb-storage';
+WHERE backend_type = 'lagodb-storage'
+GROUP BY backend_type;
 
-DROP FUNCTION pg_temp.storage_volume_wait_for_reload(boolean, boolean);
-DROP TABLE storage_volume_reload_baseline;
-
+DROP FUNCTION pg_temp.wait_for_storage_reload(bigint, bigint, boolean);
 DROP TABLESPACE iceberg_volume_reload;
+\! rmdir "$LAGODB_REGRESS_RELOAD_DIR"
 
--- Tablespace binding and DDL rules.
+-- ============================================================================
+-- Tablespace binding, database directory placement, and DDL rules.
+-- ============================================================================
 
--- Storage-volume-backed tablespace DDL rules.
-\! mkdir -p /tmp/lagodb_iceberg_regress_guard_dist
-\! rm -rf /tmp/lagodb_iceberg_regress_guard_dist/*
-\! mkdir -p /tmp/lagodb_iceberg_regress_guard_native
-\! rm -rf /tmp/lagodb_iceberg_regress_guard_native/*
-
-SET client_min_messages = warning;
 DROP TABLESPACE IF EXISTS iceberg_guard_dist;
 DROP TABLESPACE IF EXISTS iceberg_guard_dist_renamed;
 DROP TABLESPACE IF EXISTS iceberg_guard_native;
-RESET client_min_messages;
+SELECT '/tmp/lagodb_iceberg_regress_guard_dist_' || gen_random_uuid()
+           AS guard_dist_dir,
+       '/tmp/lagodb_iceberg_regress_guard_native_' || gen_random_uuid()
+           AS guard_native_dir
+\gset
+\setenv LAGODB_REGRESS_GUARD_DIST_DIR :guard_dist_dir
+\setenv LAGODB_REGRESS_GUARD_NATIVE_DIR :guard_native_dir
+\! mkdir -p "$LAGODB_REGRESS_GUARD_DIST_DIR" "$LAGODB_REGRESS_GUARD_NATIVE_DIR"
 
 SELECT 'regress-guard-' || gen_random_uuid() AS volume_name
 \gset
 CREATE TABLESPACE iceberg_guard_dist
-LOCATION '/tmp/lagodb_iceberg_regress_guard_dist';
--- Binding cannot change the storage semantics of an existing relation.
-\set VERBOSITY terse
+    LOCATION :'guard_dist_dir';
+
+-- Binding rejects built-in tablespaces and tablespaces that already hold
+-- relations (including storage-less partitioned tables).
 SELECT lagodb.create_storage_volume(:'volume_name', 'pg_default', 's3://tablespace-guard-regress/root');
 SELECT lagodb.create_storage_volume(:'volume_name', 'pg_global', 's3://tablespace-guard-regress/root');
+
 CREATE TABLE binding_occupied (id integer) TABLESPACE iceberg_guard_dist;
 SELECT lagodb.create_storage_volume(:'volume_name', 'iceberg_guard_dist', 's3://tablespace-guard-regress/root');
 DROP TABLE binding_occupied;
+
 CREATE TABLE binding_occupied (id integer) PARTITION BY RANGE (id) TABLESPACE iceberg_guard_dist;
 SELECT lagodb.create_storage_volume(:'volume_name', 'iceberg_guard_dist', 's3://tablespace-guard-regress/root');
 DROP TABLE binding_occupied;
-\set VERBOSITY default
-
 
 SELECT lagodb.create_storage_volume(
     :'volume_name',
@@ -204,12 +246,15 @@ SELECT lagodb.create_storage_volume(
     '{"region":"us-east-1"}'::jsonb
 ) AS ignored
 \gset
--- Repeating the same binding leaves its identity and lifecycle unchanged.
+
+-- Repeating the same binding is idempotent and leaves identity and lifecycle
+-- unchanged.
 SELECT internal_volume_id AS binding_id,
        bound_tablespace_oid AS binding_tablespace_oid
 FROM lagodb.storage_volumes
 WHERE storage_volume_name = :'volume_name'
 \gset
+
 SELECT lagodb.create_storage_volume(
     :'volume_name',
     'iceberg_guard_dist',
@@ -218,52 +263,59 @@ SELECT lagodb.create_storage_volume(
     '{"region":"us-east-1"}'::jsonb
 ) AS ignored
 \gset
-SELECT internal_volume_id = :'binding_id'
-       AND bound_tablespace_oid = :'binding_tablespace_oid'
-       AND lifecycle = 'bound'
-       AND binding_present AS binding_unchanged
+
+SELECT lifecycle,
+       bound_tablespace_name,
+       binding_present,
+       internal_volume_id = :'binding_id' AS id_unchanged,
+       bound_tablespace_oid = :'binding_tablespace_oid' AS oid_unchanged
 FROM lagodb.storage_volumes
 WHERE storage_volume_name = :'volume_name';
 
 CREATE TABLESPACE iceberg_guard_native
-LOCATION '/tmp/lagodb_iceberg_regress_guard_native';
--- A database default tablespace cannot change its storage semantics.
-CREATE DATABASE iceberg_binding_default TEMPLATE template0 TABLESPACE iceberg_guard_native;
-\set VERBOSITY terse
-SELECT lagodb.create_storage_volume(:'volume_name' || '-database', 'iceberg_guard_native', 's3://tablespace-guard-regress/root');
-\set VERBOSITY default
+    LOCATION :'guard_native_dir';
+
+-- A database default tablespace cannot be bound to a storage volume, and
+-- object-backed tablespaces cannot store PostgreSQL database directories.
+CREATE DATABASE iceberg_binding_default
+    TEMPLATE template0 TABLESPACE iceberg_guard_native;
+SELECT lagodb.create_storage_volume(
+    :'volume_name' || '-database',
+    'iceberg_guard_native',
+    's3://tablespace-guard-regress/root'
+);
+CREATE DATABASE iceberg_object_db
+    TEMPLATE template0 TABLESPACE iceberg_guard_dist;
+ALTER DATABASE iceberg_binding_default
+    SET TABLESPACE iceberg_guard_dist;
 DROP DATABASE iceberg_binding_default;
 
-
--- Rename and native SET/RESET remain PostgreSQL operations.
+-- Tablespace rename and native SET/RESET remain PostgreSQL operations.
 ALTER TABLESPACE iceberg_guard_dist RENAME TO iceberg_guard_dist_renamed;
-SELECT count(*) = 1 AS rename_allowed
+SELECT tablespace.spcname,
+       volume.bound_tablespace_name,
+       volume.lifecycle,
+       volume.binding_present
 FROM lagodb.storage_volumes AS volume
 JOIN pg_tablespace AS tablespace
   ON tablespace.oid = volume.bound_tablespace_oid
-WHERE volume.storage_volume_name = :'volume_name'
-  AND tablespace.spcname = 'iceberg_guard_dist_renamed'
-  AND volume.binding_present;
+WHERE volume.storage_volume_name = :'volume_name';
 
 -- Binding options are immutable, and native relations cannot enter a volume.
-CREATE TABLE storage_volume_move_candidate (id integer);
-\set VERBOSITY terse
+CREATE TABLE move_candidate (id integer);
 ALTER TABLESPACE iceberg_guard_dist_renamed SET (storage_volume = 'another-volume');
 ALTER TABLESPACE iceberg_guard_dist_renamed SET (lagodb_volume_id = 999);
-CREATE TABLE storage_volume_local_table (id integer) TABLESPACE iceberg_guard_dist_renamed;
-CREATE TABLE storage_volume_local_ctas TABLESPACE iceberg_guard_dist_renamed AS SELECT 1 AS id;
-ALTER TABLE storage_volume_move_candidate SET TABLESPACE iceberg_guard_dist_renamed;
-\set VERBOSITY default
-DROP TABLE storage_volume_move_candidate;
+CREATE TABLE local_table (id integer) TABLESPACE iceberg_guard_dist_renamed;
+CREATE TABLE local_ctas TABLESPACE iceberg_guard_dist_renamed AS SELECT 1 AS id;
+ALTER TABLE move_candidate SET TABLESPACE iceberg_guard_dist_renamed;
+DROP TABLE move_candidate;
 
 -- Actual tablespace migration of Iceberg storage is rejected by the TableAM;
 -- same-tablespace MoveAll remains a PostgreSQL no-op.
-CREATE TABLE storage_volume_iceberg_move_candidate (id integer) USING iceberg;
-\set VERBOSITY terse
-ALTER TABLE storage_volume_iceberg_move_candidate SET TABLESPACE iceberg_guard_native;
+CREATE TABLE iceberg_move_candidate (id integer) USING iceberg;
+ALTER TABLE iceberg_move_candidate SET TABLESPACE iceberg_guard_native;
 ALTER TABLE ALL IN TABLESPACE pg_default SET TABLESPACE pg_default;
-\set VERBOSITY default
-DROP TABLE storage_volume_iceberg_move_candidate;
+DROP TABLE iceberg_move_candidate;
 
 -- Native options take effect and can be cleared on both kinds of tablespace.
 ALTER TABLESPACE iceberg_guard_dist_renamed SET (seq_page_cost = 1.25);
@@ -272,54 +324,34 @@ SELECT spcname, spcoptions
 FROM pg_tablespace
 WHERE spcname IN ('iceberg_guard_dist_renamed', 'iceberg_guard_native')
 ORDER BY spcname;
+
 ALTER TABLESPACE iceberg_guard_dist_renamed RESET (seq_page_cost);
 ALTER TABLESPACE iceberg_guard_native RESET (seq_page_cost);
-SELECT spcname, spcoptions IS NULL AS options_cleared
+SELECT spcname, spcoptions
 FROM pg_tablespace
 WHERE spcname IN ('iceberg_guard_dist_renamed', 'iceberg_guard_native')
 ORDER BY spcname;
 
+-- ============================================================================
+-- Tablespace-drop retirement lifecycle and cleanup.
+-- ============================================================================
+
+-- Dropping a volume-backed tablespace retires its volume and records the
+-- dropped tablespace OID plus retirement grace window.
 DROP TABLESPACE iceberg_guard_dist_renamed;
 DROP TABLESPACE iceberg_guard_native;
 
--- Storage-volume binding metadata and drop lifecycle.
-\! mkdir -p /tmp/lagodb_iceberg_regress_spc
-\! rm -rf /tmp/lagodb_iceberg_regress_spc/*
-SET client_min_messages = warning;
-DROP TABLESPACE IF EXISTS iceberg_volume_test;
-RESET client_min_messages;
-
-SELECT 'regress-tablespace-' || gen_random_uuid() AS volume_name
-\gset
-CREATE TABLESPACE iceberg_volume_test
-LOCATION '/tmp/lagodb_iceberg_regress_spc';
-
-SELECT lagodb.create_storage_volume(
-    :'volume_name',
-    'iceberg_volume_test',
-    's3://tablespace-option-regress/root',
-    '{"type":"anonymous"}'::jsonb,
-    '{"region":"us-east-1"}'::jsonb
-) AS ignored
-\gset
-
-
-SELECT count(*) = 1 AS binding_visible
-FROM lagodb.storage_volumes AS volume
-JOIN pg_tablespace AS tablespace
-  ON tablespace.oid = volume.bound_tablespace_oid
-WHERE volume.storage_volume_name = :'volume_name'
-  AND tablespace.spcname = 'iceberg_volume_test';
-
-DROP TABLESPACE iceberg_volume_test;
-SELECT count(*) = 1 AS retirement_visible_after_drop
+SELECT lifecycle,
+       bound_tablespace_oid,
+       bound_tablespace_name,
+       binding_present,
+       retired_tablespace_oid = :'binding_tablespace_oid' AS retired_oid_matches,
+       marked_at IS NOT NULL AS has_marked_at,
+       purge_after > marked_at AS has_grace_window
 FROM lagodb.storage_volumes
-WHERE storage_volume_name = :'volume_name'
-  AND lifecycle = 'retiring'
-  AND bound_tablespace_oid IS NULL
-  AND retired_tablespace_oid IS NOT NULL
-  AND binding_present = false;
+WHERE storage_volume_name = :'volume_name';
 
-SET client_min_messages = warning;
-DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
-RESET client_min_messages;
+RESET search_path;
+DROP SCHEMA storage_volume_test CASCADE;
+DROP EXTENSION lagodb_iceberg CASCADE;
+\! rmdir "$LAGODB_REGRESS_GUARD_DIST_DIR" "$LAGODB_REGRESS_GUARD_NATIVE_DIR"

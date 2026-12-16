@@ -1,75 +1,158 @@
--- transaction_resources.sql
--- Tests the lifecycle of transaction-scoped storage resources on local tablespaces.
--- Verifies that abort cleans up data files and savepoint semantics work.
+--
+-- TRANSACTION_RESOURCES
+--
+-- Physical storage-resource lifecycle managed by StorageTransactionResource on
+-- both local and object-backed Iceberg tablespaces: transaction abort cleanup
+-- of newly written data and delete files, committed file retention, savepoint
+-- rollback isolation, RELEASE SAVEPOINT resource promotion on outer abort, and
+-- nested savepoint cleanup.
+--
+-- Scope vs. sibling regression suites:
+--   * transaction_resources.sql covers physical local file and remote S3
+--     object cleanup driven by StorageTransactionResource across transaction
+--     and savepoint boundaries.
+--   * metadata_tracking.sql covers logical iceberg.iceberg_metadata catalog
+--     pointer transitions, savepoint action-log history, isolation guards, and
+--     2PC rejection.
+--   * transactional_writes.sql covers DML/COPY frame aborts, same-transaction
+--     RowDelta visibility, cursors, and nested SPI command-ID ordering.
+--   * object_cleanup.sql covers table-level DROP/TRUNCATE cleanup and
+--     lagodb.maintenance_queue semantics.
+--   * table_ddl.sql covers subtransaction CREATE/DROP directory lifecycles.
+--
+-- Managed vs. foreign tables:
+--   Only managed Iceberg tables track local files and uploaded remote objects
+--   through StorageTransactionResource. Foreign Iceberg table transactions are
+--   covered in iceberg_fdw_writes.sql.
+--
+-- Export PGDATABASE for include/object_tablespace.sql and wait scripts.
+\setenv PGDATABASE :DBNAME
 DROP EXTENSION IF EXISTS lagodb_iceberg CASCADE;
 CREATE EXTENSION lagodb_iceberg;
-CREATE SCHEMA transaction_resources;
---
--- Test 1: Local DML abort deletes new data files
---
--- After a rolled-back INSERT, newly created data files must be removed.
-CREATE TABLE transaction_resources.abort_insert (id integer) USING iceberg;
-SELECT pg_relation_filepath('transaction_resources.abort_insert'::regclass) || '_iceberg' AS tbl_dir \gset
--- No data files before INSERT.
+CREATE SCHEMA transaction_resources_test;
+SET search_path = transaction_resources_test, public;
+-- ============================================================================
+-- Local tablespace: DML abort, commit retention, and UPDATE/DELETE rollback.
+-- ============================================================================
+CREATE TABLE abort_insert (id integer) USING iceberg;
+SELECT pg_relation_filepath('abort_insert'::regclass) || '_iceberg' AS tbl_dir \gset
 SELECT count(*) AS data_files_before_insert
-FROM pg_ls_dir(:'tbl_dir' || '/data', true, false) AS files(name)
-WHERE name LIKE '%.parquet';
+FROM pg_ls_dir(:'tbl_dir' || '/data', true, false);
  data_files_before_insert 
 --------------------------
                         0
 (1 row)
 
+-- Rolled-back INSERT writes a data file during the transaction and unlinks it
+-- on ROLLBACK.
 BEGIN;
-INSERT INTO transaction_resources.abort_insert SELECT g FROM generate_series(1, 100) AS g;
+INSERT INTO abort_insert SELECT g FROM generate_series(1, 100) AS g;
+SELECT count(*) AS data_files_before_abort
+FROM pg_ls_dir(:'tbl_dir' || '/data', true, false);
+ data_files_before_abort 
+-------------------------
+                       1
+(1 row)
+
 ROLLBACK;
--- After ROLLBACK, data files must be cleaned up
 SELECT count(*) AS data_files_after_abort
-FROM pg_ls_dir(:'tbl_dir' || '/data', true, false) AS files(name)
-WHERE name LIKE '%.parquet';
+FROM pg_ls_dir(:'tbl_dir' || '/data', true, false);
  data_files_after_abort 
 ------------------------
                       0
 (1 row)
 
--- Table should have zero rows
-SELECT count(*) AS rows_after_abort FROM transaction_resources.abort_insert;
+SELECT count(*) AS rows_after_abort FROM abort_insert;
  rows_after_abort 
 ------------------
                 0
 (1 row)
 
---
--- Test 2: Committed INSERT preserves data files
---
-INSERT INTO transaction_resources.abort_insert SELECT g FROM generate_series(1, 10) AS g;
-SELECT count(*) AS rows_after_commit FROM transaction_resources.abort_insert;
+-- Committed INSERT preserves its data file on disk.
+INSERT INTO abort_insert SELECT g FROM generate_series(1, 10) AS g;
+SELECT count(*) AS data_files_after_commit
+FROM pg_ls_dir(:'tbl_dir' || '/data', true, false);
+ data_files_after_commit 
+-------------------------
+                       1
+(1 row)
+
+SELECT count(*) AS rows_after_commit FROM abort_insert;
  rows_after_commit 
 -------------------
                 10
 (1 row)
 
---
--- Test 3: Savepoint rollback cleans only sub-transaction files
---
-CREATE TABLE transaction_resources.savepoint_cleanup (id integer) USING iceberg;
+-- Rolled-back UPDATE and DELETE clean up their new data/delete files without
+-- touching the committed file.
 BEGIN;
--- Outer INSERT (nest level 1)
-INSERT INTO transaction_resources.savepoint_cleanup VALUES (1), (2), (3);
-SAVEPOINT s1;
--- Inner INSERT (nest level 2)
-INSERT INTO transaction_resources.savepoint_cleanup VALUES (10), (20), (30);
--- Rollback inner savepoint - inner data files should be cleaned
-ROLLBACK TO SAVEPOINT s1;
--- Commit outer
-COMMIT;
--- Only outer rows survive
-SELECT count(*) AS rows_after_partial_rollback FROM transaction_resources.savepoint_cleanup;
- rows_after_partial_rollback 
------------------------------
-                           3
+UPDATE abort_insert SET id = id + 100 WHERE id <= 3;
+DELETE FROM abort_insert WHERE id = 10;
+SELECT count(*) AS data_files_before_mutation_abort
+FROM pg_ls_dir(:'tbl_dir' || '/data', true, false);
+ data_files_before_mutation_abort 
+----------------------------------
+                                4
 (1 row)
 
-SELECT * FROM transaction_resources.savepoint_cleanup ORDER BY id;
+ROLLBACK;
+SELECT count(*) AS data_files_after_mutation_abort
+FROM pg_ls_dir(:'tbl_dir' || '/data', true, false);
+ data_files_after_mutation_abort 
+---------------------------------
+                               1
+(1 row)
+
+SELECT count(*) AS rows_after_mutation_abort,
+       min(id) AS min_id,
+       max(id) AS max_id
+FROM abort_insert;
+ rows_after_mutation_abort | min_id | max_id 
+---------------------------+--------+--------
+                        10 |      1 |     10
+(1 row)
+
+-- ============================================================================
+-- Local tablespace: savepoint rollback, RELEASE promotion, and nesting.
+-- ============================================================================
+-- Savepoint rollback removes only the subtransaction's physical files.
+CREATE TABLE savepoint_cleanup (id integer) USING iceberg;
+SELECT pg_relation_filepath('savepoint_cleanup'::regclass) || '_iceberg' AS sp_dir \gset
+BEGIN;
+INSERT INTO savepoint_cleanup VALUES (1), (2), (3);
+SELECT count(*) AS files_in_outer
+FROM pg_ls_dir(:'sp_dir' || '/data', true, false);
+ files_in_outer 
+----------------
+              1
+(1 row)
+
+SAVEPOINT s1;
+INSERT INTO savepoint_cleanup VALUES (10), (20), (30);
+SELECT count(*) AS files_in_savepoint
+FROM pg_ls_dir(:'sp_dir' || '/data', true, false);
+ files_in_savepoint 
+--------------------
+                  2
+(1 row)
+
+ROLLBACK TO SAVEPOINT s1;
+SELECT count(*) AS files_after_sp_rollback
+FROM pg_ls_dir(:'sp_dir' || '/data', true, false);
+ files_after_sp_rollback 
+-------------------------
+                       1
+(1 row)
+
+COMMIT;
+SELECT count(*) AS files_after_sp_commit
+FROM pg_ls_dir(:'sp_dir' || '/data', true, false);
+ files_after_sp_commit 
+-----------------------
+                     1
+(1 row)
+
+SELECT id FROM savepoint_cleanup ORDER BY id;
  id 
 ----
   1
@@ -77,49 +160,69 @@ SELECT * FROM transaction_resources.savepoint_cleanup ORDER BY id;
   3
 (3 rows)
 
---
--- Test 4: Savepoint release + outer abort cleans all merged entries
---
-CREATE TABLE transaction_resources.release_abort (id integer) USING iceberg;
-SELECT pg_relation_filepath('transaction_resources.release_abort'::regclass) || '_iceberg' AS ra_dir \gset
+-- RELEASE SAVEPOINT promotes subtransaction resources so outer ROLLBACK cleans
+-- them up.
+CREATE TABLE release_abort (id integer) USING iceberg;
+SELECT pg_relation_filepath('release_abort'::regclass) || '_iceberg' AS ra_dir \gset
 BEGIN;
 SAVEPOINT s2;
-INSERT INTO transaction_resources.release_abort VALUES (100), (200);
--- Release promotes subtransaction resources to the parent
+INSERT INTO release_abort VALUES (100), (200);
 RELEASE SAVEPOINT s2;
--- Outer abort should clean all resources, including promoted resources
+SELECT count(*) AS files_after_release
+FROM pg_ls_dir(:'ra_dir' || '/data', true, false);
+ files_after_release 
+---------------------
+                   1
+(1 row)
+
 ROLLBACK;
--- Zero rows, data files cleaned
-SELECT count(*) AS rows_after_release_abort FROM transaction_resources.release_abort;
+SELECT count(*) AS files_after_release_abort
+FROM pg_ls_dir(:'ra_dir' || '/data', true, false);
+ files_after_release_abort 
+---------------------------
+                         0
+(1 row)
+
+SELECT count(*) AS rows_after_release_abort FROM release_abort;
  rows_after_release_abort 
 --------------------------
                         0
 (1 row)
 
-SELECT count(*) AS data_files_after_release_abort
-FROM pg_ls_dir(:'ra_dir' || '/data', true, false) AS files(name)
-WHERE name LIKE '%.parquet';
- data_files_after_release_abort 
---------------------------------
-                              0
+-- Nested savepoints remove only the innermost rolled-back level's files.
+CREATE TABLE nested_sp (id integer) USING iceberg;
+SELECT pg_relation_filepath('nested_sp'::regclass) || '_iceberg' AS nested_dir \gset
+BEGIN;
+INSERT INTO nested_sp VALUES (1);
+SAVEPOINT sp_outer;
+INSERT INTO nested_sp VALUES (2);
+SAVEPOINT sp_inner;
+INSERT INTO nested_sp VALUES (3);
+SELECT count(*) AS files_before_inner_rollback
+FROM pg_ls_dir(:'nested_dir' || '/data', true, false);
+ files_before_inner_rollback 
+-----------------------------
+                           3
 (1 row)
 
---
--- Test 5: Nested savepoints - only innermost is cleaned on rollback
---
-CREATE TABLE transaction_resources.nested_sp (id integer) USING iceberg;
-BEGIN;
-INSERT INTO transaction_resources.nested_sp VALUES (1);
-SAVEPOINT sp_outer;
-INSERT INTO transaction_resources.nested_sp VALUES (2);
-SAVEPOINT sp_inner;
-INSERT INTO transaction_resources.nested_sp VALUES (3);
--- Rollback only the innermost
 ROLLBACK TO SAVEPOINT sp_inner;
--- Row 3 is gone, rows 1 and 2 survive
-INSERT INTO transaction_resources.nested_sp VALUES (4);
+SELECT count(*) AS files_after_inner_rollback
+FROM pg_ls_dir(:'nested_dir' || '/data', true, false);
+ files_after_inner_rollback 
+----------------------------
+                          2
+(1 row)
+
+INSERT INTO nested_sp VALUES (4);
 COMMIT;
-SELECT * FROM transaction_resources.nested_sp ORDER BY id;
+SELECT count(*) AS files_after_nested_commit
+FROM pg_ls_dir(:'nested_dir' || '/data', true, false);
+ files_after_nested_commit 
+---------------------------
+                         3
+(1 row)
+
+SELECT id FROM nested_sp ORDER BY id;
  id 
 ----
   1
@@ -127,6 +230,174 @@ SELECT * FROM transaction_resources.nested_sp ORDER BY id;
   4
 (3 rows)
 
-SET client_min_messages = warning;
-DROP SCHEMA transaction_resources CASCADE;
-RESET client_min_messages;
+-- ============================================================================
+-- Object-backed tablespace: remote ObjectFile abort and savepoint cleanup.
+-- ============================================================================
+\set object_tablespace regress_tx_resources
+\i include/object_tablespace.sql
+-- Caller supplies object_tablespace. This include reads the shared fixture,
+-- creates an exclusive tablespace directory, and exports
+-- LAGODB_REGRESS_TABLESPACE_PATH for rmdir teardown by the caller.
+SELECT endpoint AS object_endpoint, bucket AS object_bucket,
+       region AS object_region,
+       access_key_id AS object_access_key,
+       secret_access_key AS object_secret_key,
+       '/tmp/iceberg_' || :'object_tablespace' || '_' || gen_random_uuid()
+           AS object_tablespace_path
+FROM lagodb_regress.object_storage_fixture
+\gset
+DROP TABLESPACE IF EXISTS :"object_tablespace";
+\setenv LAGODB_REGRESS_TABLESPACE_PATH :object_tablespace_path
+\! mkdir -p "$LAGODB_REGRESS_TABLESPACE_PATH"
+CREATE TABLESPACE :"object_tablespace" LOCATION :'object_tablespace_path';
+SELECT replace(:'object_tablespace', '_', '-') || '-' || gen_random_uuid()
+       AS object_volume
+\gset
+SELECT lagodb.create_storage_volume(
+    :'object_volume', :'object_tablespace', format('s3://%s', :'object_bucket'),
+    jsonb_build_object('type', 's3_access_key',
+                       'access_key_id', :'object_access_key',
+                       'secret_access_key', :'object_secret_key'),
+    jsonb_build_object('region', :'object_region', 'endpoint', :'object_endpoint',
+                       'allow_http', true)
+) AS object_created_volume
+\gset
+SELECT internal_volume_id AS object_volume_id
+FROM lagodb.storage_volumes WHERE storage_volume_name = :'object_volume'
+\gset
+\setenv LAGODB_REGRESS_VOLUME_ID :object_volume_id
+\setenv LAGODB_REGRESS_OBJECT_NAMESPACE :object_bucket
+\! bin/wait_for_object_store 30
+object_store_ready: true
+CREATE TABLE remote_tx (id integer)
+    USING iceberg TABLESPACE :"object_tablespace";
+SELECT regexp_replace(value, '^[^:]+://[^/]+/', '') || '/' AS remote_object_path
+FROM lagodb.table_option_values
+WHERE relid = 'remote_tx'::regclass AND name = 'location'
+\gset
+SELECT objects AS remote_objects_initial
+FROM lagodb.observe_object_tree(
+    :'object_volume_id', :'object_bucket', :'remote_object_path'
+);
+ remote_objects_initial 
+------------------------
+                      1
+(1 row)
+
+-- Uploaded objects are deleted on ROLLBACK TO SAVEPOINT and on outer ROLLBACK
+-- after RELEASE SAVEPOINT.
+BEGIN;
+INSERT INTO remote_tx VALUES (1), (2);
+SELECT objects AS remote_objects_in_outer
+FROM lagodb.observe_object_tree(
+    :'object_volume_id', :'object_bucket', :'remote_object_path'
+);
+ remote_objects_in_outer 
+-------------------------
+                       2
+(1 row)
+
+SAVEPOINT rs1;
+INSERT INTO remote_tx VALUES (10), (20);
+SELECT objects AS remote_objects_in_savepoint
+FROM lagodb.observe_object_tree(
+    :'object_volume_id', :'object_bucket', :'remote_object_path'
+);
+ remote_objects_in_savepoint 
+-----------------------------
+                           3
+(1 row)
+
+ROLLBACK TO SAVEPOINT rs1;
+SELECT objects AS remote_objects_after_sp_rollback
+FROM lagodb.observe_object_tree(
+    :'object_volume_id', :'object_bucket', :'remote_object_path'
+);
+ remote_objects_after_sp_rollback 
+----------------------------------
+                                2
+(1 row)
+
+SELECT id FROM remote_tx ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SAVEPOINT rs2;
+INSERT INTO remote_tx VALUES (30);
+RELEASE SAVEPOINT rs2;
+SELECT objects AS remote_objects_after_release
+FROM lagodb.observe_object_tree(
+    :'object_volume_id', :'object_bucket', :'remote_object_path'
+);
+ remote_objects_after_release 
+------------------------------
+                            3
+(1 row)
+
+SELECT id FROM remote_tx ORDER BY id;
+ id 
+----
+  1
+  2
+ 30
+(3 rows)
+
+ROLLBACK;
+SELECT objects AS remote_objects_after_abort
+FROM lagodb.observe_object_tree(
+    :'object_volume_id', :'object_bucket', :'remote_object_path'
+);
+ remote_objects_after_abort 
+----------------------------
+                          1
+(1 row)
+
+SELECT count(*) AS remote_rows_after_abort FROM remote_tx;
+ remote_rows_after_abort 
+-------------------------
+                       0
+(1 row)
+
+-- A committed write preserves the remote objects cleanly.
+INSERT INTO remote_tx VALUES (100), (200);
+SELECT objects AS remote_objects_after_commit
+FROM lagodb.observe_object_tree(
+    :'object_volume_id', :'object_bucket', :'remote_object_path'
+);
+ remote_objects_after_commit 
+-----------------------------
+                           5
+(1 row)
+
+SELECT id FROM remote_tx ORDER BY id;
+ id  
+-----
+ 100
+ 200
+(2 rows)
+
+-- Clean up remote objects via asynchronous DROP before removing the tablespace.
+DROP TABLE remote_tx;
+\setenv LAGODB_REGRESS_OBJECT_PATH :remote_object_path
+\! bin/wait_for_maintenance_item 30
+maintenance_complete: true
+SELECT objects AS remote_objects_after_drop
+FROM lagodb.observe_object_tree(
+    :'object_volume_id', :'object_bucket', :'remote_object_path'
+);
+ remote_objects_after_drop 
+---------------------------
+                         0
+(1 row)
+
+-- ============================================================================
+-- Cleanup
+-- ============================================================================
+RESET search_path;
+DROP SCHEMA transaction_resources_test CASCADE;
+DROP TABLESPACE :"object_tablespace";
+\! rmdir "$LAGODB_REGRESS_TABLESPACE_PATH"
+DROP EXTENSION lagodb_iceberg CASCADE;

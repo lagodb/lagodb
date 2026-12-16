@@ -109,6 +109,7 @@ SELECT count(*) AS rows_after_cancel FROM storage_socket_cancel_contexts_t;
 
 DROP TABLE storage_socket_cancel_contexts_t;
 DROP TABLESPACE :"object_tablespace";
+\! rmdir "$LAGODB_REGRESS_TABLESPACE_PATH"
 
 --
 -- Foreign REST socket and XACT_EVENT_COMMIT publication cancellation contexts
@@ -158,4 +159,3 @@ DROP SERVER rest_real CASCADE;
 
 DROP EXTENSION lagodb_iceberg CASCADE;
 DROP EXTENSION injection_points;
-\! rm -rf "$LAGODB_REGRESS_TABLESPACE_PATH"/*

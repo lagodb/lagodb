@@ -1,4 +1,23 @@
--- Table DDL, table options, and physical storage lifecycle.
+--
+-- TABLE_DDL
+--
+-- Managed Iceberg table creation, unlogged and temporary table lifecycles,
+-- physical storage subtransaction/RENAME behavior, table options (CREATE /
+-- ALTER SET / RESET), column type normalization across LIKE and inheritance,
+-- and unsupported column-type / DDL lifecycle guards.
+--
+-- Scope vs. sibling regression suites:
+--   * table_ddl.sql covers managed CREATE TABLE, unlogged/temporary tables,
+--     table options, LIKE/inheritance normalization, and local storage
+--     lifecycle.
+--   * schema_ddl.sql covers managed schema evolution (ADD/DROP/RENAME COLUMN,
+--     DROP NOT NULL), DDL hook non-interference, and dependency guards.
+--   * partitioned_table.sql covers managed partitioned table DDL and routing.
+--   * truncate.sql covers transactional TRUNCATE semantics and action ordering.
+--   * object_cleanup.sql covers remote object-backed DROP/TRUNCATE cleanup.
+--   * storage_volume.sql covers tablespace volume binding and placement rules.
+--   * iceberg_fdw_schema.sql covers foreign Iceberg table DDL and schemas.
+--
 --
 -- Extension bootstrap and missing access method
 --
@@ -55,6 +74,9 @@ SELECT (SELECT array_agg(id ORDER BY id) FROM unlogged_iceberg) AS table_rows,
  {10,20}    | {9}
 (1 row)
 
+-- Changing persistence of an existing Iceberg table is rejected.
+ALTER TABLE unlogged_iceberg SET LOGGED;
+ERROR:  ALTER TABLE SET LOGGED/UNLOGGED is not supported for Iceberg relations
 TRUNCATE unlogged_iceberg, unlogged_default_iceberg;
 SELECT (SELECT count(*) FROM unlogged_iceberg) AS table_rows,
        (SELECT count(*) FROM unlogged_default_iceberg) AS default_am_rows;
@@ -75,6 +97,55 @@ SELECT pg_stat_file(:'unlogged_table_root', true) IS NULL AS table_storage_remov
  t                     | t
 (1 row)
 
+--
+-- Temporary tables
+--
+CREATE TEMP TABLE temp_preserve_t (id integer) USING iceberg;
+INSERT INTO temp_preserve_t VALUES (1), (2);
+SELECT relname, relpersistence
+FROM pg_class
+WHERE oid = 'temp_preserve_t'::regclass;
+     relname     | relpersistence 
+-----------------+----------------
+ temp_preserve_t | t
+(1 row)
+
+SELECT id FROM temp_preserve_t ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SELECT pg_relation_filepath('temp_preserve_t'::regclass) || '_iceberg' AS temp_preserve_root \gset
+DROP TABLE temp_preserve_t;
+SELECT pg_stat_file(:'temp_preserve_root', true) IS NULL AS temp_storage_removed;
+ temp_storage_removed 
+----------------------
+ t
+(1 row)
+
+-- ON COMMIT DROP removes the physical directory when the transaction commits.
+BEGIN;
+CREATE TEMP TABLE temp_drop_t (id integer) USING iceberg ON COMMIT DROP;
+INSERT INTO temp_drop_t VALUES (7);
+SELECT id FROM temp_drop_t;
+ id 
+----
+  7
+(1 row)
+
+SELECT pg_relation_filepath('temp_drop_t'::regclass) || '_iceberg' AS temp_drop_root \gset
+COMMIT;
+SELECT pg_stat_file(:'temp_drop_root', true) IS NULL AS on_commit_drop_removed;
+ on_commit_drop_removed 
+------------------------
+ t
+(1 row)
+
+-- ON COMMIT DELETE ROWS is rejected.
+CREATE TEMP TABLE temp_delete_rows_t (id integer) USING iceberg ON COMMIT DELETE ROWS;
+ERROR:  Iceberg tables do not support ON COMMIT DELETE ROWS
 --
 -- Physical storage lifecycle: subtransactions and RENAME
 --
@@ -398,6 +469,11 @@ CREATE TABLE ddl_missing_like (LIKE missing_like_source) USING iceberg;
 ERROR:  relation "missing_like_source" does not exist
 \echo :LAST_ERROR_SQLSTATE
 42P01
+-- Unsupported LIKE source relation kinds are rejected before reading source types.
+CREATE SEQUENCE ddl_seq;
+CREATE TABLE ddl_bad_like (LIKE ddl_seq) USING iceberg;
+ERROR:  relation is not a supported LIKE source
+DROP SEQUENCE ddl_seq;
 -- A skipped non-Iceberg CREATE leaves no OID or lock for the Iceberg post-hook.
 CREATE TABLE ddl_existing_heap (id integer);
 CREATE TABLE IF NOT EXISTS ddl_existing_heap (id bigint) USING heap;
@@ -480,8 +556,8 @@ ALTER TABLE after_ctas_t SET TABLESPACE pg_default;
 --
 -- Cleanup
 --
-DROP SCHEMA table_ddl_test CASCADE;
 RESET search_path;
+DROP SCHEMA table_ddl_test CASCADE;
 -- Verify no orphaned option entries remain after dropping all tables.
 SELECT count(*) AS orphan_count FROM lagodb.table_options;
  orphan_count 

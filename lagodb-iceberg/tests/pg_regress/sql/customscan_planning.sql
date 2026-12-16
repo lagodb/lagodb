@@ -2,8 +2,8 @@
 -- CUSTOMSCAN PLANNING
 --
 -- Managed Iceberg CustomScan path eligibility, security and join-clause
--- movability gates, scan-tuple projection layouts, and plan-reference
--- (rtoffset) remapping.
+-- movability gates, scan-tuple projection layouts, plan-reference (rtoffset)
+-- remapping, and native Table AM SeqScan fallback.
 --
 -- Scope and boundaries:
 --   - Managed tables (USING iceberg) only; foreign Iceberg tables use the
@@ -431,6 +431,59 @@ LATERAL (
     OFFSET 0
 ) sub
 ORDER BY o.id, sub.k, sub.payload;
+
+--
+-- Native Table AM SeqScan lifecycle (customscan_mode = 'off')
+--
+
+SET lagodb.customscan_mode = 'off';
+
+-- Empty managed table scan (no snapshot / no data files).
+CREATE TABLE empty_seqscan_lake (id integer) USING iceberg;
+EXPLAIN (COSTS OFF)
+SELECT id FROM empty_seqscan_lake;
+SELECT id FROM empty_seqscan_lake;
+
+-- Unparameterized Nested Loop Left Join rescans the inner SeqScan directly
+-- across every outer row without Materialize shielding scan_rescan.
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_material = off;
+
+EXPLAIN (COSTS OFF)
+SELECT o.id, l.k, l.payload
+FROM rto_outer o
+LEFT JOIN rto_lake l ON l.k = o.id
+ORDER BY o.id, l.k;
+
+SELECT o.id, l.k, l.payload
+FROM rto_outer o
+LEFT JOIN rto_lake l ON l.k = o.id
+ORDER BY o.id, l.k;
+
+RESET enable_material;
+RESET enable_mergejoin;
+RESET enable_hashjoin;
+
+-- ExecSupportsBackwardScan treats SeqScan as backward-capable, so a SCROLL
+-- cursor reaches scan_getnextslot(Backward) directly and must be rejected;
+-- ORDER BY inserts Sort above the scan and supports backward fetches.
+CREATE TABLE seqscan_cursor_lake (k integer) USING iceberg;
+INSERT INTO seqscan_cursor_lake VALUES (1), (2);
+
+BEGIN;
+DECLARE seq_scroll SCROLL CURSOR FOR SELECT k FROM seqscan_cursor_lake;
+FETCH FORWARD 2 FROM seq_scroll;
+FETCH BACKWARD 1 FROM seq_scroll;
+ROLLBACK;
+
+BEGIN;
+DECLARE sorted_scroll SCROLL CURSOR FOR
+SELECT k FROM seqscan_cursor_lake ORDER BY k;
+FETCH ALL FROM sorted_scroll;
+FETCH BACKWARD ALL FROM sorted_scroll;
+CLOSE sorted_scroll;
+COMMIT;
 
 --
 -- Cleanup

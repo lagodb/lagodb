@@ -526,4 +526,4 @@ RESET search_path;
 DROP SCHEMA vacuum_test CASCADE;
 DROP TABLESPACE :"object_tablespace";
 DROP EXTENSION lagodb_iceberg CASCADE;
-\! rm -rf "$LAGODB_REGRESS_TABLESPACE_PATH"/*
+\! rmdir "$LAGODB_REGRESS_TABLESPACE_PATH"

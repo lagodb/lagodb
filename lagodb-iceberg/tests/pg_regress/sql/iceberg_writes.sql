@@ -13,7 +13,8 @@
 --   * iceberg_writes.sql covers managed Iceberg DML semantics, COPY into
 --     inheritance parents, and TM_SelfModified behavior across CustomScan and
 --     native SeqScan paths.
---   * insert_select.sql covers basic scalar and array type roundtrips.
+--   * type_conversion.sql covers scalar, array, nested, and boundary type
+--     roundtrips.
 --   * transactional_writes.sql covers savepoint/COPY aborts, same-transaction
 --     RowDelta visibility, cursors, and nested SPI command-ID ordering.
 --   * triggers.sql covers TriggerRowStore OLD/NEW images, AFTER/WHEN/disabled
