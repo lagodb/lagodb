@@ -140,7 +140,7 @@ ORDER BY value_bool NULLS LAST,
          value_numeric NULLS LAST;
 
 EXPLAIN (COSTS OFF)
-SELECT DISTINCT value_text,
+SELECT DISTINCT value_text_c,
                 value_date,
                 value_time,
                 value_timestamp,
@@ -148,7 +148,7 @@ SELECT DISTINCT value_text,
                 value_uuid,
                 value_bytea
 FROM distinct_basic
-ORDER BY value_text NULLS LAST,
+ORDER BY value_text_c NULLS LAST,
          value_date NULLS LAST,
          value_time NULLS LAST,
          value_timestamp NULLS LAST,
@@ -156,7 +156,7 @@ ORDER BY value_text NULLS LAST,
          value_uuid NULLS LAST,
          value_bytea NULLS LAST;
 
-SELECT DISTINCT value_text,
+SELECT DISTINCT value_text_c,
                 value_date,
                 value_time,
                 value_timestamp,
@@ -164,7 +164,7 @@ SELECT DISTINCT value_text,
                 value_uuid,
                 value_bytea
 FROM distinct_basic
-ORDER BY value_text NULLS LAST,
+ORDER BY value_text_c NULLS LAST,
          value_date NULLS LAST,
          value_time NULLS LAST,
          value_timestamp NULLS LAST,

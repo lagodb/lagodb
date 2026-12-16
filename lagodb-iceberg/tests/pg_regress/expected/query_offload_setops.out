@@ -443,7 +443,7 @@ ORDER BY warehouse, quantity;
 -- Append subquery members with computed projections and unpushed restrictions.
 -- ============================================================================
 CREATE TABLE branch_sale (
-    store_id character(4),
+    store_id character(4) COLLATE "C",
     amount numeric(7, 2),
     cost numeric(7, 2)
 ) USING iceberg;
@@ -480,13 +480,13 @@ FROM (
     ) AS s2
 ) AS u
 GROUP BY ROLLUP (channel, id)
-ORDER BY channel NULLS LAST, id NULLS LAST;
+ORDER BY channel COLLATE "C" NULLS LAST, id NULLS LAST;
                                           QUERY PLAN                                          
 ----------------------------------------------------------------------------------------------
- Sort
-   Sort Key: u.channel, u.id
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: UNION ALL.column1 ASC NULLS LAST, UNION ALL.column2 ASC NULLS LAST
          ->  Aggregate
                Grouping Sets: (), (UNION ALL.column1), (UNION ALL.column1, UNION ALL.column2)
                Aggregates: SUM(UNION ALL.column3), SUM(UNION ALL.column4)
@@ -531,7 +531,7 @@ FROM (
     ) AS s2
 ) AS u
 GROUP BY ROLLUP (channel, id)
-ORDER BY channel NULLS LAST, id NULLS LAST;
+ORDER BY channel COLLATE "C" NULLS LAST, id NULLS LAST;
  channel |   id    | sales |  net  
 ---------+---------+-------+-------
  store   | st:     |  4.00 |  3.00
@@ -568,12 +568,12 @@ FROM (
 ) AS combined
 WHERE total * 2 > limit_total
 ORDER BY a NULLS LAST, b NULLS LAST, total;
-                                                             QUERY PLAN                                                              
--------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: combined.a, combined.b, combined.total
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+                                                              QUERY PLAN                                                              
+--------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(UNION ALL.column1) ASC NULLS LAST, rtrim(UNION ALL.column2) ASC NULLS LAST, UNION ALL.column3 ASC NULLS LAST
          ->  UNION ALL
                ->  Projection
                      ->  Filter
@@ -644,13 +644,13 @@ FROM (
     ) AS w
 ) AS u
 GROUP BY channel
-ORDER BY channel;
+ORDER BY channel COLLATE "C";
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
- Sort
-   Sort Key: u.channel
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: UNION ALL.column1 ASC NULLS LAST
          ->  Aggregate
                Group Key: UNION ALL.column1
                Aggregates: COUNT(*)
@@ -687,7 +687,7 @@ FROM (
     ) AS w
 ) AS u
 GROUP BY channel
-ORDER BY channel;
+ORDER BY channel COLLATE "C";
  channel | rows 
 ---------+------
  store   |    3
@@ -699,8 +699,8 @@ ORDER BY channel;
 -- ============================================================================
 CREATE TABLE bpchar_set (
     id integer,
-    c4 character(4),
-    c8 character(8)
+    c4 character(4) COLLATE "C",
+    c8 character(8) COLLATE "C"
 ) USING iceberg;
 INSERT INTO bpchar_set VALUES
     (1, 'ab',   'ab'),
@@ -729,10 +729,10 @@ GROUP BY code
 ORDER BY code NULLS LAST;
                                            QUERY PLAN                                            
 -------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: u.code
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(UNION ALL.column1) ASC NULLS LAST
          ->  Materialize CTEs
                ->  CTE
                      CTE Name: cte1
@@ -794,12 +794,12 @@ FROM (
     SELECT c4 AS code FROM bpchar_set
 ) AS u
 ORDER BY code NULLS LAST;
-                    QUERY PLAN                     
----------------------------------------------------
- Sort
-   Sort Key: u.code
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(UNION.column1) ASC NULLS LAST
          ->  UNION
                ->  Projection
                      ->  Table Scan on bpchar_set
@@ -883,7 +883,7 @@ ORDER BY code;
 ---------------------------------------------------------------------------
  Unique
    ->  Sort
-         Sort Key: bpchar_set.c4
+         Sort Key: bpchar_set.c4 COLLATE "C"
          ->  Append
                ->  Custom Scan (lagodb-iceberg) on bpchar_set
                      Pushed Filter: (id <= 2)

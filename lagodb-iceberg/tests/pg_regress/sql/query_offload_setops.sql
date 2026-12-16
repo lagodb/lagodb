@@ -257,7 +257,7 @@ ORDER BY warehouse, quantity;
 -- ============================================================================
 
 CREATE TABLE branch_sale (
-    store_id character(4),
+    store_id character(4) COLLATE "C",
     amount numeric(7, 2),
     cost numeric(7, 2)
 ) USING iceberg;
@@ -296,7 +296,7 @@ FROM (
     ) AS s2
 ) AS u
 GROUP BY ROLLUP (channel, id)
-ORDER BY channel NULLS LAST, id NULLS LAST;
+ORDER BY channel COLLATE "C" NULLS LAST, id NULLS LAST;
 
 SELECT channel, id, sum(sales) AS sales, sum(net) AS net
 FROM (
@@ -322,7 +322,7 @@ FROM (
     ) AS s2
 ) AS u
 GROUP BY ROLLUP (channel, id)
-ORDER BY channel NULLS LAST, id NULLS LAST;
+ORDER BY channel COLLATE "C" NULLS LAST, id NULLS LAST;
 
 -- Append subquery members reading one column twice in reordered positions,
 -- with an outer restriction distributed by PostgreSQL onto the window subquery
@@ -391,7 +391,7 @@ FROM (
     ) AS w
 ) AS u
 GROUP BY channel
-ORDER BY channel;
+ORDER BY channel COLLATE "C";
 
 SELECT channel, count(*) AS rows
 FROM (
@@ -411,7 +411,7 @@ FROM (
     ) AS w
 ) AS u
 GROUP BY channel
-ORDER BY channel;
+ORDER BY channel COLLATE "C";
 
 -- ============================================================================
 -- character(n) width propagation, NULL::bpchar, and mixed-width boundaries.
@@ -419,8 +419,8 @@ ORDER BY channel;
 
 CREATE TABLE bpchar_set (
     id integer,
-    c4 character(4),
-    c8 character(8)
+    c4 character(4) COLLATE "C",
+    c8 character(8) COLLATE "C"
 ) USING iceberg;
 
 INSERT INTO bpchar_set VALUES

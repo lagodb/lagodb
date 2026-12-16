@@ -434,7 +434,7 @@ FROM (SELECT 'channel' AS kind, s.channel AS name
       GROUP BY c.region
       HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)) AS u
 GROUP BY u.kind
-ORDER BY u.kind
+ORDER BY u.kind COLLATE "C"
 $$);
 
 WITH total AS MATERIALIZED (
@@ -452,7 +452,7 @@ FROM (SELECT 'channel' AS kind, s.channel AS name
       GROUP BY c.region
       HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)) AS u
 GROUP BY u.kind
-ORDER BY u.kind;
+ORDER BY u.kind COLLATE "C";
 
 -- The same CTE read by a top-level HAVING.
 SELECT pg_temp.explain_text($$

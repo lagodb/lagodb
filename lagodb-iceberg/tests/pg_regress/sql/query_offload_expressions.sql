@@ -798,10 +798,10 @@ DROP TABLE compound_initplan;
 
 CREATE TABLE expression_bpchar (
     id integer,
-    code character(4),
-    alt character(4),
-    wide character(8),
-    raw bpchar
+    code character(4) COLLATE "C",
+    alt character(4) COLLATE "C",
+    wide character(8) COLLATE "C",
+    raw bpchar COLLATE "C"
 ) USING iceberg;
 
 INSERT INTO expression_bpchar VALUES

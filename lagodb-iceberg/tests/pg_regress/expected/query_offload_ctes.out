@@ -901,14 +901,14 @@ FROM (SELECT 'channel' AS kind, s.channel AS name
       GROUP BY c.region
       HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)) AS u
 GROUP BY u.kind
-ORDER BY u.kind
+ORDER BY u.kind COLLATE "C"
 $$);
                                         explain_text                                         
 ---------------------------------------------------------------------------------------------
- Sort
-   Sort Key: u.kind
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: UNION ALL.column1 ASC NULLS LAST
          ->  Materialize CTEs
                ->  CTE
                      CTE Name: cte1
@@ -968,7 +968,7 @@ FROM (SELECT 'channel' AS kind, s.channel AS name
       GROUP BY c.region
       HAVING sum(s.amount) > (SELECT 0.2 * t.amount FROM total AS t)) AS u
 GROUP BY u.kind
-ORDER BY u.kind;
+ORDER BY u.kind COLLATE "C";
   kind   | names 
 ---------+-------
  channel |     2

@@ -164,7 +164,7 @@ ORDER BY value_bool NULLS LAST,
 (4 rows)
 
 EXPLAIN (COSTS OFF)
-SELECT DISTINCT value_text,
+SELECT DISTINCT value_text_c,
                 value_date,
                 value_time,
                 value_timestamp,
@@ -172,26 +172,26 @@ SELECT DISTINCT value_text,
                 value_uuid,
                 value_bytea
 FROM distinct_basic
-ORDER BY value_text NULLS LAST,
+ORDER BY value_text_c NULLS LAST,
          value_date NULLS LAST,
          value_time NULLS LAST,
          value_timestamp NULLS LAST,
          value_timestamptz NULLS LAST,
          value_uuid NULLS LAST,
          value_bytea NULLS LAST;
-                                                        QUERY PLAN                                                        
---------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: value_text, value_date, value_time, value_timestamp, value_timestamptz, value_uuid, value_bytea
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+                                                                                                          QUERY PLAN                                                                                                          
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: value_text_c ASC NULLS LAST, value_date ASC NULLS LAST, value_time ASC NULLS LAST, value_timestamp ASC NULLS LAST, value_timestamptz ASC NULLS LAST, value_uuid ASC NULLS LAST, value_bytea ASC NULLS LAST
          ->  Aggregate
-               Group Key: value_text, value_date, value_time, value_timestamp, value_timestamptz, value_uuid, value_bytea
+               Group Key: value_text_c, value_date, value_time, value_timestamp, value_timestamptz, value_uuid, value_bytea
                ->  Table Scan on distinct_basic
                      Access Method: iceberg
 (8 rows)
 
-SELECT DISTINCT value_text,
+SELECT DISTINCT value_text_c,
                 value_date,
                 value_time,
                 value_timestamp,
@@ -199,18 +199,18 @@ SELECT DISTINCT value_text,
                 value_uuid,
                 value_bytea
 FROM distinct_basic
-ORDER BY value_text NULLS LAST,
+ORDER BY value_text_c NULLS LAST,
          value_date NULLS LAST,
          value_time NULLS LAST,
          value_timestamp NULLS LAST,
          value_timestamptz NULLS LAST,
          value_uuid NULLS LAST,
          value_bytea NULLS LAST;
- value_text | value_date | value_time |     value_timestamp      |      value_timestamptz       |              value_uuid              | value_bytea 
-------------+------------+------------+--------------------------+------------------------------+--------------------------------------+-------------
- alpha      | 01-01-2024 | 10:00:00   | Mon Jan 01 10:00:00 2024 | Mon Jan 01 02:00:00 2024 PST | 00000000-0000-0000-0000-000000000001 | \x01
- beta       | 01-02-2024 | 11:00:00   | Tue Jan 02 11:00:00 2024 | Tue Jan 02 03:00:00 2024 PST | 00000000-0000-0000-0000-000000000002 | \x02
-            |            |            |                          |                              |                                      | 
+ value_text_c | value_date | value_time |     value_timestamp      |      value_timestamptz       |              value_uuid              | value_bytea 
+--------------+------------+------------+--------------------------+------------------------------+--------------------------------------+-------------
+ alpha        | 01-01-2024 | 10:00:00   | Mon Jan 01 10:00:00 2024 | Mon Jan 01 02:00:00 2024 PST | 00000000-0000-0000-0000-000000000001 | \x01
+ beta         | 01-02-2024 | 11:00:00   | Tue Jan 02 11:00:00 2024 | Tue Jan 02 03:00:00 2024 PST | 00000000-0000-0000-0000-000000000002 | \x02
+              |            |            |                          |                              |                                      | 
 (3 rows)
 
 -- Query-level DISTINCT followed by ORDER BY sorts boolean, uuid, bytea, date,

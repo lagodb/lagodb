@@ -1414,10 +1414,10 @@ DROP TABLE compound_initplan;
 -- ============================================================================
 CREATE TABLE expression_bpchar (
     id integer,
-    code character(4),
-    alt character(4),
-    wide character(8),
-    raw bpchar
+    code character(4) COLLATE "C",
+    alt character(4) COLLATE "C",
+    wide character(8) COLLATE "C",
+    raw bpchar COLLATE "C"
 ) USING iceberg;
 INSERT INTO expression_bpchar VALUES
     (1, 'ab',   'ab  ', 'ab',   'ab'),
@@ -1554,10 +1554,10 @@ GROUP BY CASE WHEN d.id <= 4 THEN d.maybe_code END
 ORDER BY bucket NULLS LAST;
                                                                                                                                                                           QUERY PLAN                                                                                                                                                                           
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: (CASE WHEN (d.id <= 4) THEN d.maybe_code ELSE NULL::bpchar END)
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(CASE WHEN (id <= runtime value) THEN CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END ELSE NULL::bpchar END) ASC NULLS LAST
          ->  Aggregate
                Group Key: CASE WHEN (id <= runtime value) THEN CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END ELSE NULL::bpchar END
                Aggregates: COUNT(*), COUNT(*) FILTER (WHERE (code > code)), COUNT(*) FILTER (WHERE (code = code)), COUNT(*) FILTER (WHERE (CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END = runtime value::bpchar(4))), COUNT(*) FILTER (WHERE CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END IN (runtime value::bpchar(4)))
@@ -1596,12 +1596,12 @@ SELECT coalesce(CASE WHEN id <= 4 THEN code END, alt) AS kept, count(*) AS rows
 FROM expression_bpchar
 GROUP BY 1
 ORDER BY kept NULLS LAST;
-                                               QUERY PLAN                                                
----------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: (COALESCE(CASE WHEN (id <= 4) THEN code ELSE NULL::bpchar END, alt))
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+                                                       QUERY PLAN                                                       
+------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(coalesce(CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END, alt)) ASC NULLS LAST
          ->  Aggregate
                Group Key: coalesce(CASE WHEN (id <= runtime value) THEN code ELSE NULL::bpchar END, alt)
                Aggregates: COUNT(*)
@@ -1678,10 +1678,10 @@ GROUP BY 1, 2, 3, 4, 5
 ORDER BY tag;
                                                                                                                                QUERY PLAN                                                                                                                                
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: (concat('p:', code, NULL::unknown, '!'))
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: concat(runtime value, code, runtime value, runtime value) ASC NULLS LAST
          ->  Aggregate
                Group Key: concat(runtime value, code, runtime value, runtime value), octet_length(concat(runtime value, code, runtime value, runtime value)), concat(runtime value, runtime value), (concat(runtime value) IS NULL), octet_length(concat(runtime value))
                Aggregates: COUNT(*)
@@ -1716,10 +1716,10 @@ HAVING CASE WHEN count(*) > 0 THEN code END = 'ab'
 ORDER BY code;
                                                         QUERY PLAN                                                         
 ---------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: code
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(code) ASC NULLS LAST
          ->  Filter
                Filter: ((CASE WHEN (COUNT(*) > runtime value) THEN code ELSE NULL::bpchar END = runtime value::bpchar(4)))
                ->  Aggregate

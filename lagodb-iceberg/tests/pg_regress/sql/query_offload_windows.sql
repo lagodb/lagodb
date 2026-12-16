@@ -214,7 +214,7 @@ DROP TABLE sale;
 
 CREATE TABLE bpchar_win (
     cat character(4),
-    sub character(4),
+    sub character(4) COLLATE "C",
     cat_c character(4) COLLATE "C",
     wide character(8),
     amount numeric(7, 2)
@@ -238,7 +238,7 @@ SELECT cat, sub, sum(amount) AS total,
        ) AS rk
 FROM bpchar_win
 GROUP BY ROLLUP (cat, sub)
-ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+ORDER BY lvl DESC, cat COLLATE "C" NULLS LAST, rk, sub NULLS LAST;
 
 SELECT cat, sub, sum(amount) AS total,
        GROUPING(cat) + GROUPING(sub) AS lvl,
@@ -249,7 +249,7 @@ SELECT cat, sub, sum(amount) AS total,
        ) AS rk
 FROM bpchar_win
 GROUP BY ROLLUP (cat, sub)
-ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+ORDER BY lvl DESC, cat COLLATE "C" NULLS LAST, rk, sub NULLS LAST;
 
 EXPLAIN (COSTS OFF)
 SELECT cat_c, sub, sum(amount) AS total,
@@ -290,7 +290,7 @@ FROM (
     SELECT NULL::bpchar AS cat, NULL::bpchar AS sub, sum(amount) AS total, 2 AS lvl
     FROM bpchar_win
 ) AS u
-ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+ORDER BY lvl DESC, cat COLLATE "C" NULLS LAST, rk, sub NULLS LAST;
 
 SELECT cat, sub, total, lvl,
        rank() OVER (
@@ -309,7 +309,7 @@ FROM (
     SELECT NULL::bpchar AS cat, NULL::bpchar AS sub, sum(amount) AS total, 2 AS lvl
     FROM bpchar_win
 ) AS u
-ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+ORDER BY lvl DESC, cat COLLATE "C" NULLS LAST, rk, sub NULLS LAST;
 
 -- Mixed-width CASE (character(4) vs. character(8)) has Unknown execution width
 -- and stays in PostgreSQL's WindowAgg.

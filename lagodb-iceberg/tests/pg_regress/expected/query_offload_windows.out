@@ -440,7 +440,7 @@ DROP TABLE sale;
 -- ============================================================================
 CREATE TABLE bpchar_win (
     cat character(4),
-    sub character(4),
+    sub character(4) COLLATE "C",
     cat_c character(4) COLLATE "C",
     wide character(8),
     amount numeric(7, 2)
@@ -462,21 +462,22 @@ SELECT cat, sub, sum(amount) AS total,
        ) AS rk
 FROM bpchar_win
 GROUP BY ROLLUP (cat, sub)
-ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
-                                                                                            QUERY PLAN                                                                                            
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: (((GROUPING(cat)) + (GROUPING(sub)))) DESC, cat, (rank()), sub
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
-         ->  WindowAgg
-               Window: rank() OVER (PARTITION BY (GROUPING(cat) + GROUPING(sub)), CASE WHEN (GROUPING(sub) = runtime value) THEN cat ELSE NULL::bpchar END ORDER BY SUM(amount) DESC NULLS FIRST)
-               ->  Aggregate
-                     Grouping Sets: (), (cat), (cat, sub)
-                     Aggregates: SUM(amount)
-                     ->  Table Scan on bpchar_win
-                           Access Method: iceberg
-(11 rows)
+ORDER BY lvl DESC, cat COLLATE "C" NULLS LAST, rk, sub NULLS LAST;
+                                                                                                                                                     QUERY PLAN                                                                                                                                                      
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: (GROUPING(cat) + GROUPING(sub)) DESC NULLS FIRST, rtrim(cat) ASC NULLS LAST, rank() OVER (PARTITION BY (GROUPING(cat) + GROUPING(sub)), CASE WHEN (GROUPING(sub) = runtime value) THEN cat ELSE NULL::bpchar END ORDER BY SUM(amount) DESC NULLS FIRST) ASC NULLS LAST, rtrim(sub) ASC NULLS LAST
+         ->  Projection
+               ->  WindowAgg
+                     Window: rank() OVER (PARTITION BY (GROUPING(cat) + GROUPING(sub)), CASE WHEN (GROUPING(sub) = runtime value) THEN cat ELSE NULL::bpchar END ORDER BY SUM(amount) DESC NULLS FIRST)
+                     ->  Aggregate
+                           Grouping Sets: (), (cat), (cat, sub)
+                           Aggregates: SUM(amount)
+                           ->  Table Scan on bpchar_win
+                                 Access Method: iceberg
+(12 rows)
 
 SELECT cat, sub, sum(amount) AS total,
        GROUPING(cat) + GROUPING(sub) AS lvl,
@@ -487,7 +488,7 @@ SELECT cat, sub, sum(amount) AS total,
        ) AS rk
 FROM bpchar_win
 GROUP BY ROLLUP (cat, sub)
-ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+ORDER BY lvl DESC, cat COLLATE "C" NULLS LAST, rk, sub NULLS LAST;
  cat  | sub  | total | lvl | rk 
 ------+------+-------+-----+----
       |      | 50.00 |   2 |  1
@@ -508,12 +509,12 @@ SELECT cat_c, sub, sum(amount) AS total,
 FROM bpchar_win
 GROUP BY ROLLUP (cat_c, sub)
 ORDER BY cat_c NULLS LAST, rk, sub NULLS LAST;
-                                                                               QUERY PLAN                                                                                
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: cat_c COLLATE "C", (rank()), sub
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+                                                                                                              QUERY PLAN                                                                                                              
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: rtrim(cat_c) ASC NULLS LAST, rank() OVER (PARTITION BY CASE WHEN (GROUPING(sub) = runtime value) THEN cat_c ELSE NULL::bpchar END ORDER BY SUM(amount) DESC NULLS FIRST) ASC NULLS LAST, rtrim(sub) ASC NULLS LAST
          ->  Projection
                ->  WindowAgg
                      Window: rank() OVER (PARTITION BY CASE WHEN (GROUPING(sub) = runtime value) THEN cat_c ELSE NULL::bpchar END ORDER BY SUM(amount) DESC NULLS FIRST)
@@ -563,13 +564,13 @@ FROM (
     SELECT NULL::bpchar AS cat, NULL::bpchar AS sub, sum(amount) AS total, 2 AS lvl
     FROM bpchar_win
 ) AS u
-ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
-                                                                                            QUERY PLAN                                                                                            
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: u.lvl DESC, u.cat, (rank()), u.sub
-   ->  Custom Scan (LagoDB Query Offload)
-         Engine: DataFusion
+ORDER BY lvl DESC, cat COLLATE "C" NULLS LAST, rk, sub NULLS LAST;
+                                                                                                                                                   QUERY PLAN                                                                                                                                                    
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: UNION.column4 DESC NULLS FIRST, rtrim(UNION.column1) ASC NULLS LAST, rank() OVER (PARTITION BY UNION.column4, CASE WHEN (UNION.column4 = runtime value) THEN UNION.column1 ELSE NULL::bpchar END ORDER BY UNION.column3 DESC NULLS FIRST) ASC NULLS LAST, rtrim(UNION.column2) ASC NULLS LAST
          ->  Projection
                ->  WindowAgg
                      Window: rank() OVER (PARTITION BY UNION.column4, CASE WHEN (UNION.column4 = runtime value) THEN UNION.column1 ELSE NULL::bpchar END ORDER BY UNION.column3 DESC NULLS FIRST)
@@ -610,7 +611,7 @@ FROM (
     SELECT NULL::bpchar AS cat, NULL::bpchar AS sub, sum(amount) AS total, 2 AS lvl
     FROM bpchar_win
 ) AS u
-ORDER BY lvl DESC, cat NULLS LAST, rk, sub NULLS LAST;
+ORDER BY lvl DESC, cat COLLATE "C" NULLS LAST, rk, sub NULLS LAST;
  cat  | sub  | total | lvl | rk 
 ------+------+-------+-----+----
       |      | 50.00 |   2 |  1
