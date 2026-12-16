@@ -4,20 +4,23 @@ use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
 use lagodb_core::storage::foreign::ForeignOptionView;
 use pgrx::pg_sys;
 
-use super::super::error::IcebergFdwError;
 use super::identifier::ForeignIdentifier;
-use super::schema::{
-    CREATE_REMOTE_IF_MISSING, ParsedOptions, SCHEMA_ID, STRICT, TABLE,
-};
+use super::parse::OptionParser;
+use crate::foreign::error::IcebergFdwError;
+
+const TABLE: &str = "table";
+const SCHEMA_ID: &str = "schema_id";
+const CREATE_REMOTE_IF_MISSING: &str = "create_remote_if_missing";
+const STRICT: &str = "strict";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ForeignTableCreateOptions {
+pub(in crate::foreign) struct ForeignTableCreateOptions {
     identity: ForeignTableIdentity,
     create_remote_if_missing: bool,
 }
 
 impl ForeignTableCreateOptions {
-    pub(crate) fn from_view(
+    pub(in crate::foreign) fn from_view(
         options: ForeignOptionView<'_>,
     ) -> Result<Self, IcebergFdwError> {
         let mut table: Option<&str> = None;
@@ -25,26 +28,26 @@ impl ForeignTableCreateOptions {
         let mut create_remote_if_missing: Option<bool> = None;
 
         for option in options.iter() {
-            let (name, value) = ParsedOptions::decode_option(option)?;
+            let (name, value) = OptionParser::decode_option(option)?;
             match name {
                 TABLE => {
-                    ParsedOptions::ensure_non_empty(name, value)?;
+                    OptionParser::ensure_non_empty(name, value)?;
                     if table.replace(value).is_some() {
-                        return Err(ParsedOptions::duplicate_error(name));
+                        return Err(OptionParser::duplicate_error(name));
                     }
                 }
                 SCHEMA_ID => {
-                    ParsedOptions::ensure_non_empty(name, value)?;
-                    let parsed = ParsedOptions::parse_schema_id(name, value)?;
+                    OptionParser::ensure_non_empty(name, value)?;
+                    let parsed = OptionParser::parse_schema_id(name, value)?;
                     if schema_id.replace(parsed).is_some() {
-                        return Err(ParsedOptions::duplicate_error(name));
+                        return Err(OptionParser::duplicate_error(name));
                     }
                 }
                 CREATE_REMOTE_IF_MISSING => {
-                    ParsedOptions::ensure_non_empty(name, value)?;
-                    let parsed = ParsedOptions::parse_bool(name, value)?;
+                    OptionParser::ensure_non_empty(name, value)?;
+                    let parsed = OptionParser::parse_bool(name, value)?;
                     if create_remote_if_missing.replace(parsed).is_some() {
-                        return Err(ParsedOptions::duplicate_error(name));
+                        return Err(OptionParser::duplicate_error(name));
                     }
                 }
                 _ => return Err(IcebergFdwError::unsupported_option(name)),
@@ -61,15 +64,15 @@ impl ForeignTableCreateOptions {
         })
     }
 
-    pub(crate) fn identity(&self) -> &ForeignTableIdentity {
+    pub(in crate::foreign) fn identity(&self) -> &ForeignTableIdentity {
         &self.identity
     }
 
-    pub(crate) fn into_identity(self) -> ForeignTableIdentity {
+    pub(in crate::foreign) fn into_identity(self) -> ForeignTableIdentity {
         self.identity
     }
 
-    pub(crate) const fn create_remote_if_missing(&self) -> bool {
+    pub(in crate::foreign) const fn create_remote_if_missing(&self) -> bool {
         self.create_remote_if_missing
     }
 }
@@ -117,20 +120,20 @@ impl ForeignTableIdentity {
         Ok(Self::new(table, schema_id))
     }
 
-    pub(crate) fn resolve(
+    pub(in crate::foreign) fn resolve(
         relation_oid: pg_sys::Oid,
     ) -> Result<Self, IcebergFdwError> {
         let table = unsafe { &*pg_sys::GetForeignTable(relation_oid) };
         Self::from_foreign_table(table)
     }
 
-    pub(crate) fn from_foreign_table(
+    pub(in crate::foreign) fn from_foreign_table(
         table: &pg_sys::ForeignTable,
     ) -> Result<Self, IcebergFdwError> {
         Self::from_view(unsafe { ForeignOptionView::from_raw(table.options) })
     }
 
-    pub(crate) fn from_view(
+    pub(in crate::foreign) fn from_view(
         options: ForeignOptionView<'_>,
     ) -> Result<Self, IcebergFdwError> {
         ForeignTableCreateOptions::from_view(options).map(Self::from)
@@ -144,7 +147,7 @@ impl ForeignTableIdentity {
     }
 
     /// Resolve the schema describing local columns, not the physical scan schema.
-    pub(crate) fn definition_schema<'a>(
+    pub(in crate::foreign) fn definition_schema<'a>(
         &self,
         metadata: &'a TableMetadata,
     ) -> Result<&'a SchemaRef, IcebergFdwError> {
@@ -163,24 +166,24 @@ impl From<ForeignTableCreateOptions> for ForeignTableIdentity {
     }
 }
 
-pub(crate) struct ForeignImportOptions {
-    pub(crate) strict: bool,
+pub(in crate::foreign) struct ForeignImportOptions {
+    pub(in crate::foreign) strict: bool,
 }
 
 impl ForeignImportOptions {
-    pub(crate) fn from_view(
+    pub(in crate::foreign) fn from_view(
         options: ForeignOptionView<'_>,
     ) -> Result<Self, IcebergFdwError> {
         let mut strict: Option<bool> = None;
         for option in options.iter() {
-            let (name, value) = ParsedOptions::decode_option(option)?;
+            let (name, value) = OptionParser::decode_option(option)?;
             if name != STRICT {
                 return Err(IcebergFdwError::unsupported_option(name));
             }
-            ParsedOptions::ensure_non_empty(name, value)?;
-            let parsed = ParsedOptions::parse_bool(name, value)?;
+            OptionParser::ensure_non_empty(name, value)?;
+            let parsed = OptionParser::parse_bool(name, value)?;
             if strict.replace(parsed).is_some() {
-                return Err(ParsedOptions::duplicate_error(name));
+                return Err(OptionParser::duplicate_error(name));
             }
         }
         Ok(Self {

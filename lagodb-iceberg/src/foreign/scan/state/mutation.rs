@@ -1,25 +1,26 @@
-//! Row-location target scan of a foreign UPDATE or DELETE.
+//! Row-location target scan and cursor for a foreign UPDATE or DELETE.
 
 use lagodb_core::fdw::{ForeignScanError, ScanSlotWriter};
 
-use super::super::ForeignMutationScan;
-use super::super::cursor::ForeignMutationCursor;
-use crate::scan::{PreparedScan, ReaderPredicate};
-use crate::write::RelationMutationRegistry;
+use super::super::ForeignTargetScanContext;
+use crate::scan::{
+    PositionedBatches, PositionedSlotCursor, PreparedScan, ReaderPredicate,
+};
+use crate::write::{DataFileId, RelationMutationRegistry, SyntheticTid};
 
 /// Begun target scan whose tasks are planned. BeginForeignModify reads its
 /// context before Start opens the cursor with the first dynamic predicates.
 pub(super) struct PreparedMutationScan {
     prepared: PreparedScan,
     registry: RelationMutationRegistry,
-    context: ForeignMutationScan,
+    context: ForeignTargetScanContext,
 }
 
 impl PreparedMutationScan {
     pub(super) fn new(
         prepared: PreparedScan,
         registry: RelationMutationRegistry,
-        context: ForeignMutationScan,
+        context: ForeignTargetScanContext,
     ) -> Self {
         Self {
             prepared,
@@ -28,7 +29,7 @@ impl PreparedMutationScan {
         }
     }
 
-    pub(super) fn context(&self) -> ForeignMutationScan {
+    pub(super) fn context(&self) -> ForeignTargetScanContext {
         self.context.clone()
     }
 
@@ -58,7 +59,7 @@ impl PreparedMutationScan {
 pub(super) struct MutationTargetScan {
     cursor: ForeignMutationCursor,
     prepared: PreparedScan,
-    context: ForeignMutationScan,
+    context: ForeignTargetScanContext,
 }
 
 impl MutationTargetScan {
@@ -80,5 +81,53 @@ impl MutationTargetScan {
         self.cursor
             .reopen(self.context.open_positioned_batches(&self.prepared)?);
         Ok(())
+    }
+}
+
+/// Row-location-bearing cursor for writable foreign-table target scans.
+struct ForeignMutationCursor {
+    cursor: PositionedSlotCursor<DataFileId>,
+    registry: RelationMutationRegistry,
+}
+
+impl ForeignMutationCursor {
+    fn new(batches: PositionedBatches, registry: RelationMutationRegistry) -> Self {
+        Self {
+            cursor: PositionedSlotCursor::new(batches),
+            registry,
+        }
+    }
+
+    fn next_slot(
+        &mut self,
+        output: &mut ScanSlotWriter<'_>,
+    ) -> Result<bool, ForeignScanError> {
+        let row = {
+            // SAFETY: `columns` is dropped before `write_item_pointer` stores
+            // this row's synthetic TID in the same scan slot.
+            let mut columns = unsafe { output.datum_columns() };
+            // SAFETY: `PositionedBatches` compiled the decoder against the
+            // target foreign relation layout and slot width.
+            unsafe {
+                self.cursor.next_into_slot(&mut columns, |path| {
+                    self.registry
+                        .register_file(path)
+                        .map_err(ForeignScanError::from)
+                })
+            }?
+        };
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let valid = SyntheticTid::encode(row.file_id, row.position)?;
+        output.write_item_pointer(&valid);
+        Ok(true)
+    }
+
+    /// Restart over a reopened row-location scan of the same planned tasks.
+    /// Registry path-to-ID mappings survive rollback for the registry's
+    /// lifetime, so the last-file cache stays valid.
+    fn reopen(&mut self, batches: PositionedBatches) {
+        self.cursor.reopen(batches);
     }
 }

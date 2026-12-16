@@ -3,4 +3,4 @@ mod resolver;
 mod transport;
 mod wait;
 
-pub(crate) use transport::PgRestHttpTransport;
+pub(super) use transport::PgRestHttpTransport;

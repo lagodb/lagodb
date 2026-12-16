@@ -4,18 +4,19 @@ use std::ffi::{CStr, CString};
 use std::fmt::Write;
 
 use iceberg_lite::catalog::TableIdent;
-use lagodb_core::fdw::{ForeignImportError, ForeignImportSchemaContext};
+use lagodb_core::fdw::{
+    FdwImportSchema, ForeignImportError, ForeignImportSchemaContext,
+};
 use pgrx::{notice, pg_sys};
 
-use super::catalog::CatalogConnection;
-use super::error::IcebergFdwError;
-use super::options::{ForeignIdentifier, ForeignImportOptions};
-use super::schema::ForeignTableSchema;
+use crate::foreign::catalog::ResolvedCatalogConfig;
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::{ForeignIdentifier, ForeignImportOptions};
+use crate::foreign::provider::LagodbIceberg;
+use crate::foreign::schema::ForeignTableSchema;
 
-pub(crate) struct IcebergSchemaImporter;
-
-impl IcebergSchemaImporter {
-    pub(crate) fn import(
+impl FdwImportSchema for LagodbIceberg {
+    fn import_schema(
         context: &ForeignImportSchemaContext<'_>,
     ) -> Result<Vec<CString>, ForeignImportError> {
         let options = ForeignImportOptions::from_view(context.options())?;
@@ -25,7 +26,7 @@ impl IcebergSchemaImporter {
             }
         })?;
         let namespace = ForeignIdentifier::import_namespace(remote_schema)?;
-        let catalog = CatalogConnection::resolve(context.server_oid(), unsafe {
+        let catalog = ResolvedCatalogConfig::resolve(context.server_oid(), unsafe {
             pg_sys::GetUserId()
         })?
         .connect()?;

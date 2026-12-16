@@ -6,10 +6,12 @@ use iceberg_lite::spec::Schema;
 use iceberg_lite::table::Table;
 use pgrx::pg_sys;
 
-use super::super::catalog::{CatalogConnection, CatalogSession, RemoteTableKey};
-use super::super::error::IcebergFdwError;
-use super::super::options::ForeignTableIdentity;
-use super::super::transaction::ForeignTransaction;
+use crate::foreign::catalog::{
+    CatalogSession, RemoteTableKey, ResolvedCatalogConfig,
+};
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::ForeignTableIdentity;
+use crate::foreign::transaction::ForeignTransaction;
 
 pub(in crate::foreign) struct RemoteTableTarget {
     session: CatalogSession,
@@ -23,15 +25,14 @@ impl RemoteTableTarget {
         effective_user: pg_sys::Oid,
         identity: ForeignTableIdentity,
     ) -> Result<Self, IcebergFdwError> {
-        let connection = CatalogConnection::resolve(server_oid, effective_user)?;
-        let key =
-            RemoteTableKey::new(connection.identity(), identity.table().clone());
+        let config = ResolvedCatalogConfig::resolve(server_oid, effective_user)?;
+        let key = RemoteTableKey::new(config.identity(), identity.table().clone());
         let reusable = ForeignTransaction::catalog_from_transaction(
-            connection.identity(),
-            connection.runtime_config(),
+            config.identity(),
+            config.runtime_config(),
         )?;
         Ok(Self {
-            session: connection.into_session(reusable)?,
+            session: config.into_session(reusable)?,
             key,
             identity,
         })

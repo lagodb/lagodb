@@ -8,16 +8,16 @@ use iceberg_lite::spec::{
 use lagodb_core::datum::PgType;
 use lagodb_core::handles::RelationHandle;
 
-use super::super::error::IcebergFdwError;
-use super::super::type_mapping::{CreatedForeignType, PostgresForeignType};
+use super::type_mapping::{CreatedForeignType, PostgresForeignType};
 use crate::error::IcebergError;
+use crate::foreign::error::IcebergFdwError;
 
-pub(in crate::foreign) struct ForeignTableCreation {
+pub(in crate::foreign) struct RemoteSchemaBuilder {
     next_field_id: i32,
     fields: Vec<NestedFieldRef>,
 }
 
-impl ForeignTableCreation {
+impl RemoteSchemaBuilder {
     pub(in crate::foreign) fn from_relation(
         relation: &RelationHandle<'_>,
     ) -> Result<Schema, IcebergFdwError> {

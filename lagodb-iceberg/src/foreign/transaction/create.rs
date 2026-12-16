@@ -15,7 +15,7 @@ use crate::foreign::catalog::{
 use crate::foreign::error::IcebergFdwError;
 
 impl ForeignTransaction {
-    pub(crate) fn is_staged_relation(relation_oid: pg_sys::Oid) -> bool {
+    pub(in crate::foreign) fn is_staged_relation(relation_oid: pg_sys::Oid) -> bool {
         let Some(tracker) = Self::current_if_active() else {
             return false;
         };
@@ -27,7 +27,7 @@ impl ForeignTransaction {
             .any(|state| state.has_staged_relation(relation_oid))
     }
 
-    pub(crate) fn ensure_staged_create_available(
+    pub(in crate::foreign) fn ensure_staged_create_available(
         key: &RemoteTableKey,
     ) -> Result<(), IcebergFdwError> {
         let Some(tracker) = Self::current_if_active() else {
@@ -46,7 +46,7 @@ impl ForeignTransaction {
         Ok(())
     }
 
-    pub(crate) fn staged_table(
+    pub(in crate::foreign) fn staged_table(
         relation_oid: pg_sys::Oid,
         key: &RemoteTableKey,
         runtime_config: &CatalogRuntimeConfig,
@@ -67,7 +67,7 @@ impl ForeignTransaction {
             {
                 return Ok(Some((
                     catalog.catalog.clone(),
-                    state.staged_base().clone(),
+                    state.current_base().clone(),
                 )));
             }
         }
@@ -95,7 +95,7 @@ impl ForeignTransaction {
         Ok(None)
     }
 
-    pub(crate) fn stage_create(
+    pub(in crate::foreign) fn stage_create(
         relation_oid: pg_sys::Oid,
         key: &RemoteTableKey,
         session: &CatalogSession,
@@ -143,7 +143,7 @@ impl ForeignTransaction {
         Ok(table)
     }
 
-    pub(crate) fn drop_staged_relation(
+    pub(in crate::foreign) fn drop_staged_relation(
         relation_oid: pg_sys::Oid,
     ) -> Result<bool, IcebergFdwError> {
         let Some(tracker) = Self::current_if_active() else {

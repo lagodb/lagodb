@@ -2,7 +2,8 @@
 
 use std::iter::once;
 
-use super::super::routes::ObjectProvider;
+use lagodb_core::storage::profile::ObjectScheme;
+
 use super::ProviderConfig;
 
 const S3_IDENTITY_PROPERTIES: &[&str] = &[
@@ -34,15 +35,15 @@ impl<'a> ProviderConfig<'a> {
     /// Returns the identity and its anonymous mode, or a switch-only override.
     pub(super) fn identity(
         &self,
-        provider: ObjectProvider,
+        scheme: ObjectScheme,
     ) -> (Option<Self>, Option<bool>) {
-        let (keys, switches): (&[&str], &[&str]) = match provider {
-            ObjectProvider::S3 => (S3_IDENTITY_PROPERTIES, &["s3.allow-anonymous"]),
-            ObjectProvider::Gcs => (
+        let (keys, switches): (&[&str], &[&str]) = match scheme {
+            ObjectScheme::S3 => (S3_IDENTITY_PROPERTIES, &["s3.allow-anonymous"]),
+            ObjectScheme::Gcs => (
                 GCS_IDENTITY_PROPERTIES,
                 &["gcs.no-auth", "gcs.allow-anonymous"],
             ),
-            ObjectProvider::Azure => (AZURE_IDENTITY_PROPERTIES, &[]),
+            ObjectScheme::Azure => (AZURE_IDENTITY_PROPERTIES, &[]),
         };
         let mut anonymous = None;
         for properties in self.overrides.into_iter().chain(once(self.properties)) {
@@ -60,25 +61,25 @@ impl<'a> ProviderConfig<'a> {
     /// Partial response identities are never completed from a local mapping.
     pub(in super::super) fn has_response_identity(
         &self,
-        provider: ObjectProvider,
+        scheme: ObjectScheme,
     ) -> bool {
-        self.identity(provider).0.is_some()
+        self.identity(scheme).0.is_some()
     }
 
     /// Only an explicitly complete response bypasses local address discovery.
     pub(in super::super) fn has_connection(
         &self,
-        provider: ObjectProvider,
+        scheme: ObjectScheme,
         account_from_uri: Option<&str>,
     ) -> bool {
-        match provider {
-            ObjectProvider::S3 => {
+        match scheme {
+            ObjectScheme::S3 => {
                 self.has("s3.endpoint")
                     && (self.has("client.region") || self.has("s3.region"))
                     && self.has("s3.path-style-access")
             }
-            ObjectProvider::Gcs => self.has("gcs.service.host"),
-            ObjectProvider::Azure => {
+            ObjectScheme::Gcs => self.has("gcs.service.host"),
+            ObjectScheme::Azure => {
                 self.has("adls.endpoint")
                     && (self.has("adls.account-name") || account_from_uri.is_some())
             }

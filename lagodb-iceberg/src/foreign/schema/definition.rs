@@ -6,12 +6,12 @@ use std::ptr;
 use iceberg_lite::spec::Schema as IcebergSchema;
 use pgrx::pg_sys;
 
-use super::super::error::IcebergFdwError;
-use super::super::type_mapping::ForeignType;
+use super::type_mapping::ForeignType;
 use crate::error::IcebergError;
+use crate::foreign::error::IcebergFdwError;
 use crate::schema::IcebergTypeExt;
 
-pub(crate) struct ForeignTableSchema {
+pub(in crate::foreign) struct ForeignTableSchema {
     schema_id: i32,
     columns: Box<[ForeignColumn]>,
 }
@@ -28,7 +28,7 @@ impl ForeignTableSchema {
     /// it is also required in `current`, the schema scans read: the PostgreSQL
     /// planner trusts NOT NULL, and `ForeignSchemaBinding::validate_definition`
     /// rejects declarations that the current schema does not guarantee.
-    pub(crate) fn from_iceberg(
+    pub(in crate::foreign) fn from_iceberg(
         schema: &IcebergSchema,
         current: &IcebergSchema,
         strict: bool,
@@ -81,7 +81,7 @@ impl ForeignTableSchema {
     }
 
     /// Build PostgreSQL-owned `ColumnDef` nodes for a utility statement.
-    pub(crate) fn into_pg_list(self) -> *mut pg_sys::List {
+    pub(in crate::foreign) fn into_pg_list(self) -> *mut pg_sys::List {
         let mut list = ptr::null_mut();
         for column in self.columns {
             // SAFETY: `name` is NUL-terminated, the OID/typmod pair came from
@@ -101,15 +101,15 @@ impl ForeignTableSchema {
         list
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(in crate::foreign) fn is_empty(&self) -> bool {
         self.columns.is_empty()
     }
 
-    pub(crate) fn schema_id(&self) -> i32 {
+    pub(in crate::foreign) fn schema_id(&self) -> i32 {
         self.schema_id
     }
 
-    pub(crate) fn append_sql(
+    pub(in crate::foreign) fn append_sql(
         &self,
         command: &mut String,
     ) -> Result<(), IcebergFdwError> {

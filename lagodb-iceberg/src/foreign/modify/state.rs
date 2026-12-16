@@ -14,12 +14,12 @@ use lagodb_core::fdw::{
 use lagodb_core::transaction::current_nest_level;
 use pgrx::pg_sys;
 
-use super::super::catalog::RemoteTableKey;
-use super::super::scan::ForeignMutationScan;
-use super::super::schema::ForeignSchemaBinding;
-use super::super::transaction::ForeignTransaction;
 use crate::config::mutation_buffer_flush_bytes;
 use crate::error::{IcebergError, IcebergResult};
+use crate::foreign::catalog::RemoteTableKey;
+use crate::foreign::scan::ForeignTargetScanContext;
+use crate::foreign::schema::ForeignSchemaBinding;
+use crate::foreign::transaction::ForeignTransaction;
 use crate::isolation::PgTransactionIsolation;
 use crate::schema::{IcebergTableKind, RelationLayout};
 use crate::write::{
@@ -113,7 +113,7 @@ impl IcebergFdwModifyState {
 
     pub(super) fn new_row_modify(
         kind: RowModifyKind,
-        scan: &ForeignMutationScan,
+        scan: &ForeignTargetScanContext,
         command_id: pg_sys::CommandId,
     ) -> Result<Self, ForeignModifyError> {
         let key = scan.key();

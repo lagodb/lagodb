@@ -26,28 +26,25 @@ mod analyze;
 mod catalog;
 mod ddl;
 mod error;
-mod executor_cache;
-mod filter;
 mod import;
 mod modify;
 mod options;
-mod planning_source;
 mod provider;
 mod relation;
 mod scan;
 mod schema;
 mod source_identity;
 mod transaction;
-mod type_mapping;
 
 pub(crate) use error::IcebergFdwError;
 pub(crate) use options::ForeignTableIdentity;
-pub(crate) use planning_source::ForeignPlanningSource;
 pub(crate) use provider::LagodbIceberg;
 pub(crate) use relation::ResolvedForeignTableBinding;
+pub(crate) use scan::ForeignPlanningSource;
 pub(crate) use schema::ForeignSchemaBinding;
 pub(crate) use source_identity::PlanSourceIdentity;
-pub(crate) use transaction::ForeignTransaction;
+
+use transaction::ForeignTransaction;
 
 /// Install the process-wide rustls provider used by REST catalog TLS.
 ///

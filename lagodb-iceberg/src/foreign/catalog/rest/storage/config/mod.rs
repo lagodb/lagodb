@@ -2,9 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use iceberg_lite::{Error, ErrorKind, Result};
+use lagodb_core::storage::profile::ObjectScheme;
 use lagodb_storage::{SecretString, StoreConfig};
-
-use super::routes::ObjectProvider;
 
 mod azure;
 mod fallback;
@@ -90,13 +89,13 @@ impl<'a> ProviderConfig<'a> {
     /// selected PostgreSQL profile itself or response-owned configuration.
     pub(super) fn resolve(
         &self,
-        provider: ObjectProvider,
+        scheme: ObjectScheme,
         account_from_uri: Option<&str>,
     ) -> Result<Cow<'a, StoreConfig>> {
-        match provider {
-            ObjectProvider::S3 => self.s3(),
-            ObjectProvider::Gcs => self.gcs(),
-            ObjectProvider::Azure => self.azure(account_from_uri),
+        match scheme {
+            ObjectScheme::S3 => self.s3(),
+            ObjectScheme::Gcs => self.gcs(),
+            ObjectScheme::Azure => self.azure(account_from_uri),
         }
     }
 

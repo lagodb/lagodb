@@ -5,7 +5,7 @@ use lagodb_core::fdw::{
     ForeignPrivateWriter,
 };
 
-use super::super::options::ForeignTableIdentity;
+use crate::foreign::options::ForeignTableIdentity;
 
 #[derive(Debug, Clone)]
 pub(crate) struct IcebergFdwModifyPrivate {
@@ -13,11 +13,11 @@ pub(crate) struct IcebergFdwModifyPrivate {
 }
 
 impl IcebergFdwModifyPrivate {
-    pub(crate) fn new(identity: ForeignTableIdentity) -> Self {
+    pub(super) fn new(identity: ForeignTableIdentity) -> Self {
         Self { identity }
     }
 
-    pub(crate) fn identity(&self) -> &ForeignTableIdentity {
+    pub(super) fn identity(&self) -> &ForeignTableIdentity {
         &self.identity
     }
 }

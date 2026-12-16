@@ -8,18 +8,21 @@ use iceberg_lite::table::Table;
 use lagodb_core::handles::{ExecutorHandle, RelationGuard};
 use pgrx::pg_sys;
 
-use super::catalog::{BoundCatalogTable, CatalogConnection, RemoteTableKey};
-use super::error::IcebergFdwError;
-use super::executor_cache::ExecutorForeignTableCache;
-use super::options::ForeignTableIdentity;
-use super::source_identity::PlanSourceIdentity;
-use super::transaction::{ForeignTableReadView, ForeignTransaction};
-use crate::error::IcebergError;
-use crate::scan::IcebergReadSnapshot;
-
+mod executor_cache;
 mod target;
 
-pub(super) use target::RemoteTableTarget;
+use crate::error::IcebergError;
+use crate::foreign::catalog::{
+    BoundCatalogTable, RemoteTableKey, ResolvedCatalogConfig,
+};
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::ForeignTableIdentity;
+use crate::foreign::source_identity::PlanSourceIdentity;
+use crate::foreign::transaction::{ForeignTableReadView, ForeignTransaction};
+use crate::scan::IcebergReadSnapshot;
+
+use executor_cache::ExecutorForeignTableCache;
+pub(in crate::foreign) use target::RemoteTableTarget;
 
 /// A resolved catalog session or staged generation. Metadata consumers use its
 /// table directly; scans bind command-visible data through [`ForeignTransaction`].
@@ -53,7 +56,7 @@ impl ResolvedForeignTableBinding {
         Ok(table.file_io().clone())
     }
 
-    pub(crate) fn resolve(
+    pub(in crate::foreign) fn resolve(
         relation_oid: pg_sys::Oid,
         effective_user: pg_sys::Oid,
     ) -> Result<Self, IcebergFdwError> {
@@ -88,7 +91,7 @@ impl ResolvedForeignTableBinding {
         )
     }
 
-    pub(crate) fn load(
+    pub(in crate::foreign) fn load(
         relation_oid: pg_sys::Oid,
         server_oid: pg_sys::Oid,
         effective_user: pg_sys::Oid,
@@ -110,32 +113,31 @@ impl ResolvedForeignTableBinding {
         identity: ForeignTableIdentity,
         executor: Option<&ExecutorHandle<'_>>,
     ) -> Result<Self, IcebergFdwError> {
-        let connection = CatalogConnection::resolve(server_oid, effective_user)?;
-        let key =
-            RemoteTableKey::new(connection.identity(), identity.table().clone());
+        let config = ResolvedCatalogConfig::resolve(server_oid, effective_user)?;
+        let key = RemoteTableKey::new(config.identity(), identity.table().clone());
         if let Some((catalog, table)) = ForeignTransaction::staged_table(
             relation_oid,
             &key,
-            connection.runtime_config(),
+            config.runtime_config(),
         )? {
             return Ok(Self {
                 identity,
                 catalog_table: BoundCatalogTable::new(
                     key,
-                    Rc::new(connection.into_session(Some(catalog))?),
+                    Rc::new(config.into_session(Some(catalog))?),
                     table,
                 ),
             });
         }
         let reusable_catalog = ForeignTransaction::catalog_from_transaction(
-            connection.identity(),
-            connection.runtime_config(),
+            config.identity(),
+            config.runtime_config(),
         )?;
         let (catalog, table) = match executor {
             Some(executor) => ExecutorForeignTableCache::acquire(executor)
-                .bind_table(&key, connection, reusable_catalog)?,
+                .bind_table(&key, config, reusable_catalog)?,
             None => {
-                let catalog = Rc::new(connection.into_session(reusable_catalog)?);
+                let catalog = Rc::new(config.into_session(reusable_catalog)?);
                 let table = catalog.as_catalog().load_table(key.table())?;
                 (catalog, table)
             }
@@ -146,19 +148,19 @@ impl ResolvedForeignTableBinding {
         })
     }
 
-    pub(crate) fn key(&self) -> &RemoteTableKey {
+    pub(in crate::foreign) fn key(&self) -> &RemoteTableKey {
         self.catalog_table.key()
     }
 
-    pub(crate) fn identity(&self) -> &ForeignTableIdentity {
+    pub(in crate::foreign) fn identity(&self) -> &ForeignTableIdentity {
         &self.identity
     }
 
-    pub(crate) fn table(&self) -> &Table {
+    pub(in crate::foreign) fn table(&self) -> &Table {
         self.catalog_table.table()
     }
 
-    pub(crate) fn into_catalog_table(self) -> BoundCatalogTable {
+    pub(in crate::foreign) fn into_catalog_table(self) -> BoundCatalogTable {
         self.catalog_table
     }
 

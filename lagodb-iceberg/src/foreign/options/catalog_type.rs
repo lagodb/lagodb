@@ -1,17 +1,14 @@
-//! Server catalog types and configuration shared by DDL and runtime binding.
+//! Server catalog types, option membership, privilege checks, and credential
+//! rules shared by DDL and runtime binding.
 
 use std::collections::HashMap;
 use std::ffi::CStr;
 
-use iceberg_lite::io::Storage;
 use pgrx::pg_sys;
 
-use super::super::error::IcebergFdwError;
-use super::schema::ParsedOptions;
-use crate::storage::LocalStorage;
+use crate::foreign::error::IcebergFdwError;
 
 pub(super) const REQUEST_VENDED_CREDENTIALS: &str = "request_vended_credentials";
-const VENDED_CREDENTIALS_HEADER: &str = "header.x-iceberg-access-delegation";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::foreign) enum CatalogType {
@@ -54,13 +51,13 @@ impl CatalogType {
         })
     }
 
-    pub(super) fn catalog_from_server(
+    pub(super) fn from_server_optional(
         server: &pg_sys::ForeignServer,
     ) -> Result<Option<Self>, IcebergFdwError> {
         Ok(Self::server_type(server)?.and_then(Self::from_name))
     }
 
-    pub(in crate::foreign) fn from_uri(uri: &str) -> Self {
+    pub(super) fn from_uri(uri: &str) -> Self {
         if uri.starts_with("sqlite:") {
             Self::Sqlite
         } else {
@@ -68,17 +65,7 @@ impl CatalogType {
         }
     }
 
-    pub(in crate::foreign) const fn reuses_executor_session(self) -> bool {
-        matches!(self, Self::Rest)
-    }
-
-    pub(in crate::foreign) const fn reuses_transaction_connection(self) -> bool {
-        matches!(self, Self::Sqlite)
-    }
-
-    pub(in crate::foreign) fn check_server_privileges(
-        self,
-    ) -> Result<(), IcebergFdwError> {
+    pub(super) fn check_server_privileges(self) -> Result<(), IcebergFdwError> {
         if self != Self::Sqlite {
             return Ok(());
         }
@@ -159,87 +146,5 @@ impl CatalogType {
             ),
             Self::Sqlite => name == "catalog_name",
         }
-    }
-}
-
-/// Non-secret server options shared by DDL validation and runtime binding.
-/// PostgreSQL identity and user-mapping credentials belong to CatalogConnection.
-pub(in crate::foreign) struct CatalogServerOptions {
-    catalog_type: CatalogType,
-    properties: HashMap<String, String>,
-}
-
-impl CatalogServerOptions {
-    /// ParsedOptions has already checked individual values and the required URI.
-    pub(in crate::foreign) fn from_options(
-        options: ParsedOptions,
-    ) -> Result<Self, IcebergFdwError> {
-        let properties = options.values;
-        // ParsedOptions already accepted either a sqlite: URI or an HTTP(S) URL.
-        // Classify it without reparsing or changing the original string.
-        let catalog_type = CatalogType::from_uri(&properties["uri"]);
-        for name in properties.keys() {
-            if !catalog_type.accepts_server_option(name) {
-                return Err(IcebergFdwError::unsupported_option(name.as_str()));
-            }
-        }
-        if catalog_type == CatalogType::Sqlite {
-            for name in ["catalog_name", "warehouse"] {
-                if !properties.contains_key(name) {
-                    return Err(IcebergFdwError::MissingOption { name });
-                }
-            }
-            if properties["catalog_name"].trim().is_empty() {
-                return Err(IcebergFdwError::invalid_option(
-                    "catalog_name",
-                    "must not be blank",
-                ));
-            }
-            // Use the same path rules as the catalog's local storage adapter.
-            // Resolving a URI performs no filesystem I/O.
-            LocalStorage::with_wal(false)
-                .with_absolute_paths()
-                .resolve_uri(&properties["warehouse"])?;
-        }
-        Ok(Self {
-            catalog_type,
-            properties,
-        })
-    }
-
-    pub(super) fn catalog_type(&self) -> CatalogType {
-        self.catalog_type
-    }
-
-    /// The FDW validator receives options and the PG catalog OID, not server TYPE.
-    /// Runtime binding checks TYPE against the same parsed configuration.
-    pub(in crate::foreign) fn validate_type(
-        &self,
-        expected: CatalogType,
-    ) -> Result<(), IcebergFdwError> {
-        if self.catalog_type != expected {
-            let reason = match expected {
-                CatalogType::Rest => "REST server requires an HTTP or HTTPS URI",
-                CatalogType::Sqlite => "SQLite server requires a sqlite: URI",
-            };
-            return Err(IcebergFdwError::invalid_option("uri", reason));
-        }
-        Ok(())
-    }
-
-    pub(in crate::foreign) fn into_properties(mut self) -> HashMap<String, String> {
-        if self.catalog_type == CatalogType::Rest {
-            let request_vended_credentials = self
-                .properties
-                .remove(REQUEST_VENDED_CREDENTIALS)
-                .is_none_or(|value| value.eq_ignore_ascii_case("true"));
-            if request_vended_credentials {
-                self.properties.insert(
-                    VENDED_CREDENTIALS_HEADER.to_owned(),
-                    "vended-credentials".to_owned(),
-                );
-            }
-        }
-        self.properties
     }
 }

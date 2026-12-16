@@ -18,9 +18,9 @@ use ureq::unversioned::transport::{
 use super::wait::HttpTimeout;
 
 #[derive(Debug, Default)]
-pub(super) struct PostgresConnector;
+pub(super) struct PgConnector;
 
-impl<In: Transport> Connector<In> for PostgresConnector {
+impl<In: Transport> Connector<In> for PgConnector {
     type Out = PgTcpTransport;
 
     fn connect(

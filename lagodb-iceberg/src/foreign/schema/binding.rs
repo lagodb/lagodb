@@ -4,9 +4,9 @@ use iceberg_lite::spec::{
 use lagodb_core::handles::RelationHandle;
 use pgrx::pg_sys;
 
-use super::super::error::IcebergFdwError;
-use super::super::options::ForeignTableIdentity;
-use super::super::type_mapping::ForeignType;
+use super::type_mapping::ForeignType;
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::ForeignTableIdentity;
 use crate::schema::{LiveColumn, RelationLayout};
 
 /// PostgreSQL columns admitted for the foreign definition and current scan.
@@ -27,7 +27,7 @@ impl ForeignSchemaBinding {
     /// required field in both the definition schema and the current schema.
     /// After creation, keeping planner-visible constraints synchronized with
     /// independently evolving remote metadata is the user's responsibility.
-    pub(crate) fn validate_definition(
+    pub(in crate::foreign) fn validate_definition(
         &self,
         metadata: &TableMetadata,
         identity: &ForeignTableIdentity,
@@ -47,7 +47,7 @@ impl ForeignSchemaBinding {
     /// UPDATE rewrites the complete PG row, including columns absent from SET.
     /// Native timestamp values lose nanoseconds when materialized in PG;
     /// structs, maps and complex lists use JSONB and preserve that precision.
-    pub(crate) fn validate_update(
+    pub(in crate::foreign) fn validate_update(
         schema: &IcebergSchema,
     ) -> Result<(), IcebergFdwError> {
         for field in schema.as_struct().fields() {
@@ -97,7 +97,7 @@ impl ForeignSchemaBinding {
     }
 
     /// Writes retain the complete, canonical current-schema contract.
-    pub(crate) fn validate_write(
+    pub(in crate::foreign) fn validate_write(
         &self,
         schema: &IcebergSchema,
     ) -> Result<(), IcebergFdwError> {

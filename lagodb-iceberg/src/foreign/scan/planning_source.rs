@@ -4,11 +4,11 @@ use iceberg_lite::table::Table;
 use once_cell::unsync::OnceCell;
 use pgrx::pg_sys;
 
-use super::catalog::{CatalogAccessIdentity, RemoteTableKey};
-use super::error::IcebergFdwError;
-use super::options::ForeignTableIdentity;
-use super::relation::ResolvedForeignTableBinding;
-use super::transaction::ForeignTransaction;
+use crate::foreign::catalog::{CatalogAccessIdentity, RemoteTableKey};
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::ForeignTableIdentity;
+use crate::foreign::relation::ResolvedForeignTableBinding;
+use crate::foreign::transaction::ForeignTransaction;
 
 /// Relation-owned foreign metadata resolved at most once during planning.
 /// Execution deliberately resolves the table again against its own catalog
@@ -26,7 +26,7 @@ impl ForeignPlanningSource {
     /// and worker `FileIO` reopen, shared by native FDW and query-offload plans.
     pub(crate) const SCAN_STARTUP_COST: f64 = 100.0;
 
-    pub(crate) fn new(
+    pub(super) fn new(
         relation_oid: pg_sys::Oid,
         effective_user_oid: pg_sys::Oid,
     ) -> Result<Self, IcebergFdwError> {
@@ -45,7 +45,7 @@ impl ForeignPlanningSource {
         &self.identity
     }
 
-    pub(crate) fn has_local_actions(&self) -> bool {
+    pub(super) fn has_local_actions(&self) -> bool {
         let key = RemoteTableKey::new(
             CatalogAccessIdentity {
                 server_oid: self.server_oid,

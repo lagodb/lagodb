@@ -4,8 +4,8 @@ use lagodb_core::fdw::{
     ForeignPlanPrivate, ForeignPrivateReader, ForeignPrivateWriter, ForeignScanError,
 };
 
-use super::super::options::ForeignTableIdentity;
-use super::super::source_identity::PlanSourceIdentity;
+use crate::foreign::options::ForeignTableIdentity;
+use crate::foreign::source_identity::PlanSourceIdentity;
 
 #[derive(Debug, Clone)]
 pub(crate) struct IcebergFdwScanPrivate {
@@ -14,25 +14,25 @@ pub(crate) struct IcebergFdwScanPrivate {
 }
 
 impl IcebergFdwScanPrivate {
-    pub(crate) fn new(identity: ForeignTableIdentity) -> Self {
+    pub(super) fn new(identity: ForeignTableIdentity) -> Self {
         Self {
             identity,
             source: None,
         }
     }
 
-    pub(crate) fn with_source(
+    pub(super) fn with_source(
         identity: ForeignTableIdentity,
         source: Option<PlanSourceIdentity>,
     ) -> Self {
         Self { identity, source }
     }
 
-    pub(crate) fn identity(&self) -> &ForeignTableIdentity {
+    pub(super) fn identity(&self) -> &ForeignTableIdentity {
         &self.identity
     }
 
-    pub(crate) fn source(&self) -> Option<&PlanSourceIdentity> {
+    pub(super) fn source(&self) -> Option<&PlanSourceIdentity> {
         self.source.as_ref()
     }
 }

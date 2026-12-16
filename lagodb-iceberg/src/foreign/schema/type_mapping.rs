@@ -4,8 +4,8 @@ use iceberg_lite::spec::{PrimitiveType, Type};
 use lagodb_core::datum::{PgType, numeric_precision_scale, numeric_typmod};
 use pgrx::pg_sys;
 
-use super::error::IcebergFdwError;
 use crate::error::IcebergError;
+use crate::foreign::error::IcebergFdwError;
 use crate::schema::IcebergTypeExt;
 
 pub(super) struct ForeignType<'a>(&'a Type);

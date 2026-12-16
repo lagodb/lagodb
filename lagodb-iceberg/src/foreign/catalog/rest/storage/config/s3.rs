@@ -5,13 +5,13 @@ use std::borrow::Cow;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use iceberg_lite::{Error, ErrorKind, Result};
+use lagodb_core::storage::profile::ObjectScheme;
 use lagodb_storage::{
     AwsCredentialOptions, S3Authentication, S3Encryption, S3StoreConfig,
     SecretString, StoreConfig,
 };
 use md5::{Digest as _, Md5};
 
-use super::super::routes::ObjectProvider;
 use super::{
     ASSUME_ROLE_PROPERTIES, ProviderConfig, S3_CREDENTIAL_EXPIRY, S3_PROPERTIES,
 };
@@ -55,7 +55,7 @@ impl<'a> ProviderConfig<'a> {
             config.virtual_hosted_style_request =
                 !self.truthy("s3.path-style-access");
         }
-        let (identity, anonymous) = self.identity(ObjectProvider::S3);
+        let (identity, anonymous) = self.identity(ObjectScheme::S3);
         if let Some(identity) = identity {
             config.authentication =
                 identity.s3_authentication(anonymous.unwrap_or(false))?;

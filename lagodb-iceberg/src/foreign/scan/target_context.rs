@@ -5,20 +5,20 @@ use std::rc::Rc;
 use iceberg_lite::scan::FileScanTask;
 use iceberg_lite::table::Table;
 
-use super::super::catalog::RemoteTableKey;
-use super::super::options::ForeignTableIdentity;
 use crate::error::IcebergResult;
+use crate::foreign::catalog::RemoteTableKey;
+use crate::foreign::options::ForeignTableIdentity;
 use crate::scan::{PositionedBatches, PreparedScan};
 use crate::schema::RelationLayout;
 use crate::write::MutationTaskInventory;
 
 #[derive(Debug, Clone)]
-pub(crate) struct ForeignMutationScan {
-    inner: Rc<ForeignMutationScanInner>,
+pub(crate) struct ForeignTargetScanContext {
+    inner: Rc<ForeignTargetScanContextInner>,
 }
 
 #[derive(Debug)]
-struct ForeignMutationScanInner {
+struct ForeignTargetScanContextInner {
     identity: ForeignTableIdentity,
     key: RemoteTableKey,
     table: Table,
@@ -27,8 +27,8 @@ struct ForeignMutationScanInner {
     task_inventory: Rc<MutationTaskInventory>,
 }
 
-impl ForeignMutationScan {
-    pub(crate) fn new(
+impl ForeignTargetScanContext {
+    pub(super) fn new(
         identity: ForeignTableIdentity,
         key: RemoteTableKey,
         table: Table,
@@ -37,7 +37,7 @@ impl ForeignMutationScan {
         tasks: Vec<FileScanTask>,
     ) -> Self {
         Self {
-            inner: Rc::new(ForeignMutationScanInner {
+            inner: Rc::new(ForeignTargetScanContextInner {
                 identity,
                 key,
                 table,
@@ -48,31 +48,31 @@ impl ForeignMutationScan {
         }
     }
 
-    pub(crate) fn identity(&self) -> &ForeignTableIdentity {
+    pub(in crate::foreign) fn identity(&self) -> &ForeignTableIdentity {
         &self.inner.identity
     }
 
-    pub(crate) fn key(&self) -> &RemoteTableKey {
+    pub(in crate::foreign) fn key(&self) -> &RemoteTableKey {
         &self.inner.key
     }
 
-    pub(crate) fn table(&self) -> &Table {
+    pub(in crate::foreign) fn table(&self) -> &Table {
         &self.inner.table
     }
 
-    pub(crate) fn layout(&self) -> &RelationLayout {
+    pub(in crate::foreign) fn layout(&self) -> &RelationLayout {
         &self.inner.layout
     }
 
-    pub(crate) fn starting_snapshot_id(&self) -> Option<i64> {
+    pub(in crate::foreign) fn starting_snapshot_id(&self) -> Option<i64> {
         self.inner.starting_snapshot_id
     }
 
-    pub(crate) fn task_inventory(&self) -> Rc<MutationTaskInventory> {
+    pub(in crate::foreign) fn task_inventory(&self) -> Rc<MutationTaskInventory> {
         Rc::clone(&self.inner.task_inventory)
     }
 
-    pub(crate) fn open_positioned_batches(
+    pub(super) fn open_positioned_batches(
         &self,
         prepared: &PreparedScan,
     ) -> IcebergResult<PositionedBatches> {

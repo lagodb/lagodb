@@ -236,12 +236,8 @@ impl ForeignTableState {
         }
     }
 
-    pub(super) fn commit_base(&self) -> &Table {
-        &self.current.base
-    }
-
-    /// Immutable table returned when the current staged generation was created.
-    pub(super) fn staged_base(&self) -> &Table {
+    /// Immutable table bound to the current active generation.
+    pub(super) fn current_base(&self) -> &Table {
         &self.current.base
     }
 

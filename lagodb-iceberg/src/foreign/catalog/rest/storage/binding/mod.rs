@@ -15,7 +15,7 @@ use lagodb_storage::{StagingPathResolver, StoreConfig};
 
 use self::route_cache::{FallbackRoutes, ScopedRoutes};
 use super::config::ProviderConfig;
-use super::routes::{CatalogRoute, ObjectProvider};
+use super::route::CatalogRoute;
 use crate::foreign::catalog::CatalogAccessIdentity;
 
 pub(super) struct RouteContext {
@@ -56,10 +56,10 @@ impl RouteBinding {
             None,
             &overrides,
         );
-        let provider = ObjectProvider::from(prefix.scheme());
-        let has_response_identity_source = response.has_response_identity(provider);
+        let scheme = prefix.scheme();
+        let has_response_identity_source = response.has_response_identity(scheme);
         let needs_local_config = !has_response_identity_source
-            || !response.has_connection(provider, prefix.account());
+            || !response.has_connection(scheme, prefix.account());
         let routes = ScopedRoutes::new(needs_local_config);
         Self {
             kind: BindingKind::Scoped(ScopedBinding {
@@ -144,11 +144,11 @@ impl RouteBinding {
         routes: &RefCell<FallbackRoutes>,
         object: &ObjectUri,
     ) -> Result<Rc<CatalogRoute>> {
-        let provider = ObjectProvider::from(object.scheme());
+        let scheme = object.scheme();
         let response = self.provider_config(None);
-        let has_response_identity_source = response.has_response_identity(provider);
+        let has_response_identity_source = response.has_response_identity(scheme);
         let needs_local_config = !has_response_identity_source
-            || !response.has_connection(provider, object.account());
+            || !response.has_connection(scheme, object.account());
         let selected = if needs_local_config {
             self.select_storage_server(object)?
         } else {
@@ -191,13 +191,13 @@ impl RouteBinding {
         has_response_identity_source: bool,
         selected: Option<&SelectedStorageProfile>,
     ) -> Result<Rc<CatalogRoute>> {
-        let provider = ObjectProvider::from(object.scheme());
+        let scheme = object.scheme();
         let account = object.account();
         // Parse REST identities before reading the selected mapping: partial
         // identities cannot acquire fields from a different identity.
         let response_config = self
             .provider_config(None)
-            .resolve(provider, account)?
+            .resolve(scheme, account)?
             .into_owned();
         // A switch-only anonymous=false response is not a replacement identity.
         // Local credentials still require a valid server/mapping combination:
@@ -216,7 +216,7 @@ impl RouteBinding {
         let config = match local_config.as_ref() {
             Some(local_config) => self
                 .provider_config(Some(local_config))
-                .resolve(provider, account)?
+                .resolve(scheme, account)?
                 .into_owned(),
             None => response_config,
         };

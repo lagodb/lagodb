@@ -3,9 +3,9 @@
 use std::borrow::Cow;
 
 use iceberg_lite::Result;
+use lagodb_core::storage::profile::ObjectScheme;
 use lagodb_storage::{AzureStoreConfig, StoreConfig};
 
-use super::super::routes::ObjectProvider;
 use super::{AZURE_PROPERTIES, ProviderConfig};
 
 impl<'a> ProviderConfig<'a> {
@@ -39,7 +39,7 @@ impl<'a> ProviderConfig<'a> {
                 .as_deref()
                 .is_some_and(|endpoint| endpoint.starts_with("http://"));
         }
-        if let (Some(identity), _) = self.identity(ObjectProvider::Azure) {
+        if let (Some(identity), _) = self.identity(ObjectScheme::Azure) {
             config.access_key = identity.secret("adls.account-key");
             config.bearer_token = identity.secret("adls.bearer-token");
             config.sas_token = identity.secret("adls.sas-token");

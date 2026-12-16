@@ -13,8 +13,8 @@ use lagodb_core::fdw::{
 use lagodb_core::runtime_api::TableScanTaskMetrics;
 use pgrx::pg_sys;
 
-use super::super::provider::LagodbIceberg;
-use super::ForeignMutationScan;
+use super::ForeignTargetScanContext;
+use crate::foreign::provider::LagodbIceberg;
 use crate::predicate::IcebergBoundPredicate;
 use crate::scan::{PreparedScan, ReaderPredicate};
 
@@ -41,7 +41,7 @@ enum ScanExecutionState {
 }
 
 impl IcebergFdwScanState {
-    pub(crate) fn task_metrics(&self) -> Option<TableScanTaskMetrics> {
+    pub(super) fn task_metrics(&self) -> Option<TableScanTaskMetrics> {
         match &self.execution {
             ScanExecutionState::SerialScan(scan) => scan.task_metrics(),
             ScanExecutionState::PostgresParallelScan(scan) => scan.task_metrics(),
@@ -49,7 +49,7 @@ impl IcebergFdwScanState {
         }
     }
 
-    pub(crate) fn start(
+    pub(super) fn start(
         self,
         context: StartForeignScanContext<'_, LagodbIceberg>,
     ) -> Result<Self, ForeignScanError> {
@@ -77,7 +77,9 @@ impl IcebergFdwScanState {
 
     /// Mutation context of a begun target scan, read by BeginForeignModify
     /// after BeginForeignScan and before any row is produced.
-    pub(crate) fn mutation_context(&self) -> Option<ForeignMutationScan> {
+    pub(in crate::foreign) fn mutation_context(
+        &self,
+    ) -> Option<ForeignTargetScanContext> {
         match &self.execution {
             ScanExecutionState::MutationAwaitingStart(prepared) => {
                 Some(prepared.context())
@@ -88,7 +90,7 @@ impl IcebergFdwScanState {
 
     /// Dispatch one PostgreSQL tuple callback to its fixed execution mode.
     /// This is the only mode branch on the per-row ForeignScan path.
-    pub(crate) fn next_slot(
+    pub(super) fn next_slot(
         &mut self,
         output: &mut ScanSlotWriter<'_>,
     ) -> Result<bool, ForeignScanError> {
@@ -103,7 +105,7 @@ impl IcebergFdwScanState {
         }
     }
 
-    pub(crate) fn rescan(
+    pub(super) fn rescan(
         &mut self,
         context: ReScanForeignScanContext<'_, LagodbIceberg>,
     ) -> Result<(), ForeignScanError> {
@@ -127,26 +129,26 @@ impl IcebergFdwScanState {
         }
     }
 
-    pub(crate) fn parallel_workers_allowed(&self) -> bool {
+    pub(super) fn parallel_workers_allowed(&self) -> bool {
         self.parallel().workers_allowed()
     }
 
-    pub(crate) fn estimate_dsm(&self) -> Result<pg_sys::Size, ForeignScanError> {
+    pub(super) fn estimate_dsm(&self) -> Result<pg_sys::Size, ForeignScanError> {
         self.parallel().estimate_dsm()
     }
 
-    pub(crate) unsafe fn initialize_dsm(
+    pub(super) unsafe fn initialize_dsm(
         &mut self,
         coordinate: *mut c_void,
     ) -> Result<(), ForeignScanError> {
         unsafe { self.parallel_mut().initialize_dsm(coordinate) }
     }
 
-    pub(crate) fn reinitialize_dsm(&mut self) -> Result<(), ForeignScanError> {
+    pub(super) fn reinitialize_dsm(&mut self) -> Result<(), ForeignScanError> {
         self.parallel_mut().reinitialize_dsm()
     }
 
-    pub(crate) unsafe fn initialize_worker(
+    pub(super) unsafe fn initialize_worker(
         &mut self,
         coordinate: *mut c_void,
     ) -> Result<(), ForeignScanError> {
@@ -154,7 +156,7 @@ impl IcebergFdwScanState {
     }
 
     /// PostgreSQL shuts down every ForeignScan, parallel-aware or not.
-    pub(crate) fn shutdown_parallel(&mut self) {
+    pub(super) fn shutdown_parallel(&mut self) {
         if let ScanExecutionState::PostgresParallelScan(scan) = &mut self.execution {
             scan.shutdown();
         }

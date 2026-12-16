@@ -1,7 +1,8 @@
 mod binding;
 mod creation;
 mod definition;
+mod type_mapping;
 
 pub(crate) use binding::ForeignSchemaBinding;
-pub(super) use creation::ForeignTableCreation;
-pub(crate) use definition::ForeignTableSchema;
+pub(in crate::foreign) use creation::RemoteSchemaBuilder;
+pub(in crate::foreign) use definition::ForeignTableSchema;

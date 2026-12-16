@@ -12,20 +12,20 @@ use lagodb_core::fdw::{
 use lagodb_core::handles::{ExecutorHandle, RelationHandle};
 use pgrx::pg_sys;
 
-use super::error::IcebergFdwError;
-use super::options::ForeignTableIdentity;
-use super::provider::LagodbIceberg;
-use super::relation::ResolvedForeignTableBinding;
-use super::scan::ForeignMutationScan;
-use super::schema::ForeignSchemaBinding;
-use super::transaction::ForeignTransaction;
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::ForeignTableIdentity;
+use crate::foreign::provider::LagodbIceberg;
+use crate::foreign::relation::ResolvedForeignTableBinding;
+use crate::foreign::scan::ForeignTargetScanContext;
+use crate::foreign::schema::ForeignSchemaBinding;
+use crate::foreign::transaction::ForeignTransaction;
 use plan_private::IcebergFdwModifyPrivate;
 use state::{IcebergFdwModifyState, RowModifyKind};
 
 impl FdwModify for LagodbIceberg {
     type ModifyPrivateData = IcebergFdwModifyPrivate;
     type ModifyState = IcebergFdwModifyState;
-    type TargetScanContext = ForeignMutationScan;
+    type TargetScanContext = ForeignTargetScanContext;
 
     fn capabilities(
         _context: &ForeignModifyRelationContext<'_>,
@@ -100,7 +100,7 @@ impl LagodbIceberg {
     fn begin_row_modify_state(
         kind: RowModifyKind,
         planned: &IcebergFdwModifyPrivate,
-        mutation_scan: Option<ForeignMutationScan>,
+        mutation_scan: Option<ForeignTargetScanContext>,
         command_id: pg_sys::CommandId,
     ) -> Result<IcebergFdwModifyState, ForeignModifyError> {
         let scan = mutation_scan.ok_or(IcebergFdwError::InvalidPlan {

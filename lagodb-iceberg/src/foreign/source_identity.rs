@@ -4,8 +4,8 @@ use iceberg_lite::spec::TableMetadata;
 use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
 use uuid::{Uuid, fmt::Hyphenated};
 
-use super::error::IcebergFdwError;
 use crate::error::IcebergError;
+use crate::foreign::error::IcebergFdwError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlanSourceIdentity {

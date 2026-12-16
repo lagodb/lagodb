@@ -14,16 +14,16 @@ use lagodb_core::hooks::{
 use lagodb_core::storage::foreign::ForeignOptionView;
 use pgrx::{PgTryBuilder, pg_sys};
 
-use super::super::catalog::{CatalogAccessIdentity, RemoteTableKey};
-use super::super::error::IcebergFdwError;
-use super::super::options::{ForeignIdentifier, ForeignTableCreateOptions};
-use super::super::provider::LagodbIceberg;
-use super::super::relation::RemoteTableTarget;
-use super::super::schema::{
-    ForeignSchemaBinding, ForeignTableCreation, ForeignTableSchema,
-};
-use super::super::transaction::ForeignTransaction;
 use crate::create_command::CreateCommandStack;
+use crate::foreign::catalog::{CatalogAccessIdentity, RemoteTableKey};
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::{ForeignIdentifier, ForeignTableCreateOptions};
+use crate::foreign::provider::LagodbIceberg;
+use crate::foreign::relation::RemoteTableTarget;
+use crate::foreign::schema::{
+    ForeignSchemaBinding, ForeignTableSchema, RemoteSchemaBuilder,
+};
+use crate::foreign::transaction::ForeignTransaction;
 
 pub(super) struct IcebergForeignTableDdl;
 
@@ -217,7 +217,7 @@ impl IcebergForeignTableDdl {
             )
             .into());
         }
-        let schema = ForeignTableCreation::from_relation(&relation)?;
+        let schema = RemoteSchemaBuilder::from_relation(&relation)?;
         let table = remote.stage_create(oid, schema)?;
         ForeignSchemaBinding::new(&relation)?
             .validate_definition(table.metadata(), remote.identity())?;

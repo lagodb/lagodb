@@ -38,10 +38,10 @@ use iceberg_lite::{CatalogBuilder, Result};
 
 use crate::storage::LocalStorage;
 
-pub(crate) struct PgSqliteCatalogBuilder;
+pub(super) struct PgSqliteCatalogBuilder;
 
 impl PgSqliteCatalogBuilder {
-    pub(crate) fn load(
+    pub(super) fn load(
         name: String,
         properties: HashMap<String, String>,
     ) -> Result<SqliteCatalog> {

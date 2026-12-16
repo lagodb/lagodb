@@ -14,10 +14,10 @@ use iceberg_lite::table::Table;
 use lagodb_core::handles::ExecutorHandle;
 use pgrx::pg_sys;
 
-use super::catalog::{
-    CatalogConnection, CatalogSession, ForeignCatalog, RemoteTableKey,
+use crate::foreign::catalog::{
+    CatalogSession, ForeignCatalog, RemoteTableKey, ResolvedCatalogConfig,
 };
-use super::error::IcebergFdwError;
+use crate::foreign::error::IcebergFdwError;
 
 struct CachedTable {
     key: RemoteTableKey,
@@ -25,17 +25,17 @@ struct CachedTable {
     base: Table,
 }
 
-struct ActiveExecutionCaches {
+struct ActiveExecutionCache {
     estate: *mut pg_sys::EState,
     cache: Weak<ExecutorForeignTableCache>,
 }
 
 thread_local! {
-    static ACTIVE: RefCell<Vec<ActiveExecutionCaches>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE: RefCell<Vec<ActiveExecutionCache>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) struct ExecutorForeignTableCache {
-    rest_catalogs: RefCell<Vec<Rc<CatalogSession>>>,
+    rest_sessions: RefCell<Vec<Rc<CatalogSession>>>,
     tables: RefCell<Vec<CachedTable>>,
 }
 
@@ -53,11 +53,11 @@ impl ExecutorForeignTableCache {
                 return cache;
             }
             let cache = Rc::new(Self {
-                rest_catalogs: RefCell::new(Vec::new()),
+                rest_sessions: RefCell::new(Vec::new()),
                 tables: RefCell::new(Vec::new()),
             });
             executor.retain(Rc::clone(&cache));
-            active.push(ActiveExecutionCaches {
+            active.push(ActiveExecutionCache {
                 estate: executor.as_raw(),
                 cache: Rc::downgrade(&cache),
             });
@@ -70,37 +70,37 @@ impl ExecutorForeignTableCache {
     pub(super) fn bind_table(
         &self,
         key: &RemoteTableKey,
-        connection: CatalogConnection,
+        config: ResolvedCatalogConfig,
         transaction_catalog: Option<ForeignCatalog>,
     ) -> Result<(Rc<CatalogSession>, Table), IcebergFdwError> {
         if let Some(cached) =
             self.tables.borrow().iter().find(|entry| &entry.key == key)
         {
-            if cached.catalog.runtime_config() != connection.runtime_config() {
+            if cached.catalog.runtime_config() != config.runtime_config() {
                 return Err(IcebergFdwError::CatalogConfigurationChanged);
             }
             return Ok((Rc::clone(&cached.catalog), cached.base.clone()));
         }
         let cached_catalog = self
-            .rest_catalogs
+            .rest_sessions
             .borrow()
             .iter()
             .find(|session| {
-                session.identity() == connection.identity()
-                    && session.runtime_config() == connection.runtime_config()
+                session.identity() == config.identity()
+                    && session.runtime_config() == config.runtime_config()
             })
             .map(Rc::clone);
         let is_new = cached_catalog.is_none();
         // No cache borrow survives catalog or table-file I/O.
         let catalog = match cached_catalog {
             Some(catalog) => catalog,
-            None => Rc::new(connection.into_session(transaction_catalog)?),
+            None => Rc::new(config.into_session(transaction_catalog)?),
         };
         let base = catalog.as_catalog().load_table(key.table())?;
         // SQLite retains its existing transaction-connection reuse policy.
         // Only successful REST table loads populate the shared client bindings.
-        if is_new && catalog.catalog_type().reuses_executor_session() {
-            self.rest_catalogs.borrow_mut().push(Rc::clone(&catalog));
+        if is_new && catalog.reusable_in_executor() {
+            self.rest_sessions.borrow_mut().push(Rc::clone(&catalog));
         }
         self.tables.borrow_mut().push(CachedTable {
             key: key.clone(),

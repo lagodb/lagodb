@@ -17,11 +17,11 @@ use ureq::unversioned::transport::time::Duration;
 /// means the backend can retain transaction resources and locks until DNS
 /// returns. Preserving a single-threaded backend is the chosen tradeoff.
 #[derive(Default)]
-pub(super) struct PostgresResolver {
+pub(super) struct PgResolver {
     inner: DefaultResolver,
 }
 
-impl Resolver for PostgresResolver {
+impl Resolver for PgResolver {
     fn resolve(
         &self,
         uri: &Uri,
@@ -44,10 +44,8 @@ impl Resolver for PostgresResolver {
     }
 }
 
-impl fmt::Debug for PostgresResolver {
+impl fmt::Debug for PgResolver {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PostgresResolver")
-            .finish_non_exhaustive()
+        formatter.debug_struct("PgResolver").finish_non_exhaustive()
     }
 }

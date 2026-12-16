@@ -14,14 +14,13 @@ use lagodb_core::fdw::{
 use lagodb_core::runtime_api::TableScanTaskMetrics;
 use pgrx::pg_sys;
 
-use crate::scan::{ReaderScanCost, ScanVolume};
-
-use super::super::error::IcebergFdwError;
-use super::super::filter::{FdwPlannedPredicate, IcebergFdwFilterPlanner};
-use super::super::planning_source::ForeignPlanningSource;
-use super::super::provider::LagodbIceberg;
+use super::filter::{IcebergFdwFilterPlanner, IcebergFdwPlannedPredicate};
 use super::plan_private::IcebergFdwScanPrivate;
+use super::planning_source::ForeignPlanningSource;
 use super::state::IcebergFdwScanState;
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::provider::LagodbIceberg;
+use crate::scan::{ReaderScanCost, ScanVolume};
 
 const UNANALYZED_FALLBACK_PAGES: pg_sys::BlockNumber = 10;
 
@@ -147,7 +146,7 @@ impl FdwScan for LagodbIceberg {
     }
 
     fn explain_filter(
-        predicate: &FdwPlannedPredicate,
+        predicate: &IcebergFdwPlannedPredicate,
         values: ForeignFilterExplainValues<'_>,
     ) -> Result<Option<String>, ForeignScanError> {
         Ok(Some(predicate.explain(values)))

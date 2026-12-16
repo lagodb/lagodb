@@ -6,7 +6,7 @@ use lagodb_core::hooks::{
 };
 use pgrx::pg_sys;
 
-use super::super::transaction::ForeignTransaction;
+use crate::foreign::transaction::ForeignTransaction;
 
 pub(super) struct IcebergForeignTableDropHook;
 

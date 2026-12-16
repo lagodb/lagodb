@@ -12,8 +12,8 @@ use ureq::config::{AutoHeaderValue, Config};
 use ureq::unversioned::transport::{Connector, RustlsConnector};
 use ureq::{Agent, RequestExt};
 
-use super::connection::PostgresConnector;
-use super::resolver::PostgresResolver;
+use super::connection::PgConnector;
+use super::resolver::PgResolver;
 use super::wait::HttpTimeout;
 
 // One PostgreSQL backend issues REST requests serially against one catalog
@@ -36,12 +36,12 @@ const MAX_RESPONSE_READ_BYTES: u64 = MAX_RESPONSE_BODY_BYTES as u64 + 1;
 /// so REST catalogs reuse its connection pool. This preserves catalog session
 /// isolation and request behavior: it avoids repeated connection setup but does
 /// not remove catalog API requests such as `/v1/config`.
-pub(crate) struct PgRestHttpTransport {
+pub(in crate::foreign::catalog::rest) struct PgRestHttpTransport {
     agent: Agent,
 }
 
 impl PgRestHttpTransport {
-    pub(crate) fn new() -> Result<Self> {
+    pub(in crate::foreign::catalog::rest) fn new() -> Result<Self> {
         let config = Config::builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -52,9 +52,9 @@ impl PgRestHttpTransport {
             .max_idle_connections(MAX_IDLE_CONNECTIONS)
             .max_idle_connections_per_host(MAX_IDLE_CONNECTIONS_PER_HOST)
             .build();
-        let connector = PostgresConnector.chain(RustlsConnector::default());
+        let connector = PgConnector.chain(RustlsConnector::default());
         Ok(Self {
-            agent: Agent::with_parts(config, connector, PostgresResolver::default()),
+            agent: Agent::with_parts(config, connector, PgResolver::default()),
         })
     }
 

@@ -9,14 +9,14 @@ use iceberg_lite::table::Table;
 use pgrx::pg_sys;
 
 use super::ForeignTransaction;
-use crate::foreign::IcebergFdwError;
 use crate::foreign::catalog::{
     BoundCatalogTable, CatalogAccessIdentity, CatalogRuntimeConfig, ForeignCatalog,
     RemoteTableKey,
 };
+use crate::foreign::error::IcebergFdwError;
 
 /// A resolved table and the published data batches visible to one read.
-pub(crate) struct ForeignTableReadView {
+pub(in crate::foreign) struct ForeignTableReadView {
     key: RemoteTableKey,
     base: Table,
     delta: Option<Arc<SnapshotDelta>>,
@@ -35,7 +35,7 @@ impl ForeignTableReadView {
         Self { key, base, delta }
     }
 
-    pub(crate) fn metadata(&self) -> &TableMetadata {
+    pub(in crate::foreign) fn metadata(&self) -> &TableMetadata {
         self.base.metadata()
     }
 
@@ -43,7 +43,7 @@ impl ForeignTableReadView {
         (&self.key, &self.base)
     }
 
-    pub(crate) fn into_parts(
+    pub(in crate::foreign) fn into_parts(
         self,
     ) -> (RemoteTableKey, Table, Option<Arc<SnapshotDelta>>) {
         (self.key, self.base, self.delta)
@@ -54,7 +54,7 @@ impl ForeignTransaction {
     /// Validate existing transaction state before any catalog I/O and reuse its
     /// SQLite connection. REST reuse belongs to the executor, not this write
     /// transaction. A read never enrolls a writer.
-    pub(crate) fn catalog_from_transaction(
+    pub(in crate::foreign) fn catalog_from_transaction(
         catalog_identity: CatalogAccessIdentity,
         runtime_config: &CatalogRuntimeConfig,
     ) -> Result<Option<ForeignCatalog>, IcebergFdwError> {
@@ -72,7 +72,7 @@ impl ForeignTransaction {
     }
 
     /// Whether the table has state that a parallel worker cannot reconstruct.
-    pub(crate) fn has_local_actions(key: &RemoteTableKey) -> bool {
+    pub(in crate::foreign) fn has_local_actions(key: &RemoteTableKey) -> bool {
         Self::current_if_active().is_some_and(|tracker| {
             tracker
                 .inner
@@ -87,7 +87,7 @@ impl ForeignTransaction {
     /// Bind the resolved table and the published actions visible to the read CID.
     /// Maintenance passes `None` to inspect all staged actions. Active writer
     /// buffers are not readable, and a bound scan never acquires later batches.
-    pub(crate) fn scan_view(
+    pub(in crate::foreign) fn scan_view(
         catalog_table: BoundCatalogTable,
         read_command_id: Option<pg_sys::CommandId>,
     ) -> Result<ForeignTableReadView, IcebergFdwError> {

@@ -6,10 +6,10 @@ use iceberg_lite::catalog::{NamespaceIdent, TableIdent};
 use lagodb_core::diag::PgError;
 use pgrx::{Array, IntoDatum, PgTryBuilder, direct_function_call, pg_sys};
 
-use super::super::error::IcebergFdwError;
 use crate::error::IcebergError;
+use crate::foreign::error::IcebergFdwError;
 
-pub(crate) struct ForeignIdentifier;
+pub(in crate::foreign) struct ForeignIdentifier;
 
 impl ForeignIdentifier {
     fn components(value: &str) -> Result<Vec<String>, IcebergFdwError> {
@@ -35,7 +35,9 @@ impl ForeignIdentifier {
         .execute()
     }
 
-    pub(crate) fn table(value: &str) -> Result<TableIdent, IcebergFdwError> {
+    pub(in crate::foreign) fn table(
+        value: &str,
+    ) -> Result<TableIdent, IcebergFdwError> {
         let mut parts = Self::components(value)?;
         if parts.len() < 2 {
             return Err(IcebergFdwError::invalid_option(
@@ -52,7 +54,7 @@ impl ForeignIdentifier {
     /// PG has already parsed IMPORT's remote schema as a SQL identifier.
     /// Dots separate namespace levels; preserve each component verbatim.
     /// Component-internal dots and nested quoting are not supported by IMPORT.
-    pub(crate) fn import_namespace(
+    pub(in crate::foreign) fn import_namespace(
         value: &str,
     ) -> Result<NamespaceIdent, IcebergFdwError> {
         Ok(NamespaceIdent::from_vec(
@@ -62,7 +64,7 @@ impl ForeignIdentifier {
 
     /// Always quote each component: this preserves case, dots and keywords
     /// without depending on TableIdent's display-only dot joining.
-    pub(crate) fn table_path(identifier: &TableIdent) -> String {
+    pub(in crate::foreign) fn table_path(identifier: &TableIdent) -> String {
         let mut path = String::new();
         for component in identifier
             .namespace()

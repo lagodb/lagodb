@@ -5,14 +5,14 @@ use lagodb_core::fdw::{
 };
 use lagodb_core::handles::ExecutorHandle;
 
+use super::super::ForeignTargetScanContext;
 use super::execution::PostgresParallelScan;
 use super::mutation::PreparedMutationScan;
 use super::{IcebergFdwScanState, ScanExecutionState};
-use crate::foreign::scan::ForeignMutationScan;
-use crate::foreign::{
-    ForeignSchemaBinding, ForeignTransaction, LagodbIceberg,
-    ResolvedForeignTableBinding,
-};
+use crate::foreign::provider::LagodbIceberg;
+use crate::foreign::relation::ResolvedForeignTableBinding;
+use crate::foreign::schema::ForeignSchemaBinding;
+use crate::foreign::transaction::ForeignTransaction;
 use crate::predicate::IcebergBoundPredicate;
 use crate::scan::{
     IcebergReadSnapshot, PreparedScan, ReaderPredicate, ScanPredicates,
@@ -23,7 +23,7 @@ use crate::schema::{
 };
 
 impl IcebergFdwScanState {
-    pub(crate) fn begin(
+    pub(in crate::foreign::scan) fn begin(
         context: BeginForeignScanContext<'_, LagodbIceberg>,
     ) -> Result<Self, ForeignScanError> {
         // SAFETY: BeginForeignScan borrows the initialized owning executor.
@@ -101,7 +101,7 @@ impl IcebergFdwScanState {
         )?;
         let tasks = prepared.plan_positioned_tasks()?;
         let registry = ForeignTransaction::mutation_registry(&key)?;
-        let mutation = ForeignMutationScan::new(
+        let mutation = ForeignTargetScanContext::new(
             context.private_data.identity().clone(),
             key,
             table,

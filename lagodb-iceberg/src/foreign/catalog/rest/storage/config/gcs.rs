@@ -5,9 +5,9 @@ use std::borrow::Cow;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use iceberg_lite::{Error, ErrorKind, Result};
+use lagodb_core::storage::profile::ObjectScheme;
 use lagodb_storage::{GcsStoreConfig, SecretString, StoreConfig};
 
-use super::super::routes::ObjectProvider;
 use super::{GCS_PROPERTIES, ProviderConfig};
 
 impl<'a> ProviderConfig<'a> {
@@ -27,7 +27,7 @@ impl<'a> ProviderConfig<'a> {
         if self.has("gcs.service.host") {
             config.base_url = self.value("gcs.service.host");
         }
-        let (identity, anonymous) = self.identity(ObjectProvider::Gcs);
+        let (identity, anonymous) = self.identity(ObjectScheme::Gcs);
         if let Some(identity) = identity {
             config.service_account_path = None;
             config.application_credentials_path = None;

@@ -14,12 +14,12 @@ use lagodb_core::handles::HeapTupleGuard;
 use lagodb_core::tuple::SlotDatumWriter;
 use pgrx::pg_sys;
 
-use super::error::IcebergFdwError;
-use super::options::ForeignTableIdentity;
-use super::provider::LagodbIceberg;
-use super::relation::ResolvedForeignTableBinding;
-use super::schema::ForeignSchemaBinding;
-use super::transaction::ForeignTransaction;
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::ForeignTableIdentity;
+use crate::foreign::provider::LagodbIceberg;
+use crate::foreign::relation::ResolvedForeignTableBinding;
+use crate::foreign::schema::ForeignSchemaBinding;
+use crate::foreign::transaction::ForeignTransaction;
 use crate::scan::{IcebergReadSnapshot, PreparedScan, ScanPredicates};
 use crate::schema::IcebergTableKind;
 

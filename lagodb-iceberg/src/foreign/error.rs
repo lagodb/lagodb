@@ -128,11 +128,11 @@ pub(crate) enum IcebergFdwError {
 }
 
 impl IcebergFdwError {
-    pub(crate) fn unsupported_option(name: impl Into<String>) -> Self {
+    pub(in crate::foreign) fn unsupported_option(name: impl Into<String>) -> Self {
         Self::UnsupportedOption { name: name.into() }
     }
 
-    pub(crate) fn invalid_option(
+    pub(in crate::foreign) fn invalid_option(
         name: impl Into<String>,
         reason: &'static str,
     ) -> Self {

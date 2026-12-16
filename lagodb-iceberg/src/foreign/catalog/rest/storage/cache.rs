@@ -14,11 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lagodb_core::storage::profile::ObjectScheme;
 use lagodb_core::storage::service::{BackendStorageService, StorageEndpoint};
 use lagodb_storage::{StorageError, StorageResult, StoreConfig};
 use pgrx::pg_sys;
 
-use super::routes::ObjectProvider;
 use crate::foreign::catalog::CatalogAccessIdentity;
 
 thread_local! {
@@ -39,7 +39,7 @@ pub(super) struct ConfiguredStorageRouteId {
     catalog: CatalogAccessIdentity,
     profile_server_oid: Option<pg_sys::Oid>,
     socket_path: PathBuf,
-    provider: ObjectProvider,
+    scheme: ObjectScheme,
     object_endpoint: Option<String>,
     bucket: String,
     account: Option<String>,
@@ -50,7 +50,7 @@ impl ConfiguredStorageRouteId {
     pub(super) fn new(
         catalog: CatalogAccessIdentity,
         endpoint: &StorageEndpoint,
-        provider: ObjectProvider,
+        scheme: ObjectScheme,
         bucket: &str,
         account: Option<&str>,
         prefix: Option<&str>,
@@ -66,7 +66,7 @@ impl ConfiguredStorageRouteId {
             catalog,
             profile_server_oid: None,
             socket_path: endpoint.socket_path().to_path_buf(),
-            provider,
+            scheme,
             object_endpoint: object_endpoint.map(str::to_owned),
             bucket: bucket.to_owned(),
             account: account.map(str::to_owned),

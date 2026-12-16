@@ -85,8 +85,8 @@ impl ForeignTransaction {
                             key: key.clone(),
                             staged_create: state.is_staged_create(),
                             transaction: state.iceberg_transaction(),
-                            file_io: state.commit_base().file_io().clone(),
-                            base_metadata: state.commit_base().metadata_ref(),
+                            file_io: state.current_base().file_io().clone(),
+                            base_metadata: state.current_base().metadata_ref(),
                             actions: Rc::clone(&state.transaction().actions),
                         })
                         .collect::<Vec<_>>();

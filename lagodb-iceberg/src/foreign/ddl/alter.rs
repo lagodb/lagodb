@@ -33,8 +33,8 @@ use lagodb_core::hooks::{
 };
 use pgrx::pg_sys;
 
-use super::super::error::IcebergFdwError;
-use super::super::transaction::ForeignTransaction;
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::transaction::ForeignTransaction;
 
 pub(super) struct IcebergStagedSchemaGuard;
 pub(super) struct IcebergStagedOptionsGuard;

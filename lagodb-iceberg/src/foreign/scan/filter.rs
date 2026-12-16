@@ -10,26 +10,26 @@ use lagodb_core::expr::pushdown::{
 use lagodb_core::fdw::ForeignFilterExplainValues;
 use lagodb_core::plan_data::{PlanDataReader, PlanDataWriter};
 
-use super::error::IcebergFdwError;
 use super::planning_source::ForeignPlanningSource;
-use super::provider::LagodbIceberg;
-use super::source_identity::PlanSourceIdentity;
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::provider::LagodbIceberg;
+use crate::foreign::source_identity::PlanSourceIdentity;
 use crate::predicate::{
     IcebergBoundPredicate, IcebergFilterPlanner, IcebergPlannedPredicate,
     PredicateStorageContract,
 };
 
-pub(crate) struct FdwPlannedPredicate {
+pub(crate) struct IcebergFdwPlannedPredicate {
     source: PlanSourceIdentity,
     predicate: IcebergPlannedPredicate,
 }
 
-impl FdwPlannedPredicate {
-    pub(crate) fn source(&self) -> &PlanSourceIdentity {
+impl IcebergFdwPlannedPredicate {
+    pub(super) fn source(&self) -> &PlanSourceIdentity {
         &self.source
     }
 
-    pub(crate) fn explain(&self, values: ForeignFilterExplainValues<'_>) -> String {
+    pub(super) fn explain(&self, values: ForeignFilterExplainValues<'_>) -> String {
         self.predicate.explain_with(|id| values.value(id))
     }
 }
@@ -95,7 +95,7 @@ impl IcebergFdwFilterPlanner {
 }
 
 impl FilterPushdownPlanner for IcebergFdwFilterPlanner {
-    type PlannedPredicate = FdwPlannedPredicate;
+    type PlannedPredicate = IcebergFdwPlannedPredicate;
     type Error = IcebergFdwError;
 
     fn try_plan_filter(
@@ -103,18 +103,18 @@ impl FilterPushdownPlanner for IcebergFdwFilterPlanner {
         fragment: &PredicateFragment,
     ) -> Result<FilterPlan<Self::PlannedPredicate>, Self::Error> {
         let (source, planner) = self.ready()?;
-        Ok(planner
-            .try_plan_filter(fragment)?
-            .map(|predicate| FdwPlannedPredicate {
+        Ok(planner.try_plan_filter(fragment)?.map(|predicate| {
+            IcebergFdwPlannedPredicate {
                 source: source.clone(),
                 predicate,
-            }))
+            }
+        }))
     }
 }
 
 impl FilterPushdown for LagodbIceberg {
     type Planner = IcebergFdwFilterPlanner;
-    type PlannedPredicate = FdwPlannedPredicate;
+    type PlannedPredicate = IcebergFdwPlannedPredicate;
     type BoundPredicate = IcebergBoundPredicate;
     type Error = IcebergFdwError;
 
@@ -141,7 +141,7 @@ impl FilterPushdown for LagodbIceberg {
         reader: &mut PlanDataReader<'_>,
         binding_count: usize,
     ) -> Result<Self::PlannedPredicate, Self::Error> {
-        Ok(FdwPlannedPredicate {
+        Ok(IcebergFdwPlannedPredicate {
             source: PlanSourceIdentity::decode(reader)?,
             predicate: IcebergPlannedPredicate::decode(reader, binding_count)?,
         })

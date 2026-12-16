@@ -4,10 +4,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lagodb_core::storage::profile::ObjectUri;
+use lagodb_core::storage::profile::{ObjectScheme, ObjectUri};
 use pgrx::pg_sys;
 
-use super::super::routes::{CatalogRoute, ObjectProvider};
+use super::super::route::CatalogRoute;
 
 pub(super) enum ScopedRoutes {
     /// The REST response completely defines the effective storage config, so
@@ -39,7 +39,7 @@ pub(super) struct FallbackRoutes {
     storage_servers: HashMap<pg_sys::Oid, AccountRoutes>,
     // Without a selected server, the REST response route is namespaced by every
     // object URI component that can affect the configured service.
-    response_namespaces: HashMap<ObjectProvider, HashMap<Box<str>, AccountRoutes>>,
+    response_namespaces: HashMap<ObjectScheme, HashMap<Box<str>, AccountRoutes>>,
 }
 
 #[derive(Default)]
@@ -79,7 +79,7 @@ impl FallbackRoutes {
                 .get(object.account()),
             None => self
                 .response_namespaces
-                .get(&ObjectProvider::from(object.scheme()))?
+                .get(&object.scheme())?
                 .get(object.bucket())?
                 .get(object.account()),
         }
@@ -99,7 +99,7 @@ impl FallbackRoutes {
                 .insert(object.account(), route),
             None => self
                 .response_namespaces
-                .entry(ObjectProvider::from(object.scheme()))
+                .entry(object.scheme())
                 .or_default()
                 .entry(object.bucket().into())
                 .or_default()

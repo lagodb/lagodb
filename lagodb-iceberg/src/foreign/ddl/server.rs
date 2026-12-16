@@ -9,13 +9,13 @@ use lagodb_core::hooks::{
 };
 use pgrx::pg_sys;
 
-use super::super::error::IcebergFdwError;
-use super::super::options::IcebergFdwOptions;
-use super::super::provider::LagodbIceberg;
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::options::IcebergFdwOptions;
+use crate::foreign::provider::LagodbIceberg;
 
-pub(super) struct IcebergCatalogServerDdlGuard;
+pub(super) struct CatalogServerAlterGuard;
 
-impl UtilityHook for IcebergCatalogServerDdlGuard {
+impl UtilityHook for CatalogServerAlterGuard {
     fn name(&self) -> &'static str {
         "Iceberg catalog-server identity"
     }

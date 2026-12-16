@@ -1,10 +1,9 @@
 //! SQL-level Iceberg FDW identity and capability registration.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 
 use lagodb_core::fdw::{
-    FdwImportSchema, FdwRoutine, ForeignDataWrapper, ForeignImportError,
-    ForeignImportSchemaContext, ForeignValidationError, register_analyze,
+    FdwRoutine, ForeignDataWrapper, ForeignValidationError, register_analyze,
     register_import_schema, register_modify, register_scan,
 };
 use lagodb_core::handles::search_syscache1;
@@ -12,8 +11,7 @@ use lagodb_core::pg_fdw;
 use lagodb_core::storage::foreign::ForeignOptionView;
 use pgrx::pg_sys;
 
-use super::import::IcebergSchemaImporter;
-use super::options::IcebergFdwOptions;
+use crate::foreign::options::IcebergFdwOptions;
 
 #[pg_fdw(
     version = "0.1.0",
@@ -78,13 +76,5 @@ impl LagodbIceberg {
             pg_sys::pfree(symbol.cast());
         }
         matches
-    }
-}
-
-impl FdwImportSchema for LagodbIceberg {
-    fn import_schema(
-        context: &ForeignImportSchemaContext<'_>,
-    ) -> Result<Vec<CString>, ForeignImportError> {
-        IcebergSchemaImporter::import(context)
     }
 }

@@ -16,13 +16,13 @@ use lagodb_core::transaction::{
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
 
-use super::catalog::{
+use crate::error::{IcebergError, IcebergResult};
+use crate::foreign::catalog::{
     BoundCatalogTable, CatalogAccessIdentity, CatalogSession,
     PreparedCatalogPublication, RemoteTableKey,
 };
-use super::error::IcebergFdwError;
-use super::source_identity::PlanSourceIdentity;
-use crate::error::{IcebergError, IcebergResult};
+use crate::foreign::error::IcebergFdwError;
+use crate::foreign::source_identity::PlanSourceIdentity;
 use crate::write::{
     ActiveWriteGuard, RelationMutationRegistry, StagedWrite, TableTransactionState,
 };
@@ -34,7 +34,7 @@ mod read;
 mod state;
 
 use catalog_state::CatalogTransactionState;
-pub(crate) use read::ForeignTableReadView;
+pub(in crate::foreign) use read::ForeignTableReadView;
 use state::ForeignTableState;
 
 /// Foreign tables stage no exclusive action.
@@ -54,7 +54,7 @@ struct ForeignTransactionInner {
 
 /// One top-level PostgreSQL transaction's writable Iceberg catalog state.
 #[derive(Debug)]
-pub(crate) struct ForeignTransaction {
+pub(in crate::foreign) struct ForeignTransaction {
     inner: RefCell<ForeignTransactionInner>,
 }
 
@@ -63,7 +63,7 @@ thread_local! {
 }
 
 impl ForeignTransaction {
-    pub(crate) fn register_invalidation_observer() {
+    pub(in crate::foreign) fn register_invalidation_observer() {
         register_foreign_config_invalidation_observer(Self::invalidate_catalogs);
     }
 
@@ -98,7 +98,7 @@ impl ForeignTransaction {
     }
 
     /// Enroll a writable table before any object is produced.
-    pub(crate) fn begin_write(
+    pub(in crate::foreign) fn begin_write(
         catalog_table: BoundCatalogTable,
         read_command_id: Option<pg_sys::CommandId>,
         expected_source: Option<&PlanSourceIdentity>,
@@ -143,7 +143,7 @@ impl ForeignTransaction {
         Ok(())
     }
 
-    pub(crate) fn mutation_registry(
+    pub(in crate::foreign) fn mutation_registry(
         key: &RemoteTableKey,
     ) -> IcebergResult<RelationMutationRegistry> {
         let tracker = Self::current();
@@ -162,7 +162,7 @@ impl ForeignTransaction {
             ))
     }
 
-    pub(crate) fn begin_active_write(
+    pub(in crate::foreign) fn begin_active_write(
         key: &RemoteTableKey,
         table: &Table,
         command_id: pg_sys::CommandId,
@@ -191,7 +191,7 @@ impl ForeignTransaction {
             .begin_active_write(command_id, nest_level))
     }
 
-    pub(crate) fn stage_write(
+    pub(in crate::foreign) fn stage_write(
         key: &RemoteTableKey,
         write: StagedWrite,
     ) -> IcebergResult<()> {

@@ -1,16 +1,15 @@
-//! Catalog identities, sessions, adapters and publication requests.
+//! Catalog identities, sessions, adapters, and publication requests.
 
-mod connection;
+mod backend;
 mod key;
 mod rest;
 mod session;
 mod sqlite;
 
-pub(crate) use connection::{
-    CatalogAccessIdentity, CatalogConnection, CatalogRuntimeConfig,
+pub(in crate::foreign) use backend::{
+    CatalogChange, ForeignCatalog, PreparedCatalogPublication,
 };
-pub(crate) use key::RemoteTableKey;
-pub(crate) use session::{
-    BoundCatalogTable, CatalogChange, CatalogSession, ForeignCatalog,
-    PreparedCatalogPublication,
+pub(in crate::foreign) use key::{CatalogAccessIdentity, RemoteTableKey};
+pub(in crate::foreign) use session::{
+    BoundCatalogTable, CatalogRuntimeConfig, CatalogSession, ResolvedCatalogConfig,
 };
