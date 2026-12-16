@@ -9,7 +9,17 @@ use std::ptr;
 use pgrx::{PgTryBuilder, pg_guard, pg_sys};
 
 use super::init_resource_manager;
+use crate::backend::InjectionPoint;
 use crate::diag::{PgErrorReport, report_warning};
+
+struct CommittedCleanupInjectionPoints;
+
+impl CommittedCleanupInjectionPoints {
+    /// Immediately after a deferred `CommittedCleanup` action runs inside
+    /// `RESOURCE_RELEASE_AFTER_LOCKS`.
+    const AFTER_ACTION: InjectionPoint =
+        InjectionPoint::new(c"lagodb-core-committed-cleanup-after-action");
+}
 
 thread_local! {
     static COMMITTED: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
@@ -56,17 +66,33 @@ impl CommittedCleanup {
             return;
         }
         for cleanup in pending {
-            // As with owner fallback cleanup, an ERROR here cannot undo the
-            // committed transaction. Report it at this core callback boundary
-            // and continue with the remaining independent cleanup actions.
-            PgTryBuilder::new(AssertUnwindSafe(cleanup))
-                .catch_others(|error| {
-                    report_warning(format_args!(
-                        "error during committed cleanup after lock release: {}",
-                        PgErrorReport::from_caught(error),
-                    ));
-                })
-                .execute();
+            // Cleanup actions should not rely on throwing PostgreSQL ERROR.
+            // As with owner fallback cleanup, an unexpected ERROR here cannot
+            // undo the committed transaction; report it as WARNING and continue
+            // with the remaining independent cleanup actions.
+            //
+            // `RESOURCE_RELEASE_AFTER_LOCKS` runs inside `CommitTransaction`'s
+            // `HOLD_INTERRUPTS()` section, while PostgreSQL's `errfinish()`
+            // clears `InterruptHoldoffCount` before longjmp'ing. Restore the
+            // entry holdoff count if an ERROR is caught so `RESUME_INTERRUPTS()`
+            // does not trip Assert or underflow `uint32`.
+            // SAFETY: `InterruptHoldoffCount` is backend-local state accessed
+            // on the backend main thread.
+            let holdoff = unsafe { pg_sys::InterruptHoldoffCount };
+            PgTryBuilder::new(AssertUnwindSafe(move || {
+                cleanup();
+                CommittedCleanupInjectionPoints::AFTER_ACTION.run();
+            }))
+            .catch_others(|error| {
+                // SAFETY: restore the holdoff count active on entry to this
+                // cleanup action before returning to `CommitTransaction`.
+                unsafe { pg_sys::InterruptHoldoffCount = holdoff };
+                report_warning(format_args!(
+                    "error during committed cleanup after lock release: {}",
+                    PgErrorReport::from_caught(error).message(),
+                ));
+            })
+            .execute();
         }
     }
 }

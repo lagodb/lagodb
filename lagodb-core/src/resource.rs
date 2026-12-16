@@ -82,13 +82,14 @@ thread_local! {
 /// policy does not apply to normal committed transaction cleanup.
 ///
 /// Callbacks registered here run only in PostgreSQL's
-/// `RESOURCE_RELEASE_AFTER_LOCKS` phase. They must therefore be bounded,
-/// best-effort, and idempotent; they must not depend on relation locks, a live
-/// snapshot, executor borrows, or another resource owned by the releasing
-/// owner. A MemoryContext destructor may have consumed shared cleanup state
-/// first, so the callback must also tolerate an already-released resource.
-/// Resources that require commit, abort, or savepoint semantics belong in a
-/// [`crate::transaction::TransactionResource`] instead.
+/// `RESOURCE_RELEASE_AFTER_LOCKS` phase, while PostgreSQL holds interrupts.
+/// They must therefore be bounded, best-effort, and idempotent; they must not
+/// invoke PostgreSQL APIs that can raise `ERROR`, and must not depend on
+/// relation locks, a live snapshot, executor borrows, or another resource owned
+/// by the releasing owner. A MemoryContext destructor may have consumed shared
+/// cleanup state first, so the callback must also tolerate an already-released
+/// resource. Resources that require commit, abort, or savepoint semantics
+/// belong in a [`crate::transaction::TransactionResource`] instead.
 ///
 /// # Panics
 ///
@@ -242,7 +243,7 @@ unsafe extern "C-unwind" fn release_resource_callback(
             report_warning(format_args!(
                 "error during resource cleanup for handle {:?}: {}",
                 id,
-                PgErrorReport::from_caught(err)
+                PgErrorReport::from_caught(err).message(),
             ));
         })
         .execute();

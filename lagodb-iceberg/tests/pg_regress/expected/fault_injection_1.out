@@ -1,3 +1,16 @@
+--
+-- FAULT_INJECTION
+--
+-- Synchronous failure and cancellation paths that require PostgreSQL 17+
+-- injection points and own their fixtures.
+--
+-- Scope vs. sibling regression suites:
+--   * fault_injection.sql covers core CommittedCleanup holdoff recovery,
+--     managed VACUUM failure recovery, managed object-storage socket
+--     cancellation contexts, and foreign REST socket / XACT_EVENT_COMMIT
+--     publication cancellation contexts.
+--   * worker.sql covers asynchronous background-worker injection points.
+--
 -- PostgreSQL 17 introduced injection points; _1.out is the PostgreSQL 15 and
 -- 16 output.
 SELECT current_setting('server_version_num')::int < 170000 AS skip_test \gset

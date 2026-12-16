@@ -9,6 +9,7 @@ use std::rc::Rc;
 use iceberg_lite::io::FileIO;
 use iceberg_lite::spec::TableMetadataRef;
 use iceberg_lite::transaction::{PreparedTransaction, Transaction};
+use lagodb_core::backend::InjectionPoint;
 use lagodb_core::diag::{error_source_chain_detail, report_warning};
 
 use super::ForeignTransaction;
@@ -19,6 +20,16 @@ use crate::foreign::catalog::{
 use crate::foreign::error::IcebergFdwError;
 use crate::storage::PostCommitFileDeleteBatch;
 use crate::write::TableActionLog;
+
+/// Coarse lifecycle injection points for foreign-table commit publication.
+struct ForeignCommitInjectionPoints;
+
+impl ForeignCommitInjectionPoints {
+    /// Immediately before one prepared external catalog publication runs from
+    /// `XACT_EVENT_COMMIT` (with PostgreSQL interrupts held).
+    const BEFORE_COMMIT_PUBLISH: InjectionPoint =
+        InjectionPoint::new(c"lagodb-iceberg-foreign-before-commit-publish");
+}
 
 struct TableCommitInput {
     key: RemoteTableKey,
@@ -163,6 +174,7 @@ impl ForeignTransaction {
         let prepared = mem::take(&mut self.inner.borrow_mut().prepared);
         for publication in prepared {
             let (request, targets) = publication.into_parts();
+            ForeignCommitInjectionPoints::BEFORE_COMMIT_PUBLISH.run();
             if let Err(error) = request.publish() {
                 if let Some(chain) =
                     error.source().and_then(error_source_chain_detail)
