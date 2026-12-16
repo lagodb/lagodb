@@ -261,6 +261,10 @@ pub struct TupleSlotBatch<'slot> {
 }
 
 impl<'slot> TupleSlotBatch<'slot> {
+    pub const fn empty() -> Self {
+        Self { slots: &[] }
+    }
+
     /// # Safety
     ///
     /// `slots` must point to `len` valid `TupleTableSlot` pointers that remain

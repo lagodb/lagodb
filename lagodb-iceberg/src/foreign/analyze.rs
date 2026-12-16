@@ -1,18 +1,18 @@
-//! Delete-aware PostgreSQL ANALYZE for REST-backed Iceberg foreign tables.
+//! Delete-aware PostgreSQL ANALYZE for Iceberg foreign tables.
 
 use std::sync::Arc;
 
 use iceberg_lite::overlay::SnapshotDelta;
 use iceberg_lite::scan::FileScanTask;
 use iceberg_lite::table::Table;
+use lagodb_core::backend::OwnedBackendContext;
 use lagodb_core::fdw::{
     FdwAnalyze, ForeignAnalyzeContext, ForeignAnalyzeSupport, ForeignSampleContext,
-    ForeignSampleStatistics, ForeignTableMaintenanceError,
+    ForeignSampleStatistics, ForeignTableMaintenanceError, ReservoirSampler,
 };
 use lagodb_core::handles::HeapTupleGuard;
 use lagodb_core::tuple::SlotDatumWriter;
 use pgrx::pg_sys;
-use rand::Rng;
 
 use super::error::IcebergFdwError;
 use super::options::ForeignTableIdentity;
@@ -60,53 +60,38 @@ impl FdwAnalyze for LagodbIceberg {
             ScanPredicates::unfiltered(),
             &layout,
         )?;
-        let mut cursor = prepared.open_analyze_cursor()?;
+        let mut batches = prepared.open_analyze_batches()?;
         let tuple_desc = context.relation().tuple_desc();
         let slot = AnalyzeSlot::new(tuple_desc);
-        let row_context = AnalyzeRowContext::new();
-        let mut seen = 0_u64;
-        let mut rng = rand::rng();
+        let mut row_context = OwnedBackendContext::new(c"Iceberg FDW ANALYZE row");
+        let mut sampler = ReservoirSampler::new(context.target_rows());
 
-        loop {
-            row_context.reset();
-            unsafe { pg_sys::ExecClearTuple(slot.raw()) };
-            let produced = row_context.with(|| {
-                let mut columns =
-                    unsafe { SlotDatumWriter::new(slot.raw(), row_context.raw()) };
+        while let Some(mut batch) = batches.next_batch()? {
+            sampler.visit_batch(batch.num_rows(), |row_index, decision| {
+                row_context.reset();
+                unsafe { pg_sys::ExecClearTuple(slot.raw()) };
                 // SAFETY: the slot uses the relation descriptor whose full
-                // layout bound the decoder, and `with` selected the row context.
-                unsafe { cursor.next_into_slot(&mut columns) }
-            });
-            if !produced? {
-                break;
-            }
-            unsafe { pg_sys::ExecStoreVirtualTuple(slot.raw()) };
-            seen = seen.checked_add(1).ok_or_else(|| {
-                ForeignTableMaintenanceError::unsupported(
-                    "Iceberg foreign-table live row count exceeds unsigned long range",
-                )
+                // layout bound the decoder, `with` selects `row_context` for
+                // temporary pass-by-reference datums, and `ExecCopySlotHeapTuple`
+                // below copies every datum into the caller's ANALYZE context
+                // before the next `row_context.reset()`.
+                let decoded = unsafe {
+                    row_context.with(|| {
+                        let mut columns =
+                            SlotDatumWriter::new(slot.raw(), row_context.as_ptr());
+                        batch.write_row_unchecked(row_index, &mut columns)
+                    })
+                };
+                decoded?;
+                unsafe { pg_sys::ExecStoreVirtualTuple(slot.raw()) };
+                let tuple = unsafe {
+                    HeapTupleGuard::new(pg_sys::ExecCopySlotHeapTuple(slot.raw()))
+                };
+                context.record_sample(decision, tuple)
             })?;
-            let selected = if context.len() < context.target_rows() {
-                Some(context.len())
-            } else if context.target_rows() == 0 {
-                None
-            } else {
-                let candidate = rng.random_range(0..seen);
-                (candidate < context.target_rows() as u64)
-                    .then_some(candidate as usize)
-            };
-            if let Some(index) = selected {
-                let tuple = unsafe { pg_sys::ExecCopySlotHeapTuple(slot.raw()) };
-                let tuple = unsafe { HeapTupleGuard::new(tuple) };
-                if index == context.len() {
-                    context.push(tuple)?;
-                } else {
-                    context.replace(index, tuple)?;
-                }
-            }
         }
 
-        Ok(ForeignSampleStatistics::new(seen as f64, 0.0))
+        Ok(ForeignSampleStatistics::new(sampler.total_rows(), 0.0))
     }
 }
 
@@ -171,58 +156,5 @@ impl AnalyzeSlot {
 impl Drop for AnalyzeSlot {
     fn drop(&mut self) {
         unsafe { pg_sys::ExecDropSingleTupleTableSlot(self.0) };
-    }
-}
-
-struct AnalyzeRowContext(pg_sys::MemoryContext);
-
-impl AnalyzeRowContext {
-    fn new() -> Self {
-        let context = unsafe {
-            pg_sys::AllocSetContextCreateExtended(
-                pg_sys::CurrentMemoryContext,
-                c"Iceberg FDW ANALYZE row".as_ptr(),
-                pg_sys::ALLOCSET_DEFAULT_MINSIZE as usize,
-                pg_sys::ALLOCSET_DEFAULT_INITSIZE as usize,
-                pg_sys::ALLOCSET_DEFAULT_MAXSIZE as usize,
-            )
-        };
-        Self(context)
-    }
-
-    fn raw(&self) -> pg_sys::MemoryContext {
-        self.0
-    }
-
-    fn reset(&self) {
-        unsafe { pg_sys::MemoryContextReset(self.0) };
-    }
-
-    fn with<R>(&self, allocate: impl FnOnce() -> R) -> R {
-        // SAFETY: ANALYZE runs on the backend thread. Both the caller's
-        // context and this owned child outlive the closure and its guard.
-        let _restore = unsafe {
-            let restore = RestoreAnalyzeContext(pg_sys::CurrentMemoryContext);
-            pg_sys::CurrentMemoryContext = self.0;
-            restore
-        };
-        allocate()
-    }
-}
-
-// Restore on PG ERROR unwinding as well as normal return, before the owned
-// row context is deleted. Sample tuples are copied after this guard is gone.
-struct RestoreAnalyzeContext(pg_sys::MemoryContext);
-
-impl Drop for RestoreAnalyzeContext {
-    fn drop(&mut self) {
-        // SAFETY: the caller's context outlives the scoped row allocation.
-        unsafe { pg_sys::CurrentMemoryContext = self.0 };
-    }
-}
-
-impl Drop for AnalyzeRowContext {
-    fn drop(&mut self) {
-        unsafe { pg_sys::MemoryContextDelete(self.0) };
     }
 }

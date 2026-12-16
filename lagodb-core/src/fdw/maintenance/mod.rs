@@ -7,6 +7,7 @@
 mod callbacks;
 mod contract;
 mod error;
+mod sampling;
 
 pub(crate) use callbacks::{analyze_foreign_table, exec_foreign_truncate};
 pub use contract::{
@@ -15,3 +16,4 @@ pub use contract::{
     ForeignTruncateContext,
 };
 pub use error::{ForeignTableMaintenanceError, ForeignTableMaintenancePhase};
+pub use sampling::{ReservoirDecision, ReservoirSampler};

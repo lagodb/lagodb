@@ -4,7 +4,7 @@ use lagodb_arrow::BoundBatch;
 use lagodb_core::datum::PgType;
 use lagodb_core::fdw::{
     ForeignAnalyzeSupport, ForeignSampleContext, ForeignSampleStatistics,
-    ForeignTableMaintenanceError,
+    ForeignTableMaintenanceError, ReservoirSampler,
 };
 use lagodb_core::handles::HeapTupleGuard;
 use pgrx::memcxt::PgMemoryContexts;
@@ -79,18 +79,7 @@ impl ParquetAnalyzer {
         &mut self,
         context: &mut ForeignSampleContext<'_>,
     ) -> Result<ForeignSampleStatistics, ForeignTableMaintenanceError> {
-        let target_rows = context.target_rows();
-        let mut selection_state = pg_sys::ReservoirStateData::default();
-        if target_rows != 0 {
-            unsafe {
-                pg_sys::reservoir_init_selection_state(
-                    &mut selection_state,
-                    target_rows as i32,
-                )
-            };
-        }
-        let mut rows_to_skip = -1.0;
-        let mut total_rows = 0.0;
+        let mut sampler = ReservoirSampler::new(context.target_rows());
 
         loop {
             let batch = self
@@ -101,52 +90,14 @@ impl ParquetAnalyzer {
                 break;
             };
             check_for_interrupts();
-            for row in 0..batch.num_rows() {
-                let destination = if context.len() < target_rows {
-                    Some(context.len())
-                } else if target_rows == 0 {
-                    None
-                } else {
-                    if rows_to_skip < 0.0 {
-                        rows_to_skip = unsafe {
-                            pg_sys::reservoir_get_next_S(
-                                &mut selection_state,
-                                total_rows,
-                                target_rows as i32,
-                            )
-                        };
-                    }
-                    let destination = if rows_to_skip <= 0.0 {
-                        let selected = (target_rows as f64
-                            * unsafe {
-                                pg_sys::sampler_random_fract(
-                                    &mut selection_state.randstate,
-                                )
-                            }) as usize;
-                        Some(selected.min(target_rows - 1))
-                    } else {
-                        None
-                    };
-                    rows_to_skip -= 1.0;
-                    destination
-                };
-                // Vitter's `t` is the number of rows processed before this
-                // row; advance the population count only after selection.
-                total_rows += 1.0;
-                let Some(destination) = destination else {
-                    continue;
-                };
+            sampler.visit_batch(batch.num_rows(), |row, decision| {
                 let tuple = self
                     .form_tuple(&batch, row)
                     .map_err(ForeignTableMaintenanceError::from)?;
-                if destination == context.len() {
-                    context.push(tuple)?;
-                } else {
-                    context.replace(destination, tuple)?;
-                }
-            }
+                context.record_sample(decision, tuple)
+            })?;
         }
-        Ok(ForeignSampleStatistics::new(total_rows, 0.0))
+        Ok(ForeignSampleStatistics::new(sampler.total_rows(), 0.0))
     }
 
     fn form_tuple(

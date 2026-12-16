@@ -2,6 +2,7 @@
 
 use core::ffi::c_void;
 
+use lagodb_core::backend::BackendProcess;
 use lagodb_core::fdw::{ForeignScanError, ScanSlotWriter};
 use lagodb_core::runtime_api::TableScanTaskMetrics;
 use pgrx::pg_sys;
@@ -73,10 +74,8 @@ impl PostgresParallelScan {
         // Only a leader whose workers may participate publishes the task
         // inventory. Workers attach to it; a leader without workers keeps
         // execution unattached so its fallback opens one complete cursor.
-        if workers_allowed && unsafe { pg_sys::ParallelWorkerNumber } < 0 {
-            execution
-                .prepare(&mut prepared)
-                .map_err(ForeignScanError::provider)?;
+        if workers_allowed && !BackendProcess::is_parallel_worker() {
+            execution.prepare(&mut prepared)?;
         }
         Ok(Self {
             execution,
@@ -107,10 +106,7 @@ impl PostgresParallelScan {
         // prepared read and its decoder.
         let mut columns = unsafe { output.datum_columns() };
         loop {
-            let Some(cursor) = self
-                .execution
-                .cursor_or_open(&mut self.prepared)
-                .map_err(ForeignScanError::provider)?
+            let Some(cursor) = self.execution.cursor_or_open(&mut self.prepared)?
             else {
                 return Ok(false);
             };
@@ -130,31 +126,28 @@ impl PostgresParallelScan {
     }
 
     pub(super) fn estimate_dsm(&self) -> Result<pg_sys::Size, ForeignScanError> {
-        self.execution
-            .estimate()
-            .map_err(ForeignScanError::provider)
+        Ok(self.execution.estimate()?)
     }
 
     pub(super) unsafe fn initialize_dsm(
         &mut self,
         coordinate: *mut c_void,
     ) -> Result<(), ForeignScanError> {
-        unsafe { self.execution.initialize(coordinate, &self.prepared) }
-            .map_err(ForeignScanError::provider)
+        unsafe { self.execution.initialize(coordinate, &self.prepared) }?;
+        Ok(())
     }
 
     pub(super) fn reinitialize_dsm(&mut self) -> Result<(), ForeignScanError> {
-        self.execution
-            .reinitialize_shared()
-            .map_err(ForeignScanError::provider)
+        self.execution.reinitialize_shared()?;
+        Ok(())
     }
 
     pub(super) unsafe fn initialize_worker(
         &mut self,
         coordinate: *mut c_void,
     ) -> Result<(), ForeignScanError> {
-        unsafe { self.execution.attach_worker(coordinate, &self.prepared) }
-            .map_err(ForeignScanError::provider)
+        unsafe { self.execution.attach_worker(coordinate, &self.prepared) }?;
+        Ok(())
     }
 
     pub(super) fn shutdown(&mut self) {

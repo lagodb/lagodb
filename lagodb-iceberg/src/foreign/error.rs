@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::error::IcebergError;
 use crate::predicate::IcebergFilterError;
+use crate::scan::ScanError;
 
 #[derive(Debug, Error)]
 pub(crate) enum IcebergFdwError {
@@ -100,6 +101,16 @@ pub(crate) enum IcebergFdwError {
     )]
     ImmutableCatalogIdentityOption { name: String },
 
+    #[error(
+        "cannot change the schema of an Iceberg foreign table before its staged creation is published"
+    )]
+    StagedSchemaChangeNotSupported,
+
+    #[error(
+        "cannot change the options of an Iceberg foreign table before its staged creation is published"
+    )]
+    StagedOptionsChangeNotSupported,
+
     #[error("Iceberg foreign tables do not support {operation}")]
     UnsupportedOperation { operation: &'static str },
 
@@ -158,6 +169,8 @@ impl SqlStateError for IcebergFdwError {
             Self::TableNotFound { .. } => PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE,
             Self::LossyTimestampUpdate { .. }
             | Self::ImmutableCatalogIdentityOption { .. }
+            | Self::StagedSchemaChangeNotSupported
+            | Self::StagedOptionsChangeNotSupported
             | Self::UnsupportedOperation { .. }
             | Self::UnsupportedTableCreationType { .. } => {
                 PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED
@@ -230,6 +243,12 @@ impl From<IcebergError> for ForeignModifyError {
 
 impl From<IcebergError> for ForeignScanError {
     fn from(error: IcebergError) -> Self {
+        Self::provider(error)
+    }
+}
+
+impl From<ScanError> for ForeignScanError {
+    fn from(error: ScanError) -> Self {
         Self::provider(error)
     }
 }

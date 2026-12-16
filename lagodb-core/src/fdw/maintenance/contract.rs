@@ -8,6 +8,7 @@ use pgrx::pg_sys;
 
 use super::super::provider::ForeignDataWrapper;
 use super::error::ForeignTableMaintenanceError;
+use super::sampling::ReservoirDecision;
 use crate::handles::{HeapTupleGuard, RelationHandle};
 
 /// Information returned when a provider supports analyzing one foreign table.
@@ -189,6 +190,18 @@ impl<'a> ForeignSampleContext<'a> {
             unsafe { ptr::replace(self.rows.add(index), tuple.into_raw()) };
         drop(unsafe { HeapTupleGuard::new(previous) });
         Ok(())
+    }
+
+    /// Store an owned sample tuple according to a [`ReservoirDecision`].
+    pub fn record_sample(
+        &mut self,
+        decision: ReservoirDecision,
+        tuple: HeapTupleGuard,
+    ) -> Result<(), ForeignTableMaintenanceError> {
+        match decision {
+            ReservoirDecision::Append => self.push(tuple),
+            ReservoirDecision::Replace(index) => self.replace(index, tuple),
+        }
     }
 
     pub(crate) fn commit(&mut self) -> c_int {

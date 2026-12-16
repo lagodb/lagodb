@@ -2,7 +2,7 @@
 
 mod connection;
 mod key;
-pub mod rest;
+mod rest;
 mod session;
 mod sqlite;
 
@@ -11,6 +11,6 @@ pub(crate) use connection::{
 };
 pub(crate) use key::RemoteTableKey;
 pub(crate) use session::{
-    BoundCatalogTable, CatalogChange, CatalogSession, CatalogSessionRequest,
-    ForeignCatalog, PreparedCatalogPublication,
+    BoundCatalogTable, CatalogChange, CatalogSession, ForeignCatalog,
+    PreparedCatalogPublication,
 };

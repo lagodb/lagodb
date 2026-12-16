@@ -22,6 +22,10 @@ pub(crate) struct ForeignPlanningSource {
 }
 
 impl ForeignPlanningSource {
+    /// Fixed startup cost accounting for external catalog resolution on bind
+    /// and worker `FileIO` reopen, shared by native FDW and query-offload plans.
+    pub(crate) const SCAN_STARTUP_COST: f64 = 100.0;
+
     pub(crate) fn new(
         relation_oid: pg_sys::Oid,
         effective_user_oid: pg_sys::Oid,

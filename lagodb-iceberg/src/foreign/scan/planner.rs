@@ -1,5 +1,6 @@
 //! PostgreSQL planner adapter for the shared Iceberg reader.
 
+use core::ffi::c_void;
 use std::rc::Rc;
 
 use lagodb_core::expr::pushdown::FilterPlanningContext;
@@ -16,14 +17,13 @@ use pgrx::pg_sys;
 use crate::scan::{ReaderScanCost, ScanVolume};
 
 use super::super::error::IcebergFdwError;
-use super::super::filter::IcebergFdwFilterPlanner;
+use super::super::filter::{FdwPlannedPredicate, IcebergFdwFilterPlanner};
 use super::super::planning_source::ForeignPlanningSource;
 use super::super::provider::LagodbIceberg;
 use super::plan_private::IcebergFdwScanPrivate;
 use super::state::IcebergFdwScanState;
 
 const UNANALYZED_FALLBACK_PAGES: pg_sys::BlockNumber = 10;
-const REST_SCAN_STARTUP_COST: f64 = 100.0;
 
 pub(crate) struct IcebergFdwScanPlanner {
     source: Rc<ForeignPlanningSource>,
@@ -76,7 +76,7 @@ impl FdwScan for LagodbIceberg {
         // the current Iceberg snapshot summary (`total-records` and
         // `total-files-size`) for that case, while keeping the ANALYZEd path
         // entirely local. The planner source shared with filter negotiation
-        // retains any REST table resolved for predicate classification, so a
+        // retains any remote table resolved for predicate classification, so a
         // future remote-statistics estimate can reuse it. BeginForeignScan must
         // continue to resolve independently so it can validate the planned
         // identity and source against execution-time catalog state.
@@ -97,7 +97,7 @@ impl FdwScan for LagodbIceberg {
         let reader = ReaderScanCost::new(volume, state.base_tuples, &filters);
         let scanned_pages = state.pages * volume.fraction();
         let retrieved_rows = reader.returned_tuples.max(rows);
-        let startup = REST_SCAN_STARTUP_COST + reader.startup;
+        let startup = ForeignPlanningSource::SCAN_STARTUP_COST + reader.startup;
         // SAFETY: PostgreSQL initializes planner cost GUCs before invoking
         // GetForeignPaths, matching the existing Parquet FDW cost path.
         let total =
@@ -147,7 +147,7 @@ impl FdwScan for LagodbIceberg {
     }
 
     fn explain_filter(
-        predicate: &super::super::filter::FdwPlannedPredicate,
+        predicate: &FdwPlannedPredicate,
         values: ForeignFilterExplainValues<'_>,
     ) -> Result<Option<String>, ForeignScanError> {
         Ok(Some(predicate.explain(values)))
@@ -203,14 +203,14 @@ impl FdwScan for LagodbIceberg {
 
     unsafe fn initialize_dsm(
         state: &mut Self::State,
-        coordinate: *mut core::ffi::c_void,
+        coordinate: *mut c_void,
     ) -> Result<(), ForeignScanError> {
         unsafe { state.initialize_dsm(coordinate) }
     }
 
     unsafe fn reinitialize_dsm(
         state: &mut Self::State,
-        _coordinate: *mut core::ffi::c_void,
+        _coordinate: *mut c_void,
     ) -> Result<(), ForeignScanError> {
         state.reinitialize_dsm()
     }
@@ -218,7 +218,7 @@ impl FdwScan for LagodbIceberg {
     unsafe fn initialize_worker(
         state: &mut Self::State,
         _toc: *mut pg_sys::shm_toc,
-        coordinate: *mut core::ffi::c_void,
+        coordinate: *mut c_void,
     ) -> Result<(), ForeignScanError> {
         unsafe { state.initialize_worker(coordinate) }
     }

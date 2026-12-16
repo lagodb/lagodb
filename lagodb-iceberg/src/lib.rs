@@ -4,7 +4,7 @@ use pgrx::prelude::*;
 mod config;
 mod create_command;
 pub mod error;
-pub mod foreign;
+mod foreign;
 pub(crate) mod isolation;
 mod managed;
 mod offload;

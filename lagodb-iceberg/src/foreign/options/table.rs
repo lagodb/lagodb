@@ -7,7 +7,7 @@ use pgrx::pg_sys;
 use super::super::error::IcebergFdwError;
 use super::identifier::ForeignIdentifier;
 use super::schema::{
-    CREATE_REMOTE_IF_MISSING, OptionLayer, ParsedOptions, SCHEMA_ID, TABLE,
+    CREATE_REMOTE_IF_MISSING, ParsedOptions, SCHEMA_ID, STRICT, TABLE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,19 +20,44 @@ impl ForeignTableCreateOptions {
     pub(crate) fn from_view(
         options: ForeignOptionView<'_>,
     ) -> Result<Self, IcebergFdwError> {
-        Self::from_options(ParsedOptions::from_view(OptionLayer::Table, options)?)
-    }
+        let mut table: Option<&str> = None;
+        let mut schema_id: Option<i32> = None;
+        let mut create_remote_if_missing: Option<bool> = None;
 
-    pub(super) fn from_options(
-        parsed: ParsedOptions,
-    ) -> Result<Self, IcebergFdwError> {
-        let create_remote_if_missing = parsed
-            .values
-            .get(CREATE_REMOTE_IF_MISSING)
-            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        for option in options.iter() {
+            let (name, value) = ParsedOptions::decode_option(option)?;
+            match name {
+                TABLE => {
+                    ParsedOptions::ensure_non_empty(name, value)?;
+                    if table.replace(value).is_some() {
+                        return Err(ParsedOptions::duplicate_error(name));
+                    }
+                }
+                SCHEMA_ID => {
+                    ParsedOptions::ensure_non_empty(name, value)?;
+                    let parsed = ParsedOptions::parse_schema_id(name, value)?;
+                    if schema_id.replace(parsed).is_some() {
+                        return Err(ParsedOptions::duplicate_error(name));
+                    }
+                }
+                CREATE_REMOTE_IF_MISSING => {
+                    ParsedOptions::ensure_non_empty(name, value)?;
+                    let parsed = ParsedOptions::parse_bool(name, value)?;
+                    if create_remote_if_missing.replace(parsed).is_some() {
+                        return Err(ParsedOptions::duplicate_error(name));
+                    }
+                }
+                _ => return Err(IcebergFdwError::unsupported_option(name)),
+            }
+        }
+
+        let table = table.ok_or(IcebergFdwError::MissingOption { name: TABLE })?;
         Ok(Self {
-            identity: ForeignTableIdentity::from_options(parsed)?,
-            create_remote_if_missing,
+            identity: ForeignTableIdentity::new(
+                ForeignIdentifier::table(table)?,
+                schema_id,
+            ),
+            create_remote_if_missing: create_remote_if_missing.unwrap_or(false),
         })
     }
 
@@ -111,25 +136,6 @@ impl ForeignTableIdentity {
         ForeignTableCreateOptions::from_view(options).map(Self::from)
     }
 
-    pub(super) fn from_options(
-        mut parsed: ParsedOptions,
-    ) -> Result<Self, IcebergFdwError> {
-        let table = ForeignIdentifier::table(&parsed.take_required(TABLE)?)?;
-        let schema_id = parsed
-            .values
-            .get(SCHEMA_ID)
-            .map(|value| {
-                value.parse::<i32>().map_err(|_| {
-                    IcebergFdwError::invalid_option(
-                        SCHEMA_ID,
-                        "must be a non-negative 32-bit integer",
-                    )
-                })
-            })
-            .transpose()?;
-        Ok(Self::new(table, schema_id))
-    }
-
     pub(crate) fn table(&self) -> &TableIdent {
         &self.table
     }
@@ -165,11 +171,20 @@ impl ForeignImportOptions {
     pub(crate) fn from_view(
         options: ForeignOptionView<'_>,
     ) -> Result<Self, IcebergFdwError> {
-        let parsed = ParsedOptions::from_view(OptionLayer::Import, options)?;
-        let strict = parsed
-            .values
-            .get("strict")
-            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-        Ok(Self { strict })
+        let mut strict: Option<bool> = None;
+        for option in options.iter() {
+            let (name, value) = ParsedOptions::decode_option(option)?;
+            if name != STRICT {
+                return Err(IcebergFdwError::unsupported_option(name));
+            }
+            ParsedOptions::ensure_non_empty(name, value)?;
+            let parsed = ParsedOptions::parse_bool(name, value)?;
+            if strict.replace(parsed).is_some() {
+                return Err(ParsedOptions::duplicate_error(name));
+            }
+        }
+        Ok(Self {
+            strict: strict.unwrap_or(false),
+        })
     }
 }

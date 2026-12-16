@@ -226,7 +226,7 @@ impl RouteBinding {
             storage_server_oid,
             object,
             config,
-            &self.context.catalog_identity,
+            self.context.catalog_identity,
             &self.context.endpoint,
             &self.context.staging_resolver,
         )?))

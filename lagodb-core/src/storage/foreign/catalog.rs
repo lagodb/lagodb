@@ -34,8 +34,7 @@ impl<'a> ForeignOption<'a> {
         Self::is_secret_name(self.name.to_bytes())
     }
 
-    /// Classify option names whose values must never be exposed in diagnostics
-    /// or PostgreSQL utility-statement text.
+    /// Classify option names whose values must never be exposed in diagnostics.
     pub fn is_secret_name(name: &[u8]) -> bool {
         const SECRET_NAMES: &[&[u8]] = &[
             b"access_key_id",

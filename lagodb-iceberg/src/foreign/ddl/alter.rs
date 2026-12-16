@@ -28,13 +28,12 @@
 //! boundary; utility statement shape does not determine the affected relation.
 
 use lagodb_core::hooks::{
-    HookError, OBJECT_ACCESS_DROP, OBJECT_ACCESS_POST_ALTER,
-    OBJECT_ACCESS_POST_CREATE, ObjectAccessEvent, ObjectAccessFilter,
-    ObjectAccessHook, ObjectAccessHookError,
+    OBJECT_ACCESS_DROP, OBJECT_ACCESS_POST_ALTER, OBJECT_ACCESS_POST_CREATE,
+    ObjectAccessEvent, ObjectAccessFilter, ObjectAccessHook, ObjectAccessHookError,
 };
 use pgrx::pg_sys;
-use pgrx::prelude::PgSqlErrorCode;
 
+use super::super::error::IcebergFdwError;
 use super::super::transaction::ForeignTransaction;
 
 pub(super) struct IcebergStagedSchemaGuard;
@@ -74,10 +73,7 @@ impl ObjectAccessHook for IcebergStagedSchemaGuard {
             _ => return Ok(()),
         };
         if ForeignTransaction::is_staged_relation(relation_oid) {
-            return Err(HookError::with_code(
-                PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
-                "cannot change the schema of an Iceberg foreign table before its staged creation is published",
-            ));
+            return Err(IcebergFdwError::StagedSchemaChangeNotSupported.into());
         }
         Ok(())
     }
@@ -105,10 +101,7 @@ impl ObjectAccessHook for IcebergStagedOptionsGuard {
         if *class_id == pg_sys::ForeignTableRelationId
             && ForeignTransaction::is_staged_relation(*object_id)
         {
-            return Err(HookError::with_code(
-                PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
-                "cannot change the options of an Iceberg foreign table before its staged creation is published",
-            ));
+            return Err(IcebergFdwError::StagedOptionsChangeNotSupported.into());
         }
         Ok(())
     }

@@ -60,6 +60,78 @@ impl CatalogType {
         Ok(Self::server_type(server)?.and_then(Self::from_name))
     }
 
+    pub(in crate::foreign) fn from_uri(uri: &str) -> Self {
+        if uri.starts_with("sqlite:") {
+            Self::Sqlite
+        } else {
+            Self::Rest
+        }
+    }
+
+    pub(in crate::foreign) const fn reuses_executor_session(self) -> bool {
+        matches!(self, Self::Rest)
+    }
+
+    pub(in crate::foreign) const fn reuses_transaction_connection(self) -> bool {
+        matches!(self, Self::Sqlite)
+    }
+
+    pub(in crate::foreign) fn check_server_privileges(
+        self,
+    ) -> Result<(), IcebergFdwError> {
+        if self != Self::Sqlite {
+            return Ok(());
+        }
+        // Match file_fdw/COPY's existing server-file privilege model.
+        // SAFETY: the validator runs in the current PG backend.
+        let allowed = unsafe {
+            let user = pg_sys::GetUserId();
+            pg_sys::has_privs_of_role(user, pg_sys::ROLE_PG_READ_SERVER_FILES.into())
+                && pg_sys::has_privs_of_role(
+                    user,
+                    pg_sys::ROLE_PG_WRITE_SERVER_FILES.into(),
+                )
+        };
+        if !allowed {
+            return Err(IcebergFdwError::LocalFileAccessDenied);
+        }
+        Ok(())
+    }
+
+    pub(in crate::foreign) fn apply_credentials(
+        self,
+        properties: &mut HashMap<String, String>,
+        credentials: HashMap<String, String>,
+    ) -> Result<(), IcebergFdwError> {
+        match self {
+            Self::Rest => {
+                properties.extend(credentials);
+                let oauth2 = properties.get("rest.auth.type").map_or_else(
+                    || properties.contains_key("oauth2-server-uri"),
+                    |auth_type| auth_type.eq_ignore_ascii_case("oauth2"),
+                );
+                if oauth2
+                    && !properties.contains_key("token")
+                    && !properties.contains_key("credential")
+                {
+                    return Err(IcebergFdwError::invalid_option(
+                        "rest.auth.type",
+                        "oauth2 requires a token or credential in a user mapping",
+                    ));
+                }
+            }
+            Self::Sqlite => {
+                if !credentials.is_empty() {
+                    return Err(IcebergFdwError::invalid_option(
+                        "user mapping",
+                        "SQLite catalogs do not accept authentication options",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn is_identity_option(self, name: &str) -> bool {
         match self {
             Self::Rest => {
@@ -105,12 +177,7 @@ impl CatalogServerOptions {
         let properties = options.values;
         // ParsedOptions already accepted either a sqlite: URI or an HTTP(S) URL.
         // Classify it without reparsing or changing the original string.
-        let uri = &properties["uri"];
-        let catalog_type = if uri.starts_with("sqlite:") {
-            CatalogType::Sqlite
-        } else {
-            CatalogType::Rest
-        };
+        let catalog_type = CatalogType::from_uri(&properties["uri"]);
         for name in properties.keys() {
             if !catalog_type.accepts_server_option(name) {
                 return Err(IcebergFdwError::unsupported_option(name.as_str()));

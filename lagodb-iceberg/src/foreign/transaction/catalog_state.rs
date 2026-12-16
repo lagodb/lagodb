@@ -1,6 +1,7 @@
 //! One catalog's session and table mutations in a top-level transaction.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use lagodb_core::catalog::{
     ForeignConfigInvalidation, ForeignConfigInvalidationKeys,
@@ -26,7 +27,7 @@ use crate::foreign::error::IcebergFdwError;
 #[derive(Debug)]
 pub(super) struct CatalogTransactionState {
     pub(super) catalog: ForeignCatalog,
-    pub(super) runtime_config: CatalogRuntimeConfig,
+    pub(super) runtime_config: Rc<CatalogRuntimeConfig>,
     invalidation_keys: ForeignConfigInvalidationKeys,
     pub(super) invalidated: bool,
     pub(super) tables: HashMap<RemoteTableKey, ForeignTableState>,
@@ -34,13 +35,14 @@ pub(super) struct CatalogTransactionState {
 
 impl CatalogTransactionState {
     pub(super) fn new(session: &CatalogSession) -> Self {
+        let identity = session.identity();
         Self {
-            catalog: session.catalog.clone(),
-            runtime_config: session.runtime_config.clone(),
+            catalog: session.catalog().clone(),
+            runtime_config: session.share_runtime_config(),
             invalidation_keys: ForeignConfigInvalidationKeys::new(
-                session.identity.server_oid,
-                session.identity.effective_user,
-                session.runtime_config.mapping_user(),
+                identity.server_oid,
+                identity.effective_user,
+                session.runtime_config().mapping_user(),
             ),
             invalidated: false,
             tables: HashMap::new(),
@@ -51,7 +53,9 @@ impl CatalogTransactionState {
         &self,
         session: &CatalogSession,
     ) -> Result<(), IcebergFdwError> {
-        if self.invalidated || self.runtime_config != session.runtime_config {
+        if self.invalidated
+            || self.runtime_config.as_ref() != session.runtime_config()
+        {
             return Err(IcebergFdwError::CatalogConfigurationChanged);
         }
         Ok(())

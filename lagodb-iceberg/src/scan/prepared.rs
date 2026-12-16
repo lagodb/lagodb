@@ -19,7 +19,7 @@ use crate::schema::{
 
 use super::batch::{ArrowBatches, InterruptibleArrowBatches};
 use super::definition::{IcebergReadSnapshot, ScanDefinition};
-use super::{IcebergTaskMetrics, SlotCursor};
+use super::{AnalyzeBatches, IcebergTaskMetrics, SlotCursor};
 
 /// Predicate proven statement-stable by its PostgreSQL planning adapter.
 pub(crate) struct StablePruningPredicate(Option<Predicate>);
@@ -265,15 +265,13 @@ impl PreparedScan {
         })
     }
 
-    pub(crate) fn open_analyze_cursor(
-        &mut self,
-    ) -> IcebergResult<SlotCursor<InterruptibleArrowBatches>> {
+    pub(crate) fn open_analyze_batches(&mut self) -> IcebergResult<AnalyzeBatches> {
         let tasks = self.storage.plan_tasks()?;
         let source = InterruptibleArrowBatches(self.storage.read_tasks(tasks)?);
         // SAFETY: from_binding derives projection and decoder from one
         // ReadSchemaBinding; iceberg-lite transforms each file batch to that
         // projected scan schema.
-        Ok(unsafe { SlotCursor::new(source, self.decoder.clone()) })
+        Ok(unsafe { AnalyzeBatches::new(source, self.decoder.clone()) })
     }
 
     pub(crate) fn open_task_cursor(

@@ -32,23 +32,7 @@ impl IcebergFdwOptions {
                 let options = CatalogServerOptions::from_options(
                     ParsedOptions::from_view(layer, options)?,
                 )?;
-                if options.catalog_type() == CatalogType::Sqlite {
-                    // Match file_fdw/COPY's existing server-file privilege model.
-                    // SAFETY: the validator runs in the current PG backend.
-                    let allowed = unsafe {
-                        let user = pg_sys::GetUserId();
-                        pg_sys::has_privs_of_role(
-                            user,
-                            pg_sys::ROLE_PG_READ_SERVER_FILES.into(),
-                        ) && pg_sys::has_privs_of_role(
-                            user,
-                            pg_sys::ROLE_PG_WRITE_SERVER_FILES.into(),
-                        )
-                    };
-                    if !allowed {
-                        return Err(IcebergFdwError::LocalFileAccessDenied.into());
-                    }
-                }
+                options.catalog_type().check_server_privileges()?;
             }
             OptionLayer::Mapping => {
                 Self::validate_mapping(options, catalog)?;

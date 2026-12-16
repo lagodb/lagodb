@@ -14,9 +14,13 @@ use ureq::{Agent, RequestExt};
 
 use super::connection::PostgresConnector;
 use super::resolver::PostgresResolver;
-use super::wait::check_deadline;
+use super::wait::HttpTimeout;
 
-const MAX_IDLE_CONNECTIONS: usize = 16;
+// One PostgreSQL backend issues REST requests serially against one catalog
+// origin (plus an optional OAuth2 endpoint). Keep the per-Agent pool small so
+// idle transports retain at most a couple of sockets and `WaitEventSet` FDs.
+const MAX_IDLE_CONNECTIONS: usize = 2;
+const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 1;
 // Catalog load responses contain complete table metadata, so keep a generous
 // process-local ceiling while preventing an untrusted endpoint from growing a
 // backend allocation without bound.
@@ -46,7 +50,7 @@ impl PgRestHttpTransport {
             .accept(AutoHeaderValue::None)
             .accept_encoding(AutoHeaderValue::None)
             .max_idle_connections(MAX_IDLE_CONNECTIONS)
-            .max_idle_connections_per_host(MAX_IDLE_CONNECTIONS)
+            .max_idle_connections_per_host(MAX_IDLE_CONNECTIONS_PER_HOST)
             .build();
         let connector = PostgresConnector.chain(RustlsConnector::default());
         Ok(Self {
@@ -60,7 +64,7 @@ impl PgRestHttpTransport {
         deadline: Option<Instant>,
     ) -> Result<Response<Bytes>> {
         let endpoint = request.uri().clone();
-        check_deadline(deadline).map_err(|source| {
+        HttpTimeout::global(deadline).check().map_err(|source| {
             Self::request_error(source, &endpoint, "deadline_check")
         })?;
         let (parts, body) = request.into_parts();

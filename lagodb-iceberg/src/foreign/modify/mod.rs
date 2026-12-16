@@ -12,6 +12,7 @@ use lagodb_core::fdw::{
 use lagodb_core::handles::{ExecutorHandle, RelationHandle};
 use pgrx::pg_sys;
 
+use super::error::IcebergFdwError;
 use super::options::ForeignTableIdentity;
 use super::provider::LagodbIceberg;
 use super::relation::ResolvedForeignTableBinding;
@@ -19,7 +20,7 @@ use super::scan::ForeignMutationScan;
 use super::schema::ForeignSchemaBinding;
 use super::transaction::ForeignTransaction;
 use plan_private::IcebergFdwModifyPrivate;
-use state::IcebergFdwModifyState;
+use state::{IcebergFdwModifyState, RowModifyKind};
 
 impl FdwModify for LagodbIceberg {
     type ModifyPrivateData = IcebergFdwModifyPrivate;
@@ -53,15 +54,27 @@ impl FdwModify for LagodbIceberg {
         context: ForeignModifyBeginContext<'_, Self::ModifyPrivateData>,
         target_scan: Option<Self::TargetScanContext>,
     ) -> Result<Self::ModifyState, ForeignModifyError> {
-        Self::begin_state(
-            context.relation(),
-            Some(context.executor()),
-            context.effective_user_id(),
-            context.operation(),
-            Some(context.private_data()),
-            target_scan,
-            context.command_id(),
-        )
+        match context.operation() {
+            ForeignModifyOperation::Insert => Self::begin_insert_state(
+                context.relation(),
+                Some(context.executor()),
+                context.effective_user_id(),
+                Some(context.private_data()),
+                context.command_id(),
+            ),
+            ForeignModifyOperation::Update => Self::begin_row_modify_state(
+                RowModifyKind::Update,
+                context.private_data(),
+                target_scan,
+                context.command_id(),
+            ),
+            ForeignModifyOperation::Delete => Self::begin_row_modify_state(
+                RowModifyKind::Delete,
+                context.private_data(),
+                target_scan,
+                context.command_id(),
+            ),
+        }
     }
 
     fn target_scan_context(
@@ -73,12 +86,10 @@ impl FdwModify for LagodbIceberg {
     fn begin_insert(
         context: &mut ForeignInsertBeginContext<'_>,
     ) -> Result<Self::ModifyState, ForeignModifyError> {
-        Self::begin_state(
+        Self::begin_insert_state(
             context.relation(),
             context.executor(),
             context.effective_user_id(),
-            ForeignModifyOperation::Insert,
-            None,
             None,
             context.command_id()?,
         )
@@ -86,42 +97,28 @@ impl FdwModify for LagodbIceberg {
 }
 
 impl LagodbIceberg {
-    fn begin_state(
-        relation: &RelationHandle<'_>,
-        executor: Option<&ExecutorHandle<'_>>,
-        effective_user: pg_sys::Oid,
-        operation: ForeignModifyOperation,
-        planned: Option<&IcebergFdwModifyPrivate>,
+    fn begin_row_modify_state(
+        kind: RowModifyKind,
+        planned: &IcebergFdwModifyPrivate,
         mutation_scan: Option<ForeignMutationScan>,
         command_id: pg_sys::CommandId,
     ) -> Result<IcebergFdwModifyState, ForeignModifyError> {
-        if matches!(
-            operation,
-            ForeignModifyOperation::Update | ForeignModifyOperation::Delete
-        ) {
-            let scan = mutation_scan.as_ref().ok_or_else(|| {
-                super::error::IcebergFdwError::InvalidPlan {
-                    detail: "foreign UPDATE/DELETE has no mutation target scan",
-                }
-            })?;
-            let planned = planned.ok_or_else(|| {
-                super::error::IcebergFdwError::InvalidPlan {
-                    detail: "foreign UPDATE/DELETE has no modify plan data",
-                }
-            })?;
-            if planned.identity() != scan.identity() {
-                return Err(super::error::IcebergFdwError::PlanIdentityChanged.into());
-            }
-            return IcebergFdwModifyState::new(
-                scan.key(),
-                operation,
-                scan.table(),
-                scan.layout(),
-                Some(scan),
-                command_id,
-            );
+        let scan = mutation_scan.ok_or(IcebergFdwError::InvalidPlan {
+            detail: "foreign UPDATE/DELETE has no mutation target scan",
+        })?;
+        if planned.identity() != scan.identity() {
+            return Err(IcebergFdwError::PlanIdentityChanged.into());
         }
+        IcebergFdwModifyState::new_row_modify(kind, &scan, command_id)
+    }
 
+    fn begin_insert_state(
+        relation: &RelationHandle<'_>,
+        executor: Option<&ExecutorHandle<'_>>,
+        effective_user: pg_sys::Oid,
+        planned: Option<&IcebergFdwModifyPrivate>,
+        command_id: pg_sys::CommandId,
+    ) -> Result<IcebergFdwModifyState, ForeignModifyError> {
         let resolved = match executor {
             Some(executor) => ResolvedForeignTableBinding::resolve_for_execution(
                 relation.oid(),
@@ -145,6 +142,6 @@ impl LagodbIceberg {
         binding.validate_write(view.metadata().current_schema())?;
         let layout = binding.into_relation_layout();
         let (key, table, _delta) = view.into_parts();
-        IcebergFdwModifyState::new(&key, operation, &table, &layout, None, command_id)
+        IcebergFdwModifyState::new_insert(&key, &table, &layout, command_id)
     }
 }

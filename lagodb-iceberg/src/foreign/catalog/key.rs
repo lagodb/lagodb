@@ -21,16 +21,9 @@ impl PartialOrd for RemoteTableKey {
 
 impl Ord for RemoteTableKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        (
-            u32::from(self.catalog.server_oid),
-            u32::from(self.catalog.effective_user),
-            &self.table,
-        )
-            .cmp(&(
-                u32::from(other.catalog.server_oid),
-                u32::from(other.catalog.effective_user),
-                &other.table,
-            ))
+        self.catalog
+            .cmp(&other.catalog)
+            .then_with(|| self.table.cmp(&other.table))
     }
 }
 

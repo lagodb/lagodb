@@ -38,9 +38,8 @@ pub use utility_hook::{
     AlterTableMoveAllStmtNode, AlterTableSpaceOptionsStmtNode, AlterTableStmtNode,
     AlterUserMappingStmtNode, CopyStmtNode, CreateForeignTableStmtNode,
     CreateStmtNode, CreateTableAsStmtNode, CreateTableSpaceStmtNode,
-    CreateUserMappingStmtNode, CreatedbStmtNode, PostUtilityContext,
-    PreUtilityContext, RenameStmtNode, UtilityHook, UtilityNode, UtilityStmtNode,
-    VacuumStmtNode, register_utility_hook,
+    CreateUserMappingStmtNode, CreatedbStmtNode, PostUtilityContext, RenameStmtNode,
+    UtilityHook, UtilityNode, UtilityStmtNode, VacuumStmtNode, register_utility_hook,
 };
 
 pub(crate) use planning::{register_modify, register_relation_scan};

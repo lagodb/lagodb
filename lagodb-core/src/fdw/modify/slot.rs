@@ -1,5 +1,7 @@
 //! Provider-facing modify slot and value API.
 
+use std::ptr;
+
 use pgrx::memcxt::PgMemoryContexts;
 use pgrx::pg_sys;
 
@@ -11,7 +13,7 @@ use super::slot_buffer::ModifySlotBuffer;
 use crate::datum::Cell;
 use crate::diag::PgReportError;
 use crate::handles::ValidItemPointer;
-use crate::tuple::{PgDatumRef, TupleSlotRow};
+use crate::tuple::{PgDatumRef, TupleSlotBatch, TupleSlotRow};
 
 /// Mutable, relation-shaped view of a slot passed to a modify callback.
 pub struct ModifySlot<'slot> {
@@ -331,15 +333,15 @@ impl<'slot> ModifySlot<'slot> {
 
 /// Callback-scoped view of the slots supplied to `ExecForeignBatchInsert`.
 ///
-/// The batch owns only the compacted output pointer list and the count of
-/// accepted rows. PostgreSQL continues to own every input slot and its
-/// arrays. A provider can inspect or encode each slot through
-/// [`Self::with_slot_unchecked`] and then retain the rows that were accepted.
+/// PostgreSQL continues to own every input slot and its pointer array, and
+/// later clears and drops every entry in that array. Accepted rows are either
+/// acknowledged as a whole via [`Self::tuple_batch`] +
+/// [`Self::accept_all_input_slots`], or compacted into the leading prefix in
+/// place by swapping slot pointers via [`Self::process_each`] /
+/// [`Self::process_each_with`], keeping the input array a permutation of the
+/// original slots so PostgreSQL never loses or double-frees a slot.
 /// The accepted-row count is kept separately because PostgreSQL consumes it
-/// even when no returned slot is required. The default
-/// [`crate::fdw::ForeignModifyState::insert_batch`] implementation
-/// uses [`Self::process_each`], while a format writer can override it and
-/// encode the whole batch before committing one provider-side write.
+/// even when no returned slot is required.
 pub struct ForeignInsertBatch<'layout> {
     slots: *mut *mut pg_sys::TupleTableSlot,
     len: usize,
@@ -347,8 +349,8 @@ pub struct ForeignInsertBatch<'layout> {
     conversion_context: pg_sys::MemoryContext,
     returned_item_pointer_required: bool,
     return_slot_required: bool,
+    processed: bool,
     accepted_rows: usize,
-    output_slots: Vec<*mut pg_sys::TupleTableSlot>,
 }
 
 impl<'layout> ForeignInsertBatch<'layout> {
@@ -372,16 +374,8 @@ impl<'layout> ForeignInsertBatch<'layout> {
             conversion_context,
             returned_item_pointer_required,
             return_slot_required,
+            processed: false,
             accepted_rows: 0,
-            // COPY/Modify batches normally do not return slots. Avoid an
-            // allocation for that hot path; PostgreSQL only consumes the
-            // compacted output array when a returned row is required. The
-            // accepted-row count remains available for *num_slots.
-            output_slots: if return_slot_required {
-                Vec::with_capacity(len)
-            } else {
-                Vec::new()
-            },
         }
     }
 
@@ -402,6 +396,46 @@ impl<'layout> ForeignInsertBatch<'layout> {
         self.return_slot_required
     }
 
+    /// Borrow all callback-scoped input slots as a [`TupleSlotBatch`] for a
+    /// format-native batch writer.
+    ///
+    /// The returned view cannot outlive this borrow of the batch, preserving
+    /// PostgreSQL's callback-scoped slot ownership without constructing per-row
+    /// [`ModifySlot`] wrappers.
+    #[inline]
+    pub fn tuple_batch(&self) -> TupleSlotBatch<'_> {
+        if self.len == 0 {
+            TupleSlotBatch::empty()
+        } else {
+            // SAFETY: PostgreSQL supplied a live array of `self.len`
+            // relation-shaped slots for this callback, and the returned
+            // lifetime is bounded by `&self`.
+            unsafe { TupleSlotBatch::from_raw(self.slots, self.len) }
+        }
+    }
+
+    /// Accept every original input slot unmodified after a whole-batch
+    /// provider write succeeds.
+    ///
+    /// PostgreSQL's input slot array already holds every relation-shaped slot
+    /// in order, so both no-return paths and `AFTER ROW` triggers consume the
+    /// original prefix directly without copying slot pointers.
+    pub fn accept_all_input_slots(&mut self) -> Result<(), ForeignModifyError> {
+        if self.returned_item_pointer_required {
+            return Err(ForeignModifyError::framework(
+                "whole-batch accept cannot satisfy a required returned item pointer",
+            ));
+        }
+        if self.processed {
+            return Err(ForeignModifyError::framework(
+                "whole-batch accept cannot be combined with another batch processing path",
+            ));
+        }
+        self.processed = true;
+        self.accepted_rows = self.len;
+        Ok(())
+    }
+
     /// Process every input slot with the ordinary row contract and retain all
     /// rows whose provider outcome is [`ForeignModifyOutcome::Applied`].
     ///
@@ -420,8 +454,8 @@ impl<'layout> ForeignInsertBatch<'layout> {
     }
 
     /// Process every input slot while allowing an adapter to preserve its own
-    /// provider error type. Only framework errors produced while materializing
-    /// an accepted output slot are passed to `map_framework_error`.
+    /// provider error type. Framework errors are converted through
+    /// `map_framework_error`.
     pub fn process_each_with<E, F, M>(
         &mut self,
         mut operation: F,
@@ -431,6 +465,12 @@ impl<'layout> ForeignInsertBatch<'layout> {
         F: FnMut(usize, &mut ModifySlot<'_>) -> Result<ForeignModifyOutcome, E>,
         M: FnMut(ForeignModifyError) -> E,
     {
+        if self.processed {
+            return Err(map_framework_error(ForeignModifyError::framework(
+                "per-row batch processing cannot be invoked more than once per batch",
+            )));
+        }
+        self.processed = true;
         let return_slot_required = self.return_slot_required;
         for index in 0..self.len {
             let returned_slot = unsafe {
@@ -447,10 +487,24 @@ impl<'layout> ForeignInsertBatch<'layout> {
                 })?
             };
             if !returned_slot.is_null() {
-                self.accepted_rows += 1;
-                if return_slot_required {
-                    self.output_slots.push(returned_slot);
+                if self.accepted_rows != index {
+                    // `map_outcome` returns either null or the original input
+                    // slot at `index`. Swapping pointers compacts accepted rows
+                    // into the prefix while keeping `slots[..self.len]` a
+                    // permutation of PostgreSQL's owned slots (preserving
+                    // cleanup and `ExecDropSingleTupleTableSlot` ownership even
+                    // if a later row errors).
+                    // SAFETY: `self.accepted_rows < index < self.len`, so both
+                    // entries are distinct valid elements of PostgreSQL's
+                    // callback-scoped slot pointer array.
+                    unsafe {
+                        ptr::swap(
+                            self.slots.add(self.accepted_rows),
+                            self.slots.add(index),
+                        );
+                    }
                 }
+                self.accepted_rows += 1;
             }
         }
         Ok(())
@@ -464,7 +518,7 @@ impl<'layout> ForeignInsertBatch<'layout> {
     /// `index` must be less than [`Self::len`]. The PostgreSQL callback contract
     /// must hold for the slot at that index, and the provider must not retain
     /// the `ModifySlot` or any borrow derived from it after `operation` returns.
-    pub unsafe fn with_slot_unchecked<R, E>(
+    unsafe fn with_slot_unchecked<R, E>(
         &mut self,
         index: usize,
         operation: impl FnOnce(&mut ModifySlot<'_>) -> Result<R, E>,
@@ -481,32 +535,7 @@ impl<'layout> ForeignInsertBatch<'layout> {
         operation(&mut row)
     }
 
-    /// Retain one original input slot after a provider-side batch operation.
-    ///
-    /// # Safety
-    ///
-    /// `index` must be less than [`Self::len`], each accepted index must be
-    /// retained at most once, and the provider must have completed any slot
-    /// representation work required by [`Self::return_slot_required`].
-    pub unsafe fn retain_input_slot_unchecked(&mut self, index: usize) {
-        self.accepted_rows += 1;
-        if self.return_slot_required {
-            self.output_slots.push(unsafe { *self.slots.add(index) });
-        }
-    }
-
     pub(crate) fn finish(self) -> (*mut *mut pg_sys::TupleTableSlot, usize) {
-        let Self {
-            slots,
-            accepted_rows,
-            output_slots,
-            ..
-        } = self;
-        for (index, slot) in output_slots.iter().copied().enumerate() {
-            // SAFETY: PostgreSQL owns the input slot array for this callback;
-            // the output array is allowed to be a compacted prefix of it.
-            unsafe { slots.add(index).write(slot) };
-        }
-        (slots, accepted_rows)
+        (self.slots, self.accepted_rows)
     }
 }

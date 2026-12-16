@@ -8,7 +8,7 @@ use iceberg_lite::spec::TableMetadata;
 use iceberg_lite::table::Table;
 use pgrx::pg_sys;
 
-use super::{CURRENT, ForeignTransaction};
+use super::ForeignTransaction;
 use crate::foreign::IcebergFdwError;
 use crate::foreign::catalog::{
     BoundCatalogTable, CatalogAccessIdentity, CatalogRuntimeConfig, ForeignCatalog,
@@ -55,37 +55,32 @@ impl ForeignTransaction {
     /// SQLite connection. REST reuse belongs to the executor, not this write
     /// transaction. A read never enrolls a writer.
     pub(crate) fn catalog_from_transaction(
-        catalog_identity: &CatalogAccessIdentity,
+        catalog_identity: CatalogAccessIdentity,
         runtime_config: &CatalogRuntimeConfig,
     ) -> Result<Option<ForeignCatalog>, IcebergFdwError> {
-        CURRENT.with(|slot| {
-            let tracker = slot.borrow().as_ref().map(Rc::clone);
-            let Some(tracker) = tracker else {
-                return Ok(None);
-            };
-            let inner = tracker.inner.borrow();
-            let Some(catalog) = inner.catalogs.get(catalog_identity) else {
-                return Ok(None);
-            };
-            if catalog.invalidated || &catalog.runtime_config != runtime_config {
-                return Err(IcebergFdwError::CatalogConfigurationChanged);
-            }
-            Ok(catalog.catalog.reuse_transaction_connection())
-        })
+        let Some(tracker) = Self::current_if_active() else {
+            return Ok(None);
+        };
+        let inner = tracker.inner.borrow();
+        let Some(catalog) = inner.catalogs.get(&catalog_identity) else {
+            return Ok(None);
+        };
+        if catalog.invalidated || catalog.runtime_config.as_ref() != runtime_config {
+            return Err(IcebergFdwError::CatalogConfigurationChanged);
+        }
+        Ok(catalog.catalog.reuse_transaction_connection())
     }
 
     /// Whether the table has state that a parallel worker cannot reconstruct.
     pub(crate) fn has_local_actions(key: &RemoteTableKey) -> bool {
-        CURRENT.with(|slot| {
-            slot.borrow().as_ref().is_some_and(|tracker| {
-                tracker
-                    .inner
-                    .borrow()
-                    .catalogs
-                    .get(key.catalog_identity())
-                    .and_then(|catalog| catalog.tables.get(key))
-                    .is_some_and(|state| state.has_catalog_changes())
-            })
+        Self::current_if_active().is_some_and(|tracker| {
+            tracker
+                .inner
+                .borrow()
+                .catalogs
+                .get(key.catalog_identity())
+                .and_then(|catalog| catalog.tables.get(key))
+                .is_some_and(|state| state.has_catalog_changes())
         })
     }
 
@@ -97,16 +92,13 @@ impl ForeignTransaction {
         read_command_id: Option<pg_sys::CommandId>,
     ) -> Result<ForeignTableReadView, IcebergFdwError> {
         let (key, session, base) = catalog_table.into_parts();
-        CURRENT.with(|slot| {
-            let tracker = slot.borrow().as_ref().map(Rc::clone);
-            match tracker {
-                Some(tracker) => {
-                    Self::validate_catalog(&tracker.inner.borrow(), &session)?;
-                    tracker.scan_view_parts(key, base, read_command_id)
-                }
-                None => Ok(ForeignTableReadView::base(key, base)),
+        match Self::current_if_active() {
+            Some(tracker) => {
+                Self::validate_catalog(&tracker.inner.borrow(), &session)?;
+                tracker.scan_view_parts(key, base, read_command_id)
             }
-        })
+            None => Ok(ForeignTableReadView::base(key, base)),
+        }
     }
 
     pub(super) fn scan_view_parts(

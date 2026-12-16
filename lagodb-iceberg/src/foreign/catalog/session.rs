@@ -9,73 +9,52 @@ use iceberg_lite::table::Table;
 use iceberg_lite::transaction::PreparedTableCommit;
 use iceberg_lite::transaction::StagedTableCreate;
 use iceberg_lite::{Catalog, NamespaceIdent, Result as IcebergResult, TableCreation};
-use pgrx::pg_sys;
 
-use super::super::error::IcebergFdwError;
-use super::connection::{
-    CatalogAccessIdentity, CatalogConnection, CatalogRuntimeConfig,
-};
+use super::super::options::CatalogType;
+use super::connection::{CatalogAccessIdentity, CatalogRuntimeConfig};
 use super::key::RemoteTableKey;
 
-/// PostgreSQL catalog configuration resolved for one server and effective user.
-///
-/// The request remains disconnected until the caller has checked transaction and
-/// executor-local reuse. This keeps configuration resolution identical across
-/// DDL, planning, execution and maintenance bindings.
-pub(crate) struct CatalogSessionRequest {
-    connection: CatalogConnection,
+/// One connected catalog together with the PostgreSQL configuration identity
+/// that admitted it.
+pub(crate) struct CatalogSession {
     identity: CatalogAccessIdentity,
-    runtime_config: CatalogRuntimeConfig,
+    runtime_config: Rc<CatalogRuntimeConfig>,
+    catalog: ForeignCatalog,
 }
 
-impl CatalogSessionRequest {
-    pub(crate) fn resolve(
-        server_oid: pg_sys::Oid,
-        effective_user: pg_sys::Oid,
-    ) -> Result<Self, IcebergFdwError> {
-        let connection = CatalogConnection::resolve(server_oid, effective_user)?;
-        let identity = connection.access_identity();
-        let runtime_config = connection.runtime_config();
-        Ok(Self {
-            connection,
+impl CatalogSession {
+    pub(super) fn new(
+        identity: CatalogAccessIdentity,
+        runtime_config: Rc<CatalogRuntimeConfig>,
+        catalog: ForeignCatalog,
+    ) -> Self {
+        Self {
             identity,
             runtime_config,
-        })
+            catalog,
+        }
     }
 
-    pub(crate) fn identity(&self) -> &CatalogAccessIdentity {
-        &self.identity
+    pub(crate) const fn identity(&self) -> CatalogAccessIdentity {
+        self.identity
     }
 
     pub(crate) fn runtime_config(&self) -> &CatalogRuntimeConfig {
         &self.runtime_config
     }
 
-    pub(crate) fn connect(
-        self,
-        reusable: Option<ForeignCatalog>,
-    ) -> Result<CatalogSession, IcebergFdwError> {
-        let catalog = match reusable {
-            Some(catalog) => catalog,
-            None => self.connection.connect()?,
-        };
-        Ok(CatalogSession {
-            identity: self.identity,
-            runtime_config: self.runtime_config,
-            catalog,
-        })
+    pub(crate) fn share_runtime_config(&self) -> Rc<CatalogRuntimeConfig> {
+        Rc::clone(&self.runtime_config)
     }
-}
 
-/// One connected catalog together with the PostgreSQL configuration identity
-/// that admitted it.
-pub(crate) struct CatalogSession {
-    pub(crate) identity: CatalogAccessIdentity,
-    pub(crate) runtime_config: CatalogRuntimeConfig,
-    pub(crate) catalog: ForeignCatalog,
-}
+    pub(crate) fn catalog(&self) -> &ForeignCatalog {
+        &self.catalog
+    }
 
-impl CatalogSession {
+    pub(crate) fn catalog_type(&self) -> CatalogType {
+        self.runtime_config.catalog_type()
+    }
+
     pub(crate) fn as_catalog(&self) -> &dyn Catalog {
         self.catalog.as_catalog()
     }
@@ -129,14 +108,20 @@ impl ForeignCatalog {
         }
     }
 
+    pub(crate) const fn catalog_type(&self) -> CatalogType {
+        match self {
+            Self::Rest(_) => CatalogType::Rest,
+            Self::Sqlite(_) => CatalogType::Sqlite,
+        }
+    }
+
     /// Reuse a write transaction's SQLite connection without its table view.
     /// REST clients are shared only within an executor, never acquired from
     /// transaction state that can outlive that executor.
     pub(crate) fn reuse_transaction_connection(&self) -> Option<Self> {
-        match self {
-            Self::Rest(_) => None,
-            Self::Sqlite(catalog) => Some(Self::Sqlite(catalog.clone())),
-        }
+        self.catalog_type()
+            .reuses_transaction_connection()
+            .then(|| self.clone())
     }
 
     pub(crate) fn as_catalog(&self) -> &dyn Catalog {

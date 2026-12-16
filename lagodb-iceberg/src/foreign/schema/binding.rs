@@ -7,7 +7,6 @@ use pgrx::pg_sys;
 use super::super::error::IcebergFdwError;
 use super::super::options::ForeignTableIdentity;
 use super::super::type_mapping::ForeignType;
-use crate::error::IcebergError;
 use crate::schema::{LiveColumn, RelationLayout};
 
 /// PostgreSQL columns admitted for the foreign definition and current scan.
@@ -118,37 +117,42 @@ impl ForeignSchemaBinding {
         Ok(())
     }
 
-    /// Columnar execution has no PostgreSQL input conversion at the scan edge.
-    pub(crate) fn supports_columnar_read(
+    /// Validate query dependencies against the foreign schema contract and
+    /// report whether every requested column can run on the columnar scan path
+    /// (which has no PostgreSQL input conversion at the scan edge).
+    pub(crate) fn validate_columnar_read(
         &self,
-        schema: &IcebergSchema,
-        columns: &[pg_sys::AttrNumber],
+        metadata: &TableMetadata,
+        identity: &ForeignTableIdentity,
+        columns: impl Iterator<Item = pg_sys::AttrNumber>,
     ) -> Result<bool, IcebergFdwError> {
-        for &attno in columns {
+        let definition = identity.definition_schema(metadata)?;
+        let current = metadata.current_schema();
+        let evolved = definition.schema_id() != current.schema_id();
+        let mut columnar_supported = true;
+        for attno in columns {
             let local = self.layout.live_column(attno)?;
-            let remote =
-                schema
-                    .as_struct()
-                    .field_by_name(local.name())
-                    .ok_or_else(|| {
-                        IcebergError::ColumnNotFound(local.name().to_owned())
-                    })?;
-            let local_type = local.pg_type();
-            if !ForeignType::new(&remote.field_type)
-                .accepts(local_type.oid, local_type.typmod)
-            {
-                return Ok(false);
+            let definition_field = self.validate_column(local, definition, false)?;
+            let current_field = if evolved {
+                self.validate_column(local, current, false)?
+            } else {
+                definition_field
+            };
+            if columnar_supported {
+                let local_type = local.pg_type();
+                columnar_supported = ForeignType::new(&current_field.field_type)
+                    .accepts(local_type.oid, local_type.typmod);
             }
         }
-        Ok(true)
+        Ok(columnar_supported)
     }
 
-    fn validate_column(
+    fn validate_column<'a>(
         &self,
         local: &LiveColumn,
-        schema: &IcebergSchema,
+        schema: &'a IcebergSchema,
         writable: bool,
-    ) -> Result<(), IcebergFdwError> {
+    ) -> Result<&'a NestedFieldRef, IcebergFdwError> {
         let remote = Self::remote_field(local, schema)?;
         ForeignType::new(&remote.field_type).validate(
             local.name(),
@@ -156,10 +160,11 @@ impl ForeignSchemaBinding {
             writable,
         )?;
         if writable {
-            Self::validate_nullability(local, remote)
+            Self::validate_nullability(local, remote)?;
         } else {
-            Self::validate_required(local, remote)
+            Self::validate_required(local, remote)?;
         }
+        Ok(remote)
     }
 
     fn remote_field<'a>(

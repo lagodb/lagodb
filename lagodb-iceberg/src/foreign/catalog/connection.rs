@@ -1,7 +1,9 @@
 //! PostgreSQL configuration and connection state for an Iceberg catalog.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use lagodb_core::storage::foreign::{ForeignOptionView, ForeignUserMapping};
@@ -12,7 +14,7 @@ use super::super::options::{
     CatalogServerOptions, CatalogType, OptionLayer, ParsedOptions,
 };
 use super::rest::PgRestCatalogBuilder;
-use super::session::ForeignCatalog;
+use super::session::{CatalogSession, ForeignCatalog};
 use super::sqlite::PgSqliteCatalogBuilder;
 
 /// Per-role credentials read only from the selected user mapping.
@@ -45,10 +47,28 @@ impl UserCredentials {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct CatalogAccessIdentity {
     pub(crate) server_oid: pg_sys::Oid,
     pub(crate) effective_user: pg_sys::Oid,
+}
+
+impl CatalogAccessIdentity {
+    fn sort_key(self) -> (u32, u32) {
+        (u32::from(self.server_oid), u32::from(self.effective_user))
+    }
+}
+
+impl PartialOrd for CatalogAccessIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CatalogAccessIdentity {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -74,19 +94,73 @@ impl fmt::Debug for CatalogRuntimeConfig {
 }
 
 impl CatalogRuntimeConfig {
+    pub(crate) const fn catalog_type(&self) -> CatalogType {
+        self.catalog_type
+    }
+
     pub(crate) const fn mapping_user(&self) -> Option<pg_sys::Oid> {
         self.mapping_user
     }
+
+    fn connect(
+        self,
+        identity: CatalogAccessIdentity,
+    ) -> Result<ForeignCatalog, IcebergFdwError> {
+        Self::open_catalog(
+            self.catalog_type,
+            self.owner_fdw_oid,
+            identity,
+            self.properties,
+        )
+    }
+
+    fn connect_cloned(
+        &self,
+        identity: CatalogAccessIdentity,
+    ) -> Result<ForeignCatalog, IcebergFdwError> {
+        Self::open_catalog(
+            self.catalog_type,
+            self.owner_fdw_oid,
+            identity,
+            self.properties.clone(),
+        )
+    }
+
+    fn open_catalog(
+        catalog_type: CatalogType,
+        owner_fdw_oid: pg_sys::Oid,
+        identity: CatalogAccessIdentity,
+        mut properties: HashMap<String, String>,
+    ) -> Result<ForeignCatalog, IcebergFdwError> {
+        match catalog_type {
+            CatalogType::Rest => {
+                Ok(ForeignCatalog::Rest(Arc::new(PgRestCatalogBuilder::load(
+                    format!("server:{}", u32::from(identity.server_oid)),
+                    properties,
+                    identity,
+                    owner_fdw_oid,
+                )?)))
+            }
+            CatalogType::Sqlite => {
+                let name = properties
+                    .remove("catalog_name")
+                    .expect("SQLite configuration requires catalog_name");
+                Ok(ForeignCatalog::Sqlite(PgSqliteCatalogBuilder::load(
+                    name, properties,
+                )?))
+            }
+        }
+    }
 }
 
+/// PostgreSQL catalog configuration resolved for one server and effective user.
+///
+/// The connection remains disconnected until the caller checks transaction and
+/// executor-local reuse, avoiding property cloning on cache hits while sharing
+/// one configuration resolution path across DDL, planning, execution and import.
 pub(crate) struct CatalogConnection {
-    catalog_type: CatalogType,
-    properties: HashMap<String, String>,
-    server_oid: pg_sys::Oid,
-    owner_fdw_oid: pg_sys::Oid,
-    effective_user: pg_sys::Oid,
-    mapping_oid: Option<pg_sys::Oid>,
-    mapping_user: Option<pg_sys::Oid>,
+    identity: CatalogAccessIdentity,
+    runtime_config: CatalogRuntimeConfig,
 }
 
 impl CatalogConnection {
@@ -108,81 +182,46 @@ impl CatalogConnection {
             mapping_user,
             properties: credential_properties,
         } = UserCredentials::resolve(server_oid, effective_user)?;
-        match catalog_type {
-            CatalogType::Rest => {
-                properties.extend(credential_properties);
-                let oauth2 = properties.get("rest.auth.type").map_or_else(
-                    || properties.contains_key("oauth2-server-uri"),
-                    |auth_type| auth_type.eq_ignore_ascii_case("oauth2"),
-                );
-                if oauth2
-                    && !properties.contains_key("token")
-                    && !properties.contains_key("credential")
-                {
-                    return Err(IcebergFdwError::invalid_option(
-                        "rest.auth.type",
-                        "oauth2 requires a token or credential in a user mapping",
-                    ));
-                }
-            }
-            CatalogType::Sqlite => {
-                if !credential_properties.is_empty() {
-                    return Err(IcebergFdwError::invalid_option(
-                        "user mapping",
-                        "SQLite catalogs do not accept authentication options",
-                    ));
-                }
-            }
-        }
+        catalog_type.apply_credentials(&mut properties, credential_properties)?;
         Ok(Self {
-            catalog_type,
-            properties,
-            server_oid,
-            owner_fdw_oid,
-            effective_user,
-            mapping_oid,
-            mapping_user,
+            identity: CatalogAccessIdentity {
+                server_oid,
+                effective_user,
+            },
+            runtime_config: CatalogRuntimeConfig {
+                catalog_type,
+                owner_fdw_oid,
+                mapping_oid,
+                mapping_user,
+                properties,
+            },
         })
     }
 
-    pub(crate) fn access_identity(&self) -> CatalogAccessIdentity {
-        CatalogAccessIdentity {
-            server_oid: self.server_oid,
-            effective_user: self.effective_user,
-        }
+    pub(crate) const fn identity(&self) -> CatalogAccessIdentity {
+        self.identity
     }
 
-    pub(crate) fn runtime_config(&self) -> CatalogRuntimeConfig {
-        CatalogRuntimeConfig {
-            catalog_type: self.catalog_type,
-            owner_fdw_oid: self.owner_fdw_oid,
-            mapping_oid: self.mapping_oid,
-            mapping_user: self.mapping_user,
-            properties: self.properties.clone(),
-        }
+    pub(crate) const fn runtime_config(&self) -> &CatalogRuntimeConfig {
+        &self.runtime_config
     }
 
-    pub(crate) fn connect(mut self) -> Result<ForeignCatalog, IcebergFdwError> {
-        match self.catalog_type {
-            CatalogType::Rest => Ok(ForeignCatalog::Rest(Arc::new(
-                PgRestCatalogBuilder::default().load(
-                    format!("server:{}", u32::from(self.server_oid)),
-                    self.properties,
-                    self.server_oid,
-                    self.owner_fdw_oid,
-                    self.effective_user,
-                )?,
-            ))),
-            CatalogType::Sqlite => {
-                let name = self
-                    .properties
-                    .remove("catalog_name")
-                    .expect("SQLite configuration requires catalog_name");
-                Ok(ForeignCatalog::Sqlite(PgSqliteCatalogBuilder::load(
-                    name,
-                    self.properties,
-                )?))
-            }
-        }
+    pub(crate) fn connect(self) -> Result<ForeignCatalog, IcebergFdwError> {
+        self.runtime_config.connect(self.identity)
+    }
+
+    pub(crate) fn into_session(
+        self,
+        reusable: Option<ForeignCatalog>,
+    ) -> Result<CatalogSession, IcebergFdwError> {
+        let catalog = match reusable {
+            Some(catalog) => catalog,
+            None => self.runtime_config.connect_cloned(self.identity)?,
+        };
+        Ok(CatalogSession::new(
+            self.identity,
+            Rc::new(self.runtime_config),
+            catalog,
+        ))
     }
 }

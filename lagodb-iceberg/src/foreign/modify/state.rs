@@ -1,16 +1,15 @@
 //! Relation-local writable Iceberg foreign modify session.
 
+use core::ffi::c_int;
+
 use iceberg_lite::expr::Predicate;
-use iceberg_lite::spec::FormatVersion;
+use iceberg_lite::spec::{FormatVersion, TableProperties};
 use iceberg_lite::table::Table;
-use iceberg_lite::transaction::{
-    IsolationLevel, RowDeltaValidation, RowLevelCommand,
-};
+use iceberg_lite::transaction::{IsolationLevel, RowLevelCommand};
 use iceberg_lite::writer::file_writer::ParquetWriterBuilder;
 use lagodb_core::fdw::{
-    ForeignInsertBatch, ForeignModifyError, ForeignModifyOperation,
-    ForeignModifyOutcome, ForeignModifyState, ForeignRowIdentity, ModifyPlanSlot,
-    ModifySlot,
+    ForeignInsertBatch, ForeignModifyError, ForeignModifyOutcome, ForeignModifyState,
+    ForeignRowIdentity, ModifyPlanSlot, ModifySlot,
 };
 use lagodb_core::transaction::current_nest_level;
 use pgrx::pg_sys;
@@ -20,19 +19,47 @@ use super::super::scan::ForeignMutationScan;
 use super::super::schema::ForeignSchemaBinding;
 use super::super::transaction::ForeignTransaction;
 use crate::config::mutation_buffer_flush_bytes;
-use crate::error::IcebergError;
+use crate::error::{IcebergError, IcebergResult};
 use crate::isolation::PgTransactionIsolation;
 use crate::schema::{IcebergTableKind, RelationLayout};
 use crate::write::{
     DataFileSink, DeleteSink, MutationClaim, MutationSession, MutationSinks,
-    SyntheticTid,
+    RowDeltaValidationPlan, SyntheticTid,
 };
+
+#[derive(Clone, Copy)]
+pub(super) enum RowModifyKind {
+    Update,
+    Delete,
+}
+
+impl RowModifyKind {
+    const fn writes_rows(self) -> bool {
+        matches!(self, Self::Update)
+    }
+
+    const fn row_level_command(self) -> RowLevelCommand {
+        match self {
+            Self::Update => RowLevelCommand::Update,
+            Self::Delete => RowLevelCommand::Delete,
+        }
+    }
+
+    fn table_isolation_level(
+        self,
+        table_properties: TableProperties<'_>,
+    ) -> IcebergResult<IsolationLevel> {
+        match self {
+            Self::Update => Ok(table_properties.write_update_isolation_level()?),
+            Self::Delete => Ok(table_properties.write_delete_isolation_level()?),
+        }
+    }
+}
 
 pub(crate) struct IcebergFdwModifyState {
     key: RemoteTableKey,
     command_id: pg_sys::CommandId,
-    starting_snapshot_id: Option<i64>,
-    validation: Option<(RowLevelCommand, IsolationLevel)>,
+    validation: Option<RowDeltaValidationPlan>,
     session: MutationSession,
 }
 
@@ -52,125 +79,113 @@ impl IcebergFdwModifyState {
         "write.delete.parquet.compression-level",
     ];
 
-    pub(crate) fn new(
+    pub(super) fn new_insert(
         key: &RemoteTableKey,
-        operation: ForeignModifyOperation,
         table: &Table,
         layout: &RelationLayout,
-        mutation_scan: Option<&ForeignMutationScan>,
         command_id: pg_sys::CommandId,
     ) -> Result<Self, ForeignModifyError> {
         let nest_level = current_nest_level();
-        let writes_rows = matches!(
-            operation,
-            ForeignModifyOperation::Insert | ForeignModifyOperation::Update
-        );
-        let writes_deletes = matches!(
-            operation,
-            ForeignModifyOperation::Update | ForeignModifyOperation::Delete
-        );
-        let mutation_scan = if writes_deletes {
-            Some(mutation_scan.ok_or(IcebergError::InvariantViolated(
-                "foreign UPDATE/DELETE has no mutation target scan",
-            ))?)
-        } else {
-            None
-        };
-        if writes_deletes && table.metadata().format_version() < FormatVersion::V2 {
-            return Err(IcebergError::NotImplemented(
-                "writable Iceberg foreign-table UPDATE/DELETE requires format v2 or later",
-            )
-            .into());
-        }
-        if matches!(operation, ForeignModifyOperation::Update) {
-            ForeignSchemaBinding::validate_update(table.metadata().current_schema())?;
-        }
-        let writes_parquet_deletes = writes_deletes
-            && DeleteSink::requires_parquet_writer(table.metadata().format_version());
-        if writes_parquet_deletes {
-            Self::reject_unsupported_delete_parquet_properties(table)?;
-        }
-        let writer_properties = if writes_rows || writes_parquet_deletes {
-            Some(
-                ParquetWriterBuilder::writer_properties(
-                    &table.metadata().table_properties(),
-                )
-                .map_err(IcebergError::from)?,
-            )
-        } else {
-            None
-        };
-        let rows = if writes_rows {
-            let writer_properties = writer_properties
-                .as_ref()
-                .expect("row-writing mutation initializes Parquet writer properties");
-            Some(DataFileSink::new(
-                IcebergTableKind::Foreign,
-                table.file_io(),
-                table.metadata().current_schema(),
-                layout,
-                table.metadata(),
-                writer_properties,
-                mutation_buffer_flush_bytes(),
-            )?)
-        } else {
-            None
-        };
-        let deletes = if writes_deletes {
-            let registry = ForeignTransaction::mutation_registry(key)?;
-            let scan = mutation_scan
-                .as_ref()
-                .expect("delete-producing operation retains its scan");
-            Some(DeleteSink::new(
-                table.file_io(),
-                table.metadata(),
-                writer_properties,
-                registry,
-                command_id,
-                nest_level,
-                scan.task_inventory(),
-            )?)
-        } else {
-            None
-        };
-        let sinks = MutationSinks::new(rows, deletes)?;
-        let validation = match operation {
-            ForeignModifyOperation::Insert => None,
-            ForeignModifyOperation::Update => {
-                let table_isolation = table
-                    .metadata()
-                    .table_properties()
-                    .write_update_isolation_level()
-                    .map_err(IcebergError::from)?;
-                Some((
-                    RowLevelCommand::Update,
-                    PgTransactionIsolation::current()?
-                        .effective_iceberg(table_isolation),
-                ))
-            }
-            ForeignModifyOperation::Delete => {
-                let table_isolation = table
-                    .metadata()
-                    .table_properties()
-                    .write_delete_isolation_level()
-                    .map_err(IcebergError::from)?;
-                Some((
-                    RowLevelCommand::Delete,
-                    PgTransactionIsolation::current()?
-                        .effective_iceberg(table_isolation),
-                ))
-            }
-        };
+        let writer_properties = ParquetWriterBuilder::writer_properties(
+            &table.metadata().table_properties(),
+        )
+        .map_err(IcebergError::from)?;
+        let rows = DataFileSink::new(
+            IcebergTableKind::Foreign,
+            table.file_io(),
+            table.metadata().current_schema(),
+            layout,
+            table.metadata(),
+            &writer_properties,
+            mutation_buffer_flush_bytes(),
+        )?;
+        let sinks = MutationSinks::new(Some(rows), None)?;
         let active_write = ForeignTransaction::begin_active_write(
             key, table, command_id, nest_level,
         )?;
         Ok(Self {
             key: key.clone(),
             command_id,
-            starting_snapshot_id: mutation_scan
+            validation: None,
+            session: MutationSession::new(sinks, active_write),
+        })
+    }
+
+    pub(super) fn new_row_modify(
+        kind: RowModifyKind,
+        scan: &ForeignMutationScan,
+        command_id: pg_sys::CommandId,
+    ) -> Result<Self, ForeignModifyError> {
+        let key = scan.key();
+        let table = scan.table();
+        let metadata = table.metadata();
+        let nest_level = current_nest_level();
+        if metadata.format_version() < FormatVersion::V2 {
+            return Err(IcebergError::NotImplemented(
+                "writable Iceberg foreign-table UPDATE/DELETE requires format v2 or later",
+            )
+            .into());
+        }
+        if matches!(kind, RowModifyKind::Update) {
+            ForeignSchemaBinding::validate_update(metadata.current_schema())?;
+        }
+        let writes_parquet_deletes =
+            DeleteSink::requires_parquet_writer(metadata.format_version());
+        if writes_parquet_deletes {
+            Self::reject_unsupported_delete_parquet_properties(table)?;
+        }
+        let writer_properties = if kind.writes_rows() || writes_parquet_deletes {
+            Some(
+                ParquetWriterBuilder::writer_properties(&metadata.table_properties())
+                    .map_err(IcebergError::from)?,
+            )
+        } else {
+            None
+        };
+        let rows = if kind.writes_rows() {
+            let writer_properties = writer_properties
                 .as_ref()
-                .and_then(|scan| scan.starting_snapshot_id()),
-            validation,
+                .expect("row-writing mutation initializes Parquet writer properties");
+            Some(DataFileSink::new(
+                IcebergTableKind::Foreign,
+                table.file_io(),
+                metadata.current_schema(),
+                scan.layout(),
+                metadata,
+                writer_properties,
+                mutation_buffer_flush_bytes(),
+            )?)
+        } else {
+            None
+        };
+        let registry = ForeignTransaction::mutation_registry(key)?;
+        let deletes = DeleteSink::new(
+            table.file_io(),
+            metadata,
+            writer_properties,
+            registry,
+            command_id,
+            nest_level,
+            scan.task_inventory(),
+        )?;
+        let sinks = MutationSinks::new(rows, Some(deletes))?;
+        let table_isolation =
+            kind.table_isolation_level(metadata.table_properties())?;
+        let isolation =
+            PgTransactionIsolation::current()?.effective_iceberg(table_isolation);
+        let validation = RowDeltaValidationPlan::new(
+            kind.row_level_command(),
+            scan.starting_snapshot_id(),
+            isolation,
+            Predicate::AlwaysTrue,
+        );
+        let active_write = ForeignTransaction::begin_active_write(
+            key, table, command_id, nest_level,
+        )?;
+        Ok(Self {
+            key: key.clone(),
+            command_id,
+            validation: Some(validation),
             session: MutationSession::new(sinks, active_write),
         })
     }
@@ -202,7 +217,7 @@ impl IcebergFdwModifyState {
 }
 
 impl ForeignModifyState for IcebergFdwModifyState {
-    fn batch_size(&self) -> Result<core::ffi::c_int, ForeignModifyError> {
+    fn batch_size(&self) -> Result<c_int, ForeignModifyError> {
         Ok(1_000)
     }
 
@@ -220,7 +235,13 @@ impl ForeignModifyState for IcebergFdwModifyState {
         &mut self,
         batch: &mut ForeignInsertBatch<'_>,
     ) -> Result<(), ForeignModifyError> {
-        batch.process_each(|_, slot| self.insert(slot))
+        if batch.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: every slot in `batch` carries the relation layout bound when
+        // this state opened.
+        unsafe { self.session.insert_batch(batch.tuple_batch().iter())? };
+        batch.accept_all_input_slots()
     }
 
     fn update(
@@ -267,14 +288,10 @@ impl ForeignModifyState for IcebergFdwModifyState {
         // the read-view admission boundary because the session's active write
         // guard remains registered and dirty until `session.complete()` runs.
         let output = self.session.finish()?;
-        let has_delta = output.has_delta();
-        let validation = self.validation.take().filter(|_| has_delta).map(
-            |(command, isolation)| {
-                RowDeltaValidation::new(command, Predicate::AlwaysTrue, isolation)
-                    .with_starting_snapshot_id(self.starting_snapshot_id)
-                    .with_referenced_data_files(output.referenced_data_files())
-            },
-        );
+        let validation = self
+            .validation
+            .take()
+            .and_then(|plan| plan.build_validation(&output));
         let write = output.into_staged_write(self.command_id, validation)?;
         ForeignTransaction::stage_write(&self.key, write)?;
         self.session.complete();

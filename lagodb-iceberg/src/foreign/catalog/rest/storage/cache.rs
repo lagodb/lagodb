@@ -48,7 +48,7 @@ pub(super) struct ConfiguredStorageRouteId {
 
 impl ConfiguredStorageRouteId {
     pub(super) fn new(
-        catalog: &CatalogAccessIdentity,
+        catalog: CatalogAccessIdentity,
         endpoint: &StorageEndpoint,
         provider: ObjectProvider,
         bucket: &str,
@@ -63,7 +63,7 @@ impl ConfiguredStorageRouteId {
             StoreConfig::Azure(config) => config.endpoint.as_deref(),
         };
         Self {
-            catalog: catalog.clone(),
+            catalog,
             profile_server_oid: None,
             socket_path: endpoint.socket_path().to_path_buf(),
             provider,

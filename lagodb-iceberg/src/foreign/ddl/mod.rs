@@ -1,4 +1,4 @@
-//! Foreign DDL admission and credential-query redaction.
+//! Foreign DDL admission.
 
 mod alter;
 mod create;
@@ -6,14 +6,11 @@ mod drop;
 mod server;
 
 use core::ptr;
-use std::ffi::CStr;
 
 use lagodb_core::hooks::{
-    AlterUserMappingStmtNode, CreateUserMappingStmtNode, PostUtilityContext,
-    PreUtilityContext, UtilityHook, UtilityHookError, UtilityNode, VacuumStmtNode,
+    PostUtilityContext, UtilityHook, UtilityHookError, UtilityNode, VacuumStmtNode,
     register_object_access_hook, register_utility_hook,
 };
-use lagodb_core::storage::foreign::ForeignOption;
 use pgrx::pg_sys;
 
 use super::error::IcebergFdwError;
@@ -24,42 +21,6 @@ use drop::IcebergForeignTableDropHook;
 use server::IcebergCatalogServerDdlGuard;
 
 struct IcebergForeignTableVacuumGuard;
-struct UserMappingSecretRedaction;
-
-impl UtilityHook for UserMappingSecretRedaction {
-    fn name(&self) -> &'static str {
-        "foreign user-mapping credential redaction"
-    }
-
-    fn on_pre(&self, _statement: &mut UtilityNode) -> Result<(), UtilityHookError> {
-        Ok(())
-    }
-
-    fn on_pre_context(
-        &self,
-        context: &mut PreUtilityContext<'_>,
-    ) -> Result<(), UtilityHookError> {
-        let options = if let Some(statement) =
-            context.statement_mut().cast::<CreateUserMappingStmtNode>()
-        {
-            statement.options
-        } else if let Some(statement) =
-            context.statement_mut().cast::<AlterUserMappingStmtNode>()
-        {
-            statement.options
-        } else {
-            return Ok(());
-        };
-        if Self::contains_secret(options) {
-            context.redact_statement("<redacted: USER MAPPING with credentials>");
-        }
-        Ok(())
-    }
-
-    fn on_post(&self, _context: &PostUtilityContext) -> Result<(), UtilityHookError> {
-        Ok(())
-    }
-}
 
 impl UtilityHook for IcebergForeignTableVacuumGuard {
     fn name(&self) -> &'static str {
@@ -110,18 +71,6 @@ impl UtilityHook for IcebergForeignTableVacuumGuard {
     }
 }
 
-impl UserMappingSecretRedaction {
-    fn contains_secret(options: *mut pg_sys::List) -> bool {
-        let count = unsafe { pg_sys::list_length(options) };
-        (0..count).any(|index| {
-            let option =
-                unsafe { pg_sys::list_nth(options, index).cast::<pg_sys::DefElem>() };
-            let name = unsafe { CStr::from_ptr((*option).defname) }.to_bytes();
-            ForeignOption::is_secret_name(name)
-        })
-    }
-}
-
 pub(super) fn register() {
     register_object_access_hook(Box::new(IcebergForeignTableDdl));
     register_object_access_hook(Box::new(IcebergForeignTableDropHook));
@@ -138,13 +87,5 @@ pub(super) fn register() {
     register_utility_hook(
         pg_sys::NodeTag::T_VacuumStmt,
         Box::new(IcebergForeignTableVacuumGuard),
-    );
-    register_utility_hook(
-        pg_sys::NodeTag::T_CreateUserMappingStmt,
-        Box::new(UserMappingSecretRedaction),
-    );
-    register_utility_hook(
-        pg_sys::NodeTag::T_AlterUserMappingStmt,
-        Box::new(UserMappingSecretRedaction),
     );
 }

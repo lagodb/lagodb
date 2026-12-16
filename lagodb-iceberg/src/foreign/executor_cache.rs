@@ -15,7 +15,7 @@ use lagodb_core::handles::ExecutorHandle;
 use pgrx::pg_sys;
 
 use super::catalog::{
-    CatalogSession, CatalogSessionRequest, ForeignCatalog, RemoteTableKey,
+    CatalogConnection, CatalogSession, ForeignCatalog, RemoteTableKey,
 };
 use super::error::IcebergFdwError;
 
@@ -70,13 +70,13 @@ impl ExecutorForeignTableCache {
     pub(super) fn bind_table(
         &self,
         key: &RemoteTableKey,
-        request: CatalogSessionRequest,
+        connection: CatalogConnection,
         transaction_catalog: Option<ForeignCatalog>,
     ) -> Result<(Rc<CatalogSession>, Table), IcebergFdwError> {
         if let Some(cached) =
             self.tables.borrow().iter().find(|entry| &entry.key == key)
         {
-            if &cached.catalog.runtime_config != request.runtime_config() {
+            if cached.catalog.runtime_config() != connection.runtime_config() {
                 return Err(IcebergFdwError::CatalogConfigurationChanged);
             }
             return Ok((Rc::clone(&cached.catalog), cached.base.clone()));
@@ -86,20 +86,20 @@ impl ExecutorForeignTableCache {
             .borrow()
             .iter()
             .find(|session| {
-                &session.identity == request.identity()
-                    && &session.runtime_config == request.runtime_config()
+                session.identity() == connection.identity()
+                    && session.runtime_config() == connection.runtime_config()
             })
             .map(Rc::clone);
         let is_new = cached_catalog.is_none();
         // No cache borrow survives catalog or table-file I/O.
         let catalog = match cached_catalog {
             Some(catalog) => catalog,
-            None => Rc::new(request.connect(transaction_catalog)?),
+            None => Rc::new(connection.into_session(transaction_catalog)?),
         };
         let base = catalog.as_catalog().load_table(key.table())?;
         // SQLite retains its existing transaction-connection reuse policy.
         // Only successful REST table loads populate the shared client bindings.
-        if is_new && matches!(&catalog.catalog, ForeignCatalog::Rest(_)) {
+        if is_new && catalog.catalog_type().reuses_executor_session() {
             self.rest_catalogs.borrow_mut().push(Rc::clone(&catalog));
         }
         self.tables.borrow_mut().push(CachedTable {

@@ -14,8 +14,7 @@ use pgrx::pg_sys;
 use serde::{Deserialize, Serialize};
 
 use crate::foreign::{
-    ForeignTableIdentity, IcebergFdwError, PlanSourceIdentity,
-    ResolvedForeignTableBinding,
+    ForeignTableIdentity, PlanSourceIdentity, ResolvedForeignTableBinding,
 };
 use crate::managed::StorageContext;
 use crate::scan::ScanError;
@@ -193,25 +192,12 @@ impl WorkerReopenSpec {
                 effective_user_oid,
                 identity,
                 generation,
-            } => {
-                // Acquire and retain this worker's local `AccessShareLock`
-                // before reading foreign-table syscache entries.
-                let _relation = RelationGuard::open_table_retain_lock(
-                    *relation_oid,
-                    pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-                )?;
-                let resolved = ResolvedForeignTableBinding::resolve(
-                    *relation_oid,
-                    *effective_user_oid,
-                )?;
-                resolved.ensure_planned_identity(identity)?;
-                let table = resolved.table();
-                if &PlanSourceIdentity::from_metadata(table.metadata()) != generation
-                {
-                    return Err(IcebergFdwError::PlanSourceChanged.into());
-                }
-                Ok(table.file_io().clone())
-            }
+            } => Ok(ResolvedForeignTableBinding::reopen_worker_file_io(
+                *relation_oid,
+                *effective_user_oid,
+                identity,
+                generation,
+            )?),
         }
     }
 

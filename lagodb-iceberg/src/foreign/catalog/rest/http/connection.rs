@@ -1,10 +1,11 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::time::Duration as StdDuration;
 
-use pgrx::{check_for_interrupts, pg_sys};
+use lagodb_core::backend::{ExternalFdReservation, PgSocketInterest, PgSocketWaiter};
+use pgrx::check_for_interrupts;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use ureq::Error;
 use ureq::config::Config;
@@ -14,7 +15,7 @@ use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport,
 };
 
-use super::wait::{PostgresWait, SocketInterest};
+use super::wait::HttpTimeout;
 
 #[derive(Debug, Default)]
 pub(super) struct PostgresConnector;
@@ -31,17 +32,17 @@ impl<In: Transport> Connector<In> for PostgresConnector {
             return Err(Error::ConnectionFailed);
         }
 
-        let (stream, lease) =
+        let (waiter, stream, fd_reservation) =
             Connection::open(&details.addrs, details.timeout, details.config)?;
         let buffers = LazyBuffers::new(
             details.config.input_buffer_size(),
             details.config.output_buffer_size(),
         );
         Ok(Some(PgTcpTransport {
+            waiter,
             stream,
-            _lease: lease,
+            _fd_reservation: fd_reservation,
             buffers,
-            waiter: PostgresWait,
         }))
     }
 }
@@ -53,7 +54,7 @@ impl Connection {
         addrs: &ResolvedSocketAddrs,
         timeout: NextTimeout,
         config: &Config,
-    ) -> Result<(TcpStream, ExternalFdLease), Error> {
+    ) -> Result<(PgSocketWaiter, TcpStream, ExternalFdReservation), Error> {
         if matches!(timeout.after, Duration::Exact(duration) if duration.is_zero()) {
             return Err(Error::Timeout(timeout.reason));
         }
@@ -103,22 +104,32 @@ impl Connection {
         addr: SocketAddr,
         timeout: NextTimeout,
         no_delay: bool,
-    ) -> Result<(TcpStream, ExternalFdLease), Error> {
-        let lease = ExternalFdLease::acquire()?;
+    ) -> Result<(PgSocketWaiter, TcpStream, ExternalFdReservation), Error> {
+        // Local declaration order mirrors `PgTcpTransport`'s drop order:
+        // on early error, `waiter` drops before `socket` closes and before
+        // `fd_reservation` calls `ReleaseExternalFD`.
+        let fd_reservation =
+            ExternalFdReservation::try_acquire().ok_or_else(|| {
+                io::Error::other(
+                    "PostgreSQL external file descriptor budget exhausted",
+                )
+            })?;
         let domain = match addr {
             SocketAddr::V4(_) => Domain::IPV4,
             SocketAddr::V6(_) => Domain::IPV6,
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nonblocking(true)?;
+        let mut waiter = PgSocketWaiter::new();
+        let timeout = HttpTimeout::from_next(timeout);
 
         match socket.connect(&SockAddr::from(addr)) {
             Ok(()) => {}
             Err(error) if Self::connect_in_progress(&error) => {
-                PostgresWait.wait(
-                    socket.as_raw_fd(),
-                    SocketInterest::Writable,
-                    timeout,
+                timeout.wait_socket(
+                    &mut waiter,
+                    socket.as_fd(),
+                    PgSocketInterest::Writable,
                 )?;
                 if let Some(error) = socket.take_error()? {
                     return Err(Error::Io(error));
@@ -128,7 +139,7 @@ impl Connection {
         }
 
         socket.set_tcp_nodelay(no_delay)?;
-        Ok((socket.into(), lease))
+        Ok((waiter, socket.into(), fd_reservation))
     }
 
     fn connect_in_progress(error: &io::Error) -> bool {
@@ -141,13 +152,22 @@ impl Connection {
 }
 
 pub(super) struct PgTcpTransport {
-    // Field order is intentional: close the socket before returning its external
-    // descriptor reservation to PostgreSQL.
+    // Field order is intentional: release the WaitEventSet before closing the
+    // socket, and close the socket before returning its external descriptor
+    // reservation to PostgreSQL.
+    waiter: PgSocketWaiter,
     stream: TcpStream,
-    _lease: ExternalFdLease,
+    _fd_reservation: ExternalFdReservation,
     buffers: LazyBuffers,
-    waiter: PostgresWait,
 }
+
+// SAFETY: `PgTcpTransport` adapts PostgreSQL backend-local socket readiness
+// and external-FD accounting to ureq's `Transport: Send + Sync` bound. Every
+// REST catalog and its `Agent` are constructed, used, and dropped exclusively
+// on the owning PostgreSQL backend main thread; neither `PgSocketWaiter` nor
+// `ExternalFdReservation` crosses threads or runs concurrently.
+unsafe impl Send for PgTcpTransport {}
+unsafe impl Sync for PgTcpTransport {}
 
 impl fmt::Debug for PgTcpTransport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -168,6 +188,7 @@ impl Transport for PgTcpTransport {
         amount: usize,
         timeout: NextTimeout,
     ) -> Result<(), Error> {
+        let timeout = HttpTimeout::from_next(timeout);
         let mut written = 0;
         while written < amount {
             let result = self.stream.write(&self.buffers.output()[written..amount]);
@@ -180,14 +201,15 @@ impl Transport for PgTcpTransport {
                 }
                 Ok(size) => written += size,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.waiter.wait(
-                        self.stream.as_raw_fd(),
-                        SocketInterest::Writable,
-                        timeout,
+                    timeout.wait_socket(
+                        &mut self.waiter,
+                        self.stream.as_fd(),
+                        PgSocketInterest::Writable,
                     )?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     check_for_interrupts();
+                    timeout.check()?;
                 }
                 Err(error) => return Err(Error::Io(error)),
             }
@@ -196,6 +218,7 @@ impl Transport for PgTcpTransport {
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        let timeout = HttpTimeout::from_next(timeout);
         loop {
             let result = self.stream.read(self.buffers.input_append_buf());
             match result {
@@ -204,14 +227,15 @@ impl Transport for PgTcpTransport {
                     return Ok(amount > 0);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.waiter.wait(
-                        self.stream.as_raw_fd(),
-                        SocketInterest::Readable,
-                        timeout,
+                    timeout.wait_socket(
+                        &mut self.waiter,
+                        self.stream.as_fd(),
+                        PgSocketInterest::Readable,
                     )?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     check_for_interrupts();
+                    timeout.check()?;
                 }
                 Err(error) => return Err(Error::Io(error)),
             }
@@ -224,27 +248,5 @@ impl Transport for PgTcpTransport {
             self.stream.peek(&mut byte),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock
         )
-    }
-}
-
-struct ExternalFdLease;
-
-impl ExternalFdLease {
-    fn acquire() -> io::Result<Self> {
-        // SAFETY: the REST transport is confined to the current backend thread.
-        if unsafe { pg_sys::AcquireExternalFD() } {
-            Ok(Self)
-        } else {
-            Err(io::Error::other(
-                "PostgreSQL external file descriptor budget exhausted",
-            ))
-        }
-    }
-}
-
-impl Drop for ExternalFdLease {
-    fn drop(&mut self) {
-        // SAFETY: every instance follows one successful AcquireExternalFD call.
-        unsafe { pg_sys::ReleaseExternalFD() };
     }
 }

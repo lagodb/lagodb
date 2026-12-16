@@ -40,12 +40,6 @@ pub(super) struct Provider;
 
 static PROVIDER: Provider = Provider;
 
-// Foreign bind must resolve the REST table before it can produce a row, and
-// parallel workers may resolve it again while rebuilding FileIO. Match the
-// native FDW's `REST_SCAN_STARTUP_COST` heuristic until both planners obtain
-// startup cost from a shared, source-owned cost policy.
-const FOREIGN_REST_SCAN_STARTUP_COST: f64 = 100.0;
-
 impl Provider {
     fn foreign_planning_source<'a>(
         &self,
@@ -67,7 +61,7 @@ impl Provider {
             if context.relation_kind() == pg_sys::RELKIND_FOREIGN_TABLE {
                 (
                     ScanVolume::foreign(context.layout_fraction()),
-                    FOREIGN_REST_SCAN_STARTUP_COST,
+                    ForeignPlanningSource::SCAN_STARTUP_COST,
                 )
             } else {
                 (ScanVolume::managed(context.pruning()), 0.0)
@@ -154,17 +148,15 @@ impl TableScanProvider for Provider {
                         )?;
                         let binding =
                             ForeignSchemaBinding::new(&relation.as_handle())?;
-                        binding.validate_read(
+                        if !binding.validate_columnar_read(
                             metadata,
                             source.identity(),
                             attnos.iter().copied(),
-                        )?;
-                        let schema = metadata.current_schema();
-                        if !binding.supports_columnar_read(schema, attnos)? {
+                        )? {
                             return Ok(ScanSupport::Unsupported);
                         }
                         let schema = StorageProjection::bind_relation_fields(
-                            Arc::clone(schema),
+                            Arc::clone(metadata.current_schema()),
                             binding.layout(),
                             attnos.iter().copied(),
                         )?

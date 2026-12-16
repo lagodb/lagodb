@@ -2,17 +2,19 @@
 
 use std::rc::Rc;
 
+use iceberg_lite::io::FileIO;
 use iceberg_lite::spec::TableMetadata;
 use iceberg_lite::table::Table;
-use lagodb_core::handles::ExecutorHandle;
+use lagodb_core::handles::{ExecutorHandle, RelationGuard};
 use pgrx::pg_sys;
 
-use super::catalog::{BoundCatalogTable, CatalogSessionRequest, RemoteTableKey};
+use super::catalog::{BoundCatalogTable, CatalogConnection, RemoteTableKey};
 use super::error::IcebergFdwError;
 use super::executor_cache::ExecutorForeignTableCache;
 use super::options::ForeignTableIdentity;
 use super::source_identity::PlanSourceIdentity;
 use super::transaction::{ForeignTableReadView, ForeignTransaction};
+use crate::error::IcebergError;
 use crate::scan::IcebergReadSnapshot;
 
 mod target;
@@ -27,6 +29,30 @@ pub(crate) struct ResolvedForeignTableBinding {
 }
 
 impl ResolvedForeignTableBinding {
+    /// Reopen a published foreign table inside a parallel worker, verifying
+    /// its planned catalog identity and source generation while retaining the
+    /// worker's local `AccessShareLock` before reading syscache entries.
+    pub(crate) fn reopen_worker_file_io(
+        relation_oid: pg_sys::Oid,
+        effective_user: pg_sys::Oid,
+        planned_identity: &ForeignTableIdentity,
+        expected_generation: &PlanSourceIdentity,
+    ) -> Result<FileIO, IcebergFdwError> {
+        let _relation = RelationGuard::open_table_retain_lock(
+            relation_oid,
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        )
+        .map_err(IcebergError::from)?;
+        let resolved = Self::resolve(relation_oid, effective_user)?;
+        resolved.ensure_planned_identity(planned_identity)?;
+        let table = resolved.table();
+        if &PlanSourceIdentity::from_metadata(table.metadata()) != expected_generation
+        {
+            return Err(IcebergFdwError::PlanSourceChanged);
+        }
+        Ok(table.file_io().clone())
+    }
+
     pub(crate) fn resolve(
         relation_oid: pg_sys::Oid,
         effective_user: pg_sys::Oid,
@@ -84,32 +110,32 @@ impl ResolvedForeignTableBinding {
         identity: ForeignTableIdentity,
         executor: Option<&ExecutorHandle<'_>>,
     ) -> Result<Self, IcebergFdwError> {
-        let request = CatalogSessionRequest::resolve(server_oid, effective_user)?;
+        let connection = CatalogConnection::resolve(server_oid, effective_user)?;
         let key =
-            RemoteTableKey::new(request.identity().clone(), identity.table().clone());
+            RemoteTableKey::new(connection.identity(), identity.table().clone());
         if let Some((catalog, table)) = ForeignTransaction::staged_table(
             relation_oid,
             &key,
-            request.runtime_config(),
+            connection.runtime_config(),
         )? {
             return Ok(Self {
                 identity,
                 catalog_table: BoundCatalogTable::new(
                     key,
-                    Rc::new(request.connect(Some(catalog))?),
+                    Rc::new(connection.into_session(Some(catalog))?),
                     table,
                 ),
             });
         }
         let reusable_catalog = ForeignTransaction::catalog_from_transaction(
-            request.identity(),
-            request.runtime_config(),
+            connection.identity(),
+            connection.runtime_config(),
         )?;
         let (catalog, table) = match executor {
             Some(executor) => ExecutorForeignTableCache::acquire(executor)
-                .bind_table(&key, request, reusable_catalog)?,
+                .bind_table(&key, connection, reusable_catalog)?,
             None => {
-                let catalog = Rc::new(request.connect(reusable_catalog)?);
+                let catalog = Rc::new(connection.into_session(reusable_catalog)?);
                 let table = catalog.as_catalog().load_table(key.table())?;
                 (catalog, table)
             }

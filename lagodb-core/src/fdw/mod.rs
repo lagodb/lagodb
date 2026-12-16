@@ -25,6 +25,7 @@ pub use maintenance::{
     FdwAnalyze, FdwTruncate, ForeignAnalyzeContext, ForeignAnalyzeSupport,
     ForeignSampleContext, ForeignSampleStatistics, ForeignTableMaintenanceError,
     ForeignTableMaintenancePhase, ForeignTruncateBehavior, ForeignTruncateContext,
+    ReservoirDecision, ReservoirSampler,
 };
 pub use modify::{
     FdwModify, ForeignInsertBatch, ForeignInsertBeginContext,

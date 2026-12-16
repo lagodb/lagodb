@@ -15,7 +15,9 @@ mod tuple;
 pub(crate) use data::DataFileSink;
 pub(crate) use delete::DeleteSink;
 pub(crate) use mutation_tasks::MutationTaskInventory;
-pub(crate) use session::{MutationOutput, MutationSession, MutationSinks};
+pub(crate) use session::{
+    MutationOutput, MutationSession, MutationSinks, RowDeltaValidationPlan,
+};
 pub(crate) use transaction::{
     ActiveWriteGuard, ExclusiveTransactionAction, StagedWrite, TableActionLog,
     TableCommitPlan, TablePropertyUpdate, TableTransactionState,

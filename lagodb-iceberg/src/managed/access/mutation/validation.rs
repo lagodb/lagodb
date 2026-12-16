@@ -2,7 +2,6 @@
 
 use std::mem;
 
-use iceberg_lite::expr::Predicate;
 use iceberg_lite::spec::TableProperties;
 use iceberg_lite::transaction::{
     IsolationLevel, RowDeltaValidation, RowLevelCommand,
@@ -13,7 +12,7 @@ use super::row_identity::IcebergModifyScanContext;
 use crate::error::IcebergError;
 use crate::isolation::PgTransactionIsolation;
 use crate::managed::ManagedResult;
-use crate::write::MutationOutput;
+use crate::write::{MutationOutput, RowDeltaValidationPlan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModifyCommand {
@@ -67,12 +66,7 @@ impl ModifyCommand {
 #[derive(Debug, PartialEq)]
 pub(super) enum PreparedMutationValidation {
     None,
-    RowDelta {
-        command: RowLevelCommand,
-        starting_snapshot_id: Option<i64>,
-        isolation_level: IsolationLevel,
-        conflict_filter: Predicate,
-    },
+    RowDelta(RowDeltaValidationPlan),
 }
 
 impl PreparedMutationValidation {
@@ -91,34 +85,21 @@ impl PreparedMutationValidation {
         let Some(context) = scan_context else {
             return Ok(Self::None);
         };
-        Ok(Self::RowDelta {
-            command: row_command,
-            starting_snapshot_id: context.starting_snapshot_id,
-            isolation_level: transaction_isolation.effective_iceberg(table_isolation),
-            conflict_filter: context.conflict_filter.clone(),
-        })
+        Ok(Self::RowDelta(RowDeltaValidationPlan::new(
+            row_command,
+            context.starting_snapshot_id,
+            transaction_isolation.effective_iceberg(table_isolation),
+            context.conflict_filter.clone(),
+        )))
     }
 
     pub(super) fn take_row_delta_validation(
         &mut self,
         output: &MutationOutput,
     ) -> Option<RowDeltaValidation> {
-        let plan = mem::replace(self, Self::None);
-        if !output.has_delta() {
-            return None;
-        }
-        match plan {
+        match mem::replace(self, Self::None) {
             Self::None => None,
-            Self::RowDelta {
-                command,
-                starting_snapshot_id,
-                isolation_level,
-                conflict_filter,
-            } => Some(
-                RowDeltaValidation::new(command, conflict_filter, isolation_level)
-                    .with_starting_snapshot_id(starting_snapshot_id)
-                    .with_referenced_data_files(output.referenced_data_files()),
-            ),
+            Self::RowDelta(plan) => plan.build_validation(output),
         }
     }
 }
@@ -135,7 +116,7 @@ mod tests {
     use super::super::IcebergModifyScanContext;
     use super::{ModifyCommand, PreparedMutationValidation};
     use crate::isolation::PgTransactionIsolation;
-    use crate::write::MutationTaskInventory;
+    use crate::write::{MutationTaskInventory, RowDeltaValidationPlan};
 
     #[test]
     fn commands_read_their_own_isolation_property() {
@@ -199,12 +180,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             target_bound,
-            PreparedMutationValidation::RowDelta {
-                command: RowLevelCommand::Delete,
-                starting_snapshot_id: None,
-                isolation_level: IsolationLevel::Serializable,
-                conflict_filter: Predicate::AlwaysTrue,
-            }
+            PreparedMutationValidation::RowDelta(RowDeltaValidationPlan::new(
+                RowLevelCommand::Delete,
+                None,
+                IsolationLevel::Serializable,
+                Predicate::AlwaysTrue,
+            ))
         );
 
         let independent = PreparedMutationValidation::new(

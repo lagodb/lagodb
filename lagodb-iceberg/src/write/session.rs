@@ -3,8 +3,11 @@
 use std::collections::BTreeSet;
 use std::mem;
 
+use iceberg_lite::expr::Predicate;
 use iceberg_lite::spec::DataFile;
-use iceberg_lite::transaction::RowDeltaValidation;
+use iceberg_lite::transaction::{
+    IsolationLevel, RowDeltaValidation, RowLevelCommand,
+};
 use lagodb_core::tuple::TupleSlotRow;
 use pgrx::pg_sys;
 
@@ -43,6 +46,47 @@ impl MutationOutput {
             self.delete_files,
             validation,
         )
+    }
+}
+
+/// Captured Iceberg row-delta conflict-validation parameters finalized into
+/// [`RowDeltaValidation`] only when the mutation produced at least one file.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RowDeltaValidationPlan {
+    command: RowLevelCommand,
+    starting_snapshot_id: Option<i64>,
+    isolation_level: IsolationLevel,
+    conflict_filter: Predicate,
+}
+
+impl RowDeltaValidationPlan {
+    pub(crate) fn new(
+        command: RowLevelCommand,
+        starting_snapshot_id: Option<i64>,
+        isolation_level: IsolationLevel,
+        conflict_filter: Predicate,
+    ) -> Self {
+        Self {
+            command,
+            starting_snapshot_id,
+            isolation_level,
+            conflict_filter,
+        }
+    }
+
+    pub(crate) fn build_validation(
+        self,
+        output: &MutationOutput,
+    ) -> Option<RowDeltaValidation> {
+        output.has_delta().then(|| {
+            RowDeltaValidation::new(
+                self.command,
+                self.conflict_filter,
+                self.isolation_level,
+            )
+            .with_starting_snapshot_id(self.starting_snapshot_id)
+            .with_referenced_data_files(output.referenced_data_files())
+        })
     }
 }
 

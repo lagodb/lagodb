@@ -1,4 +1,4 @@
-//! Copy-object-safe REST table identity carried by an FDW plan.
+//! Copy-object-safe Iceberg foreign-table identity carried by an FDW plan.
 
 use lagodb_core::fdw::{
     ForeignPlanPrivate, ForeignPrivateReader, ForeignPrivateWriter, ForeignScanError,

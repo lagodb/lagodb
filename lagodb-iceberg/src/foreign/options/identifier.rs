@@ -1,5 +1,7 @@
 //! Table option paths and IMPORT namespaces at the SQL/catalog boundary.
 
+use std::iter::once;
+
 use iceberg_lite::catalog::{NamespaceIdent, TableIdent};
 use lagodb_core::diag::PgError;
 use pgrx::{Array, IntoDatum, PgTryBuilder, direct_function_call, pg_sys};
@@ -67,7 +69,7 @@ impl ForeignIdentifier {
             .as_ref()
             .iter()
             .map(String::as_str)
-            .chain(std::iter::once(identifier.name()))
+            .chain(once(identifier.name()))
         {
             if !path.is_empty() {
                 path.push('.');

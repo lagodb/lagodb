@@ -4,4 +4,4 @@ mod builder;
 mod http;
 mod storage;
 
-pub use builder::PgRestCatalogBuilder;
+pub(super) use builder::PgRestCatalogBuilder;

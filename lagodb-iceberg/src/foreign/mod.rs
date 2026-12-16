@@ -2,7 +2,7 @@
 //!
 //! # Upstream partition metadata boundaries
 //!
-//! REST table metadata is deserialized by iceberg-lite before LagoDB receives a
+//! External table metadata is deserialized by iceberg-lite before LagoDB receives a
 //! `Table`. Its transform parser maps only the literal `"unknown"` to
 //! `Transform::Unknown`; an actual unrecognized transform name fails metadata
 //! deserialization first, so the local predicate-projection fallback for
@@ -15,7 +15,7 @@
 //! which still requires a single `source-id`; `source-ids`-only fields therefore
 //! fail at the same table metadata load boundary.
 //! Upstream issue #2801 and PR #2802 track that model change. Both fixes belong
-//! in iceberg-rust/iceberg-lite rather than REST JSON preprocessing in LagoDB.
+//! in iceberg-rust/iceberg-lite rather than catalog JSON preprocessing in LagoDB.
 //!
 //! <https://github.com/apache/iceberg-rust/issues/2789>
 //! <https://github.com/apache/iceberg-rust/pull/2790>
@@ -23,7 +23,7 @@
 //! <https://github.com/apache/iceberg-rust/pull/2802>
 
 mod analyze;
-pub mod catalog;
+mod catalog;
 mod ddl;
 mod error;
 mod executor_cache;

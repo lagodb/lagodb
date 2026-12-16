@@ -50,7 +50,7 @@ impl CatalogRoute {
         profile_server_oid: Option<pg_sys::Oid>,
         object: &ObjectUri,
         store_config: StoreConfig,
-        catalog_identity: &CatalogAccessIdentity,
+        catalog_identity: CatalogAccessIdentity,
         endpoint: &StorageEndpoint,
         staging_resolver: &StagingPathResolver,
     ) -> Result<Self> {
@@ -118,7 +118,7 @@ impl CatalogStorage {
         location: String,
         properties: HashMap<String, String>,
         credentials: Vec<StorageCredential>,
-        catalog_identity: &CatalogAccessIdentity,
+        catalog_identity: CatalogAccessIdentity,
         profiles: &StorageProfiles,
         endpoint: &StorageEndpoint,
         staging_resolver: &StagingPathResolver,
@@ -130,7 +130,7 @@ impl CatalogStorage {
                 Error::new(ErrorKind::DataInvalid, "invalid object storage URI")
             })?;
         let context = Rc::new(RouteContext {
-            catalog_identity: catalog_identity.clone(),
+            catalog_identity,
             profiles: profiles.clone(),
             endpoint: endpoint.clone(),
             staging_resolver: staging_resolver.clone(),

@@ -1,44 +1,25 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use iceberg_lite::catalog::CatalogBuilder;
 use iceberg_lite::catalog::rest::{RestCatalog, RestCatalogBuilder};
-use iceberg_lite::catalog::{CatalogBuilder, SessionContext};
-use iceberg_lite::encryption::kms::KmsClientFactory;
 use iceberg_lite::{Error, ErrorKind, Result};
 use lagodb_core::storage::service::StorageEndpoint;
 use pgrx::pg_sys;
 
 use super::http::PgRestHttpTransport;
 use super::storage::PgStorageFactory;
+use crate::foreign::catalog::CatalogAccessIdentity;
 
 /// Composes the generic REST catalog with PostgreSQL network and storage adapters.
-#[derive(Debug, Default)]
-pub struct PgRestCatalogBuilder {
-    session_context: Option<SessionContext>,
-    kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
-}
+pub(in crate::foreign::catalog) struct PgRestCatalogBuilder;
 
 impl PgRestCatalogBuilder {
-    pub fn with_session_context(mut self, context: SessionContext) -> Self {
-        self.session_context = Some(context);
-        self
-    }
-
-    pub fn with_kms_client_factory(
-        mut self,
-        kms_client_factory: Arc<dyn KmsClientFactory>,
-    ) -> Self {
-        self.kms_client_factory = Some(kms_client_factory);
-        self
-    }
-
-    pub fn load(
-        self,
+    pub(in crate::foreign::catalog) fn load(
         name: impl Into<String>,
         properties: HashMap<String, String>,
-        catalog_server_oid: pg_sys::Oid,
+        identity: CatalogAccessIdentity,
         owner_fdw_oid: pg_sys::Oid,
-        effective_user: pg_sys::Oid,
     ) -> Result<RestCatalog> {
         let name = name.into();
         let endpoint = StorageEndpoint::from_pg_gucs().map_err(|error| {
@@ -48,26 +29,16 @@ impl PgRestCatalogBuilder {
             )
             .with_source(error)
         })?;
-        let storage_factory = PgStorageFactory::new(
-            endpoint,
-            catalog_server_oid,
-            owner_fdw_oid,
-            effective_user,
-        );
+        let storage_factory =
+            PgStorageFactory::new(endpoint, identity, owner_fdw_oid);
         // TODO(rest-catalog-session-reuse): If repeated `/v1/config` requests
         // need to be removed, reuse the complete `RestCatalog` session. Reusing
         // only its `HttpClient` would omit the merged runtime configuration,
         // advertised endpoints, authentication session, and storage factory
         // that belong to the catalog session.
-        let mut builder = RestCatalogBuilder::default()
+        RestCatalogBuilder::default()
             .with_http_transport(Arc::new(PgRestHttpTransport::new()?))
-            .with_storage_factory(Arc::new(storage_factory));
-        if let Some(context) = self.session_context {
-            builder = builder.with_session_context(context);
-        }
-        if let Some(kms_client_factory) = self.kms_client_factory {
-            builder = builder.with_kms_client_factory(kms_client_factory);
-        }
-        builder.load(name, properties)
+            .with_storage_factory(Arc::new(storage_factory))
+            .load(name, properties)
     }
 }

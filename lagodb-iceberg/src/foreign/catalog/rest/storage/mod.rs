@@ -6,4 +6,4 @@ mod config;
 mod factory;
 mod routes;
 
-pub(crate) use factory::PgStorageFactory;
+pub(super) use factory::PgStorageFactory;

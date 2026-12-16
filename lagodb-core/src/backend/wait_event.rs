@@ -11,6 +11,9 @@ use pgrx::pg_sys;
 pub struct ExtensionWaitEvent(u32);
 
 impl ExtensionWaitEvent {
+    /// Generic PostgreSQL `Extension` wait event (`PG_WAIT_EXTENSION`).
+    pub const GENERIC: Self = Self(pg_sys::PG_WAIT_EXTENSION);
+
     /// Allocate a wait event visible under `name`.
     ///
     /// PostgreSQL 15 and 16 have no named extension wait events, so every name

@@ -2,17 +2,18 @@ use std::collections::HashMap;
 
 use http::header::{HeaderName, HeaderValue};
 use iceberg_lite::catalog::sqlite::SqliteCatalogBuilder;
-use lagodb_core::storage::foreign::ForeignOptionView;
+use lagodb_core::storage::foreign::{ForeignOption, ForeignOptionView};
 use pgrx::pg_sys;
 use url::Url;
 
 use super::super::error::IcebergFdwError;
 use super::catalog_type::{CatalogType, REQUEST_VENDED_CREDENTIALS};
-use super::table::ForeignTableCreateOptions;
+use super::table::{ForeignImportOptions, ForeignTableCreateOptions};
 
 pub(super) const TABLE: &str = "table";
 pub(super) const SCHEMA_ID: &str = "schema_id";
 pub(super) const CREATE_REMOTE_IF_MISSING: &str = "create_remote_if_missing";
+pub(super) const STRICT: &str = "strict";
 
 #[derive(Clone, Copy)]
 pub(in crate::foreign) enum OptionLayer {
@@ -40,7 +41,7 @@ impl OptionLayer {
     pub(super) fn accepts(self, name: &str) -> bool {
         match self {
             Self::Wrapper | Self::Column => false,
-            Self::Import => name == "strict",
+            Self::Import => name == STRICT,
             Self::Server => {
                 CatalogType::Rest.accepts_server_option(name)
                     || CatalogType::Sqlite.accepts_server_option(name)
@@ -66,9 +67,16 @@ impl OptionLayer {
         self,
         options: ForeignOptionView<'_>,
     ) -> Result<(), IcebergFdwError> {
-        let parsed = ParsedOptions::from_view(self, options)?;
-        if matches!(self, Self::Table) {
-            ForeignTableCreateOptions::from_options(parsed)?;
+        match self {
+            Self::Table => {
+                ForeignTableCreateOptions::from_view(options)?;
+            }
+            Self::Import => {
+                ForeignImportOptions::from_view(options)?;
+            }
+            _ => {
+                ParsedOptions::from_view(self, options)?;
+            }
         }
         Ok(())
     }
@@ -80,9 +88,70 @@ pub(in crate::foreign) struct ParsedOptions {
 }
 
 impl ParsedOptions {
+    pub(super) fn decode_option<'a>(
+        option: ForeignOption<'a>,
+    ) -> Result<(&'a str, &'a str), IcebergFdwError> {
+        let name =
+            option
+                .name()
+                .to_str()
+                .map_err(|_| IcebergFdwError::InvalidUtf8 {
+                    subject: "foreign option name",
+                })?;
+        let value = option
+            .value_str()
+            .map_err(|_| IcebergFdwError::InvalidUtf8 {
+                subject: "foreign option value",
+            })?;
+        Ok((name, value))
+    }
+
+    pub(super) fn ensure_non_empty(
+        name: &str,
+        value: &str,
+    ) -> Result<(), IcebergFdwError> {
+        if value.is_empty() {
+            return Err(IcebergFdwError::invalid_option(name, "must not be empty"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn duplicate_error(name: &str) -> IcebergFdwError {
+        IcebergFdwError::invalid_option(name, "must not be specified more than once")
+    }
+
+    pub(super) fn parse_bool(
+        name: &str,
+        value: &str,
+    ) -> Result<bool, IcebergFdwError> {
+        if value.eq_ignore_ascii_case("true") {
+            Ok(true)
+        } else if value.eq_ignore_ascii_case("false") {
+            Ok(false)
+        } else {
+            Err(IcebergFdwError::invalid_option(
+                name,
+                "must be true or false",
+            ))
+        }
+    }
+
+    pub(super) fn parse_schema_id(
+        name: &str,
+        value: &str,
+    ) -> Result<i32, IcebergFdwError> {
+        match value.parse::<i32>() {
+            Ok(id) if id >= 0 => Ok(id),
+            _ => Err(IcebergFdwError::invalid_option(
+                name,
+                "must be a non-negative 32-bit integer",
+            )),
+        }
+    }
+
     fn validate_value(name: &str, value: &str) -> Result<(), IcebergFdwError> {
         match name {
-            "uri" if value.starts_with("sqlite:") => {
+            "uri" if CatalogType::from_uri(value) == CatalogType::Sqlite => {
                 SqliteCatalogBuilder::database_path(value)?;
             }
             "uri" | "oauth2-server-uri" => {
@@ -111,20 +180,8 @@ impl ParsedOptions {
                     "must be none or oauth2",
                 ));
             }
-            REQUEST_VENDED_CREDENTIALS | "strict" | CREATE_REMOTE_IF_MISSING
-                if !value.eq_ignore_ascii_case("true")
-                    && !value.eq_ignore_ascii_case("false") =>
-            {
-                return Err(IcebergFdwError::invalid_option(
-                    name,
-                    "must be true or false",
-                ));
-            }
-            SCHEMA_ID if !value.parse::<i32>().is_ok_and(|id| id >= 0) => {
-                return Err(IcebergFdwError::invalid_option(
-                    name,
-                    "must be a non-negative 32-bit integer",
-                ));
+            REQUEST_VENDED_CREDENTIALS => {
+                Self::parse_bool(name, value)?;
             }
             _ if name.starts_with("header.") => {
                 HeaderName::from_bytes(&name.as_bytes()["header.".len()..]).map_err(
@@ -153,19 +210,7 @@ impl ParsedOptions {
     ) -> Result<Self, IcebergFdwError> {
         let mut parsed = Self::default();
         for option in options.iter() {
-            let name =
-                option
-                    .name()
-                    .to_str()
-                    .map_err(|_| IcebergFdwError::InvalidUtf8 {
-                        subject: "foreign option name",
-                    })?;
-            let value =
-                option
-                    .value_str()
-                    .map_err(|_| IcebergFdwError::InvalidUtf8 {
-                        subject: "foreign option value",
-                    })?;
+            let (name, value) = Self::decode_option(option)?;
             parsed.set(layer, name, value)?;
         }
         parsed.validate_required(layer)?;
@@ -181,9 +226,7 @@ impl ParsedOptions {
         if !layer.accepts(name) {
             return Err(IcebergFdwError::unsupported_option(name));
         }
-        if value.is_empty() {
-            return Err(IcebergFdwError::invalid_option(name, "must not be empty"));
-        }
+        Self::ensure_non_empty(name, value)?;
         if name == "header." {
             return Err(IcebergFdwError::invalid_option(
                 name,
@@ -197,18 +240,12 @@ impl ParsedOptions {
             name.to_owned()
         };
         if self.values.insert(stored_name, value.to_owned()).is_some() {
-            return Err(IcebergFdwError::invalid_option(
-                name,
-                "must not be specified more than once",
-            ));
+            return Err(Self::duplicate_error(name));
         }
         Ok(())
     }
 
-    pub(super) fn validate_required(
-        &self,
-        layer: OptionLayer,
-    ) -> Result<(), IcebergFdwError> {
+    fn validate_required(&self, layer: OptionLayer) -> Result<(), IcebergFdwError> {
         let required: &[&str] = match layer {
             OptionLayer::Server => &["uri"],
             OptionLayer::Table => &[TABLE],
@@ -223,14 +260,5 @@ impl ParsedOptions {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn take_required(
-        &mut self,
-        name: &'static str,
-    ) -> Result<String, IcebergFdwError> {
-        self.values
-            .remove(name)
-            .ok_or(IcebergFdwError::MissingOption { name })
     }
 }

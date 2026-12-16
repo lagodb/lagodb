@@ -15,7 +15,7 @@ use crate::foreign::catalog::CatalogAccessIdentity;
 
 /// Builds table-bound storage from REST response properties and credentials.
 #[derive(Clone)]
-pub(crate) struct PgStorageFactory {
+pub(in crate::foreign::catalog::rest) struct PgStorageFactory {
     endpoint: StorageEndpoint,
     staging_resolver: StagingPathResolver,
     catalog_identity: CatalogAccessIdentity,
@@ -32,20 +32,16 @@ unsafe impl Send for PgStorageFactory {}
 unsafe impl Sync for PgStorageFactory {}
 
 impl PgStorageFactory {
-    pub(crate) fn new(
+    pub(in crate::foreign::catalog::rest) fn new(
         endpoint: StorageEndpoint,
-        catalog_server_oid: pg_sys::Oid,
+        catalog_identity: CatalogAccessIdentity,
         owner_fdw_oid: pg_sys::Oid,
-        effective_user: pg_sys::Oid,
     ) -> Self {
         let staging_resolver = StagingPathResolver::new(endpoint.cache_dir());
         Self {
             endpoint,
             staging_resolver,
-            catalog_identity: CatalogAccessIdentity {
-                server_oid: catalog_server_oid,
-                effective_user,
-            },
+            catalog_identity,
             owner_fdw_oid,
             backend_thread: PhantomData,
         }
@@ -74,7 +70,7 @@ impl StorageFactory for PgStorageFactory {
             location,
             properties,
             credentials,
-            &self.catalog_identity,
+            self.catalog_identity,
             &profiles,
             &self.endpoint,
             &self.staging_resolver,
