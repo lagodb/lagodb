@@ -130,6 +130,26 @@ BEGIN
     END LOOP;
 END;
 $$;
+-- JSON EXPLAIN helper (as in PostgreSQL join_hash.sql) for physical operator
+-- runtime metrics or exact cost comparisons where text EXPLAIN would bloat or
+-- mask the asserted properties.
+CREATE FUNCTION pg_temp.explain_json(
+    query text,
+    options text DEFAULT 'ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF'
+) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+    plan jsonb;
+    option_list text;
+BEGIN
+    option_list := CASE
+        WHEN options IS NULL OR btrim(options) = '' THEN 'FORMAT JSON'
+        ELSE options || ', FORMAT JSON'
+    END;
+    EXECUTE format('EXPLAIN (%s) %s', option_list, query) INTO plan;
+    RETURN plan;
+END;
+$$;
 CREATE SERVER query_offload_foreign_rest
 TYPE 'rest'
 FOREIGN DATA WRAPPER lagodb_iceberg
