@@ -260,7 +260,9 @@ impl IcebergError {
     /// empty message marks a bridge to the `StorageError` that follows it. Its
     /// object cache hands a failed load to every waiter as a shared
     /// `Arc<Error>`, which wraps the same layer.
-    fn iceberg_lite_lines(error: &IcebergLiteError) -> impl Iterator<Item = String> {
+    pub(crate) fn iceberg_lite_lines(
+        error: &IcebergLiteError,
+    ) -> impl Iterator<Item = String> {
         let error: &(dyn StdError + 'static) = error;
         iter::once(error)
             .chain(ErrorChain::causes(error))

@@ -1,0 +1,72 @@
+Parsed test spec with 2 sessions
+
+starting permutation: a_begin a_snapshot w_write w_create a_analyze_both a_commit w_estimates
+step a_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_snapshot: SELECT count(*) AS visible_rows FROM analyze_snapshot_rows;
+visible_rows
+------------
+         100
+(1 row)
+
+step w_write: INSERT INTO analyze_snapshot_rows SELECT generate_series(101, 400);
+step w_create: 
+  CREATE TABLE analyze_snapshot_created (id integer) USING iceberg
+    WITH (autovacuum_enabled = off);
+  INSERT INTO analyze_snapshot_created SELECT generate_series(1, 100);
+
+step a_analyze_both: ANALYZE analyze_snapshot_rows, analyze_snapshot_created;
+step a_commit: COMMIT;
+step w_estimates: 
+  SELECT c.relname,
+         c.relpages > 0 AS has_pages,
+         c.reltuples::bigint AS reltuples,
+         (s.histogram_bounds::text::int[])
+           [array_upper(s.histogram_bounds::text::int[], 1)] AS hist_max
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_stats s
+    ON s.schemaname = n.nspname
+   AND s.tablename = c.relname
+   AND s.attname = 'id'
+  WHERE c.oid IN (
+    to_regclass('analyze_snapshot_created'),
+    'analyze_snapshot_rows'::regclass
+  )
+  ORDER BY c.relname;
+
+relname                 |has_pages|reltuples|hist_max
+------------------------+---------+---------+--------
+analyze_snapshot_created|f        |        0|        
+analyze_snapshot_rows   |t        |      100|     100
+(2 rows)
+
+
+starting permutation: w_lock_meta a_analyze_rows w_write w_commit w_estimates
+step w_lock_meta: BEGIN; LOCK TABLE iceberg.iceberg_metadata IN ACCESS EXCLUSIVE MODE;
+step a_analyze_rows: ANALYZE analyze_snapshot_rows; <waiting ...>
+step w_write: INSERT INTO analyze_snapshot_rows SELECT generate_series(101, 400);
+step w_commit: COMMIT;
+step a_analyze_rows: <... completed>
+step w_estimates: 
+  SELECT c.relname,
+         c.relpages > 0 AS has_pages,
+         c.reltuples::bigint AS reltuples,
+         (s.histogram_bounds::text::int[])
+           [array_upper(s.histogram_bounds::text::int[], 1)] AS hist_max
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_stats s
+    ON s.schemaname = n.nspname
+   AND s.tablename = c.relname
+   AND s.attname = 'id'
+  WHERE c.oid IN (
+    to_regclass('analyze_snapshot_created'),
+    'analyze_snapshot_rows'::regclass
+  )
+  ORDER BY c.relname;
+
+relname              |has_pages|reltuples|hist_max
+---------------------+---------+---------+--------
+analyze_snapshot_rows|t        |      100|     100
+(1 row)
+

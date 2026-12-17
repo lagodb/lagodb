@@ -1,0 +1,305 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_lock_t s2_vacuum_t s1_insert_t s1_commit s2_verify_t_rebase
+step s1_begin: BEGIN;
+step s1_lock_t: 
+  SELECT 1 AS locked
+  FROM iceberg.iceberg_metadata
+  WHERE relid = 'vacuum_concurrent_iso.t'::regclass
+  FOR UPDATE;
+
+locked
+------
+     1
+(1 row)
+
+step s2_vacuum_t: VACUUM vacuum_concurrent_iso.t; <waiting ...>
+step s1_insert_t: 
+  INSERT INTO vacuum_concurrent_iso.t VALUES (7);
+  INSERT INTO vacuum_concurrent_iso.expected_due
+  VALUES (
+    transaction_timestamp()
+      + make_interval(
+          secs => current_setting(
+            'lagodb_iceberg.auto_maintenance_naptime_s'
+          )::integer
+        )
+  );
+
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_vacuum_t: <... completed>
+step s2_verify_t_rebase: 
+  SELECT current_data_objects
+  FROM lagodb.table_maintenance_stats('vacuum_concurrent_iso.t');
+  SELECT maintenance_due_at
+           = (SELECT due_at FROM vacuum_concurrent_iso.expected_due)
+           AS write_due_preserved
+  FROM iceberg.iceberg_metadata
+  WHERE relid = 'vacuum_concurrent_iso.t'::regclass;
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM vacuum_concurrent_iso.t;
+
+current_data_objects
+--------------------
+                   2
+(1 row)
+
+write_due_preserved
+-------------------
+t                  
+(1 row)
+
+ids            
+---------------
+{1,2,3,4,5,6,7}
+(1 row)
+
+
+starting permutation: s1_begin s1_touch_t s2_vacuum_t s1_commit s2_verify_t_due_preserved
+step s1_begin: BEGIN;
+step s1_touch_t: 
+  UPDATE iceberg.iceberg_metadata
+  SET maintenance_due_at = 'infinity'
+  WHERE relid = 'vacuum_concurrent_iso.t'::regclass;
+
+step s2_vacuum_t: VACUUM vacuum_concurrent_iso.t; <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_vacuum_t: <... completed>
+step s2_verify_t_due_preserved: 
+  SELECT current_data_objects
+  FROM lagodb.table_maintenance_stats('vacuum_concurrent_iso.t');
+  SELECT maintenance_due_at
+  FROM iceberg.iceberg_metadata
+  WHERE relid = 'vacuum_concurrent_iso.t'::regclass;
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM vacuum_concurrent_iso.t;
+
+current_data_objects
+--------------------
+                   1
+(1 row)
+
+maintenance_due_at
+------------------
+infinity          
+(1 row)
+
+ids          
+-------------
+{1,2,3,4,5,6}
+(1 row)
+
+
+starting permutation: s1_begin s1_lock_t s2_vacuum_t s1_delete_t s1_commit s2_verify_t_conflict
+step s1_begin: BEGIN;
+step s1_lock_t: 
+  SELECT 1 AS locked
+  FROM iceberg.iceberg_metadata
+  WHERE relid = 'vacuum_concurrent_iso.t'::regclass
+  FOR UPDATE;
+
+locked
+------
+     1
+(1 row)
+
+step s2_vacuum_t: VACUUM vacuum_concurrent_iso.t; <waiting ...>
+step s1_delete_t: DELETE FROM vacuum_concurrent_iso.t WHERE id = 2;
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_vacuum_t: <... completed>
+ERROR:  Iceberg VACUUM rewrite conflicts with concurrent table changes
+step s2_verify_t_conflict: 
+  SELECT current_data_objects
+  FROM lagodb.table_maintenance_stats('vacuum_concurrent_iso.t');
+  SELECT count(*) AS vacuum_files
+  FROM pg_ls_dir(
+    pg_relation_filepath('vacuum_concurrent_iso.t'::regclass)
+      || '_iceberg/data',
+    true,
+    false
+  )
+  WHERE pg_ls_dir LIKE 'vacuum-%';
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM vacuum_concurrent_iso.t;
+
+current_data_objects
+--------------------
+                   6
+(1 row)
+
+vacuum_files
+------------
+           0
+(1 row)
+
+ids        
+-----------
+{1,3,4,5,6}
+(1 row)
+
+
+starting permutation: s1_setup_parted s1_begin s1_lock_parted s2_vacuum_parted s1_delete_west s1_commit s2_verify_parted
+step s1_setup_parted: 
+  CREATE TABLE vacuum_concurrent_iso.parted (id integer, region text)
+    PARTITION BY LIST (region) USING iceberg
+    WITH (autovacuum_enabled = off);
+  INSERT INTO vacuum_concurrent_iso.parted VALUES (1, 'east');
+  INSERT INTO vacuum_concurrent_iso.parted VALUES (2, 'east');
+  INSERT INTO vacuum_concurrent_iso.parted VALUES (3, 'east');
+  INSERT INTO vacuum_concurrent_iso.parted VALUES (4, 'east');
+  INSERT INTO vacuum_concurrent_iso.parted VALUES (5, 'east');
+  INSERT INTO vacuum_concurrent_iso.parted VALUES (100, 'west');
+
+step s1_begin: BEGIN;
+step s1_lock_parted: 
+  SELECT 1 AS locked
+  FROM iceberg.iceberg_metadata
+  WHERE relid = 'vacuum_concurrent_iso.parted'::regclass
+  FOR UPDATE;
+
+locked
+------
+     1
+(1 row)
+
+step s2_vacuum_parted: VACUUM vacuum_concurrent_iso.parted; <waiting ...>
+step s1_delete_west: 
+  DELETE FROM vacuum_concurrent_iso.parted
+  WHERE region = 'west' AND id = 100;
+
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_vacuum_parted: <... completed>
+step s2_verify_parted: 
+  SELECT current_data_objects
+  FROM lagodb.table_maintenance_stats('vacuum_concurrent_iso.parted');
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM vacuum_concurrent_iso.parted;
+
+current_data_objects
+--------------------
+                   2
+(1 row)
+
+ids        
+-----------
+{1,2,3,4,5}
+(1 row)
+
+
+starting permutation: s1_setup_orphan s1_plant_orphan s1_begin s1_touch_orphan s2_vacuum_full_orphan s1_commit s2_verify_orphan
+step s1_setup_orphan: 
+  CREATE TABLE vacuum_concurrent_iso.orphan_t (id integer) USING iceberg
+    WITH (autovacuum_enabled = off);
+  INSERT INTO vacuum_concurrent_iso.orphan_t VALUES (1);
+
+step s1_plant_orphan: 
+  UPDATE iceberg.iceberg_metadata
+  SET maintenance_due_at = NULL
+  WHERE relid = 'vacuum_concurrent_iso.orphan_t'::regclass;
+
+  DO $$
+  DECLARE
+    relative_path text := (
+      SELECT pg_relation_filepath('vacuum_concurrent_iso.orphan_t'::regclass)
+               || '_iceberg/data/orphan.parquet'
+    );
+    absolute_path text :=
+      current_setting('data_directory') || '/' || relative_path;
+  BEGIN
+    EXECUTE format('COPY (SELECT %L) TO %L', 'orphan', absolute_path);
+    EXECUTE format(
+      'COPY (SELECT '''') TO PROGRAM %L',
+      'touch -t 200001010000 ' || absolute_path
+    );
+  END
+  $$;
+
+step s1_begin: BEGIN;
+step s1_touch_orphan: 
+  UPDATE iceberg.iceberg_metadata
+  SET maintenance_due_at = 'infinity'
+  WHERE relid = 'vacuum_concurrent_iso.orphan_t'::regclass;
+
+step s2_vacuum_full_orphan: VACUUM (FULL) vacuum_concurrent_iso.orphan_t; <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_vacuum_full_orphan: <... completed>
+step s2_verify_orphan: 
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM vacuum_concurrent_iso.orphan_t;
+  SELECT count(*) AS orphan_files
+  FROM pg_ls_dir(
+    pg_relation_filepath('vacuum_concurrent_iso.orphan_t'::regclass)
+      || '_iceberg/data',
+    true,
+    false
+  )
+  WHERE pg_ls_dir = 'orphan.parquet';
+  SELECT maintenance_due_at
+  FROM iceberg.iceberg_metadata
+  WHERE relid = 'vacuum_concurrent_iso.orphan_t'::regclass;
+
+ids
+---
+{1}
+(1 row)
+
+orphan_files
+------------
+           0
+(1 row)
+
+maintenance_due_at
+------------------
+infinity          
+(1 row)
+
+
+starting permutation: s1_begin_serializable s1_read_t s2_insert_t s2_vacuum_t s1_read_t s1_commit s2_verify_t_retained
+step s1_begin_serializable: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step s1_read_t: 
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM vacuum_concurrent_iso.t;
+
+ids          
+-------------
+{1,2,3,4,5,6}
+(1 row)
+
+step s2_insert_t: INSERT INTO vacuum_concurrent_iso.t VALUES (7);
+step s2_vacuum_t: VACUUM vacuum_concurrent_iso.t;
+step s1_read_t: 
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM vacuum_concurrent_iso.t;
+
+ids          
+-------------
+{1,2,3,4,5,6}
+(1 row)
+
+step s1_commit: COMMIT;
+step s2_verify_t_retained: 
+  SELECT current_data_objects, retained_data_objects
+  FROM lagodb.table_maintenance_stats('vacuum_concurrent_iso.t');
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM vacuum_concurrent_iso.t;
+
+current_data_objects|retained_data_objects
+--------------------+---------------------
+                   1|                    8
+(1 row)
+
+ids            
+---------------
+{1,2,3,4,5,6,7}
+(1 row)
+

@@ -91,7 +91,7 @@ fn usage_error(message: &str) -> String {
            cargo xtask regress pg17 iceberg worker\n  \
            cargo xtask regress pg17 connectors compression\n  \
            cargo xtask isolation pg17\n  \
-           cargo xtask isolation pg17 cas_retry_stress"
+           cargo xtask isolation pg17 transaction_concurrent"
     )
 }
 

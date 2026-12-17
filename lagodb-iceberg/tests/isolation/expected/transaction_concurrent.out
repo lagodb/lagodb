@@ -1,0 +1,393 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s1_insert s2_begin s2_insert s1_lock_share s2_commit s1_commit obs_t_with_files
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO transaction_iso.t VALUES (10, 's1');
+step s2_begin: BEGIN;
+step s2_insert: INSERT INTO transaction_iso.t VALUES (2, 's2');
+step s1_lock_share: LOCK TABLE iceberg.iceberg_metadata IN SHARE MODE;
+step s2_commit: COMMIT; <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_commit: <... completed>
+step obs_t_with_files: 
+  SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows
+  FROM transaction_iso.t;
+  SELECT (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/data',
+      true,
+      false
+    )
+  ) AS data_files,
+  (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/metadata',
+      true,
+      false
+    )
+  ) AS metadata_files;
+
+rows                          
+------------------------------
+1:file_a,2:s2,10:s1,100:file_b
+(1 row)
+
+data_files|metadata_files
+----------+--------------
+         4|            10
+(1 row)
+
+
+starting permutation: s1_setup_empty s1_begin s1_insert_empty s2_begin s2_insert_empty s1_lock_share s2_commit s1_commit obs_empty_with_files
+step s1_setup_empty: 
+  CREATE TABLE transaction_iso.empty_t (
+    id integer,
+    label text
+  ) USING iceberg WITH (autovacuum_enabled = off);
+
+step s1_begin: BEGIN;
+step s1_insert_empty: INSERT INTO transaction_iso.empty_t VALUES (10, 's1');
+step s2_begin: BEGIN;
+step s2_insert_empty: INSERT INTO transaction_iso.empty_t VALUES (2, 's2');
+step s1_lock_share: LOCK TABLE iceberg.iceberg_metadata IN SHARE MODE;
+step s2_commit: COMMIT; <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_commit: <... completed>
+step obs_empty_with_files: 
+  SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows
+  FROM transaction_iso.empty_t;
+  SELECT (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.empty_t'::regclass) || '_iceberg/data',
+      true,
+      false
+    )
+  ) AS data_files,
+  (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.empty_t'::regclass) || '_iceberg/metadata',
+      true,
+      false
+    )
+  ) AS metadata_files;
+
+rows      
+----------
+2:s2,10:s1
+(1 row)
+
+data_files|metadata_files
+----------+--------------
+         2|             7
+(1 row)
+
+
+starting permutation: s1_begin s1_touch_tuple s2_begin s2_insert s2_commit s1_commit obs_t_with_files
+step s1_begin: BEGIN;
+step s1_touch_tuple: 
+  UPDATE iceberg.iceberg_metadata
+  SET previous_metadata_location = previous_metadata_location
+  WHERE relid = 'transaction_iso.t'::regclass;
+
+step s2_begin: BEGIN;
+step s2_insert: INSERT INTO transaction_iso.t VALUES (2, 's2');
+step s2_commit: COMMIT; <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_commit: <... completed>
+step obs_t_with_files: 
+  SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows
+  FROM transaction_iso.t;
+  SELECT (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/data',
+      true,
+      false
+    )
+  ) AS data_files,
+  (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/metadata',
+      true,
+      false
+    )
+  ) AS metadata_files;
+
+rows                    
+------------------------
+1:file_a,2:s2,100:file_b
+(1 row)
+
+data_files|metadata_files
+----------+--------------
+         3|             7
+(1 row)
+
+
+starting permutation: s1_begin s1_insert s2_begin s2_no_retry s2_insert s1_lock_share s2_commit s1_commit obs_t_with_files
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO transaction_iso.t VALUES (10, 's1');
+step s2_begin: BEGIN;
+step s2_no_retry: SET LOCAL lagodb_iceberg.max_commit_retries = 0;
+step s2_insert: INSERT INTO transaction_iso.t VALUES (2, 's2');
+step s1_lock_share: LOCK TABLE iceberg.iceberg_metadata IN SHARE MODE;
+step s2_commit: COMMIT; <waiting ...>
+step s1_commit: COMMIT;
+step s2_commit: <... completed>
+ERROR:  failed to commit Iceberg metadata after 0 retries due to concurrent updates
+step obs_t_with_files: 
+  SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows
+  FROM transaction_iso.t;
+  SELECT (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/data',
+      true,
+      false
+    )
+  ) AS data_files,
+  (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/metadata',
+      true,
+      false
+    )
+  ) AS metadata_files;
+
+rows                     
+-------------------------
+1:file_a,10:s1,100:file_b
+(1 row)
+
+data_files|metadata_files
+----------+--------------
+         3|             7
+(1 row)
+
+
+starting permutation: s1_begin s1_update_1 s2_begin s2_update_1 s1_lock_share s2_commit s1_commit obs_t_with_files
+step s1_begin: BEGIN;
+step s1_update_1: UPDATE transaction_iso.t SET label = 's1_upd' WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_update_1: UPDATE transaction_iso.t SET label = 's2_upd' WHERE id = 1;
+step s1_lock_share: LOCK TABLE iceberg.iceberg_metadata IN SHARE MODE;
+step s2_commit: COMMIT; <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_commit: <... completed>
+ERROR:  row delta conflicts with delete files added after scan snapshot: 1 conflicting delete files
+step obs_t_with_files: 
+  SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows
+  FROM transaction_iso.t;
+  SELECT (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/data',
+      true,
+      false
+    )
+  ) AS data_files,
+  (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/metadata',
+      true,
+      false
+    )
+  ) AS metadata_files;
+
+rows               
+-------------------
+1:s1_upd,100:file_b
+(1 row)
+
+data_files|metadata_files
+----------+--------------
+         4|             8
+(1 row)
+
+
+starting permutation: s1_begin s1_update_1 s2_begin s2_update_100 s1_lock_share s2_commit s1_commit obs_t_with_files
+step s1_begin: BEGIN;
+step s1_update_1: UPDATE transaction_iso.t SET label = 's1_upd' WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_update_100: UPDATE transaction_iso.t SET label = 's2_upd' WHERE id = 100;
+step s1_lock_share: LOCK TABLE iceberg.iceberg_metadata IN SHARE MODE;
+step s2_commit: COMMIT; <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s2_commit: <... completed>
+step obs_t_with_files: 
+  SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows
+  FROM transaction_iso.t;
+  SELECT (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/data',
+      true,
+      false
+    )
+  ) AS data_files,
+  (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/metadata',
+      true,
+      false
+    )
+  ) AS metadata_files;
+
+rows               
+-------------------
+1:s1_upd,100:s2_upd
+(1 row)
+
+data_files|metadata_files
+----------+--------------
+         6|            12
+(1 row)
+
+
+starting permutation: s1_begin s1_insert s1_sp1 s1_update_1 s2_begin s2_update_1 s2_commit s1_rollback_sp1 s1_commit obs_t
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO transaction_iso.t VALUES (10, 's1');
+step s1_sp1: SAVEPOINT sp1;
+step s1_update_1: UPDATE transaction_iso.t SET label = 's1_upd' WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_update_1: UPDATE transaction_iso.t SET label = 's2_upd' WHERE id = 1;
+step s2_commit: COMMIT;
+step s1_rollback_sp1: ROLLBACK TO SAVEPOINT sp1;
+step s1_commit: COMMIT;
+step obs_t: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM transaction_iso.t;
+rows                     
+-------------------------
+1:s2_upd,10:s1,100:file_b
+(1 row)
+
+
+starting permutation: s1_begin s1_sp1 s1_update_1 s1_release_sp1 s1_sp2 s1_insert_sp2 s1_rollback_sp2 s2_begin s2_update_1 s2_commit s1_commit obs_t
+step s1_begin: BEGIN;
+step s1_sp1: SAVEPOINT sp1;
+step s1_update_1: UPDATE transaction_iso.t SET label = 's1_upd' WHERE id = 1;
+step s1_release_sp1: RELEASE SAVEPOINT sp1;
+step s1_sp2: SAVEPOINT sp2;
+step s1_insert_sp2: INSERT INTO transaction_iso.t VALUES (30, 'sp2_rolled');
+step s1_rollback_sp2: ROLLBACK TO SAVEPOINT sp2;
+step s2_begin: BEGIN;
+step s2_update_1: UPDATE transaction_iso.t SET label = 's2_upd' WHERE id = 1;
+step s2_commit: COMMIT;
+step s1_commit: COMMIT;
+ERROR:  row delta conflicts with delete files added after scan snapshot: 1 conflicting delete files
+step obs_t: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM transaction_iso.t;
+rows               
+-------------------
+1:s2_upd,100:file_b
+(1 row)
+
+
+starting permutation: s1_begin s1_insert s1_sp1 s1_insert_sp1 s1_sp2 s1_insert_sp2 s1_rollback_sp2 s1_insert_sp1_after s2_begin s2_insert s2_lock_share s1_commit s2_commit obs_t
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO transaction_iso.t VALUES (10, 's1');
+step s1_sp1: SAVEPOINT sp1;
+step s1_insert_sp1: INSERT INTO transaction_iso.t VALUES (20, 'sp1_keep');
+step s1_sp2: SAVEPOINT sp2;
+step s1_insert_sp2: INSERT INTO transaction_iso.t VALUES (30, 'sp2_rolled');
+step s1_rollback_sp2: ROLLBACK TO SAVEPOINT sp2;
+step s1_insert_sp1_after: INSERT INTO transaction_iso.t VALUES (25, 'sp1_after');
+step s2_begin: BEGIN;
+step s2_insert: INSERT INTO transaction_iso.t VALUES (2, 's2');
+step s2_lock_share: LOCK TABLE iceberg.iceberg_metadata IN SHARE MODE;
+step s1_commit: COMMIT; <waiting ...>
+step s2_commit: COMMIT;
+s1: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s1_commit: <... completed>
+step obs_t: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM transaction_iso.t;
+rows                                                   
+-------------------------------------------------------
+1:file_a,2:s2,10:s1,20:sp1_keep,25:sp1_after,100:file_b
+(1 row)
+
+
+starting permutation: s1_setup_multi s1_begin s1_insert s1_update_t2 s2_begin s2_update_t2 s2_commit s1_commit obs_multi
+step s1_setup_multi: 
+  CREATE TABLE transaction_iso.t2 (
+    id integer,
+    label text
+  ) USING iceberg WITH (autovacuum_enabled = off);
+  INSERT INTO transaction_iso.t2 VALUES (1, 'b_base');
+  CREATE TABLE transaction_iso.t_loc AS
+  SELECT relid, metadata_location
+  FROM iceberg.iceberg_metadata
+  WHERE relid = 'transaction_iso.t'::regclass;
+
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO transaction_iso.t VALUES (10, 's1');
+step s1_update_t2: UPDATE transaction_iso.t2 SET label = 's1_b' WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_update_t2: UPDATE transaction_iso.t2 SET label = 's2_b' WHERE id = 1;
+step s2_commit: COMMIT;
+step s1_commit: COMMIT;
+ERROR:  row delta conflicts with delete files added after scan snapshot: 1 conflicting delete files
+step obs_multi: 
+  SELECT 'transaction_iso.t'::regclass::oid < 'transaction_iso.t2'::regclass::oid
+           AS t_has_lower_oid,
+         current.metadata_location = original.metadata_location
+           AS t_location_unchanged
+  FROM iceberg.iceberg_metadata AS current
+  JOIN transaction_iso.t_loc AS original USING (relid)
+  WHERE current.relid = 'transaction_iso.t'::regclass;
+  SELECT (
+    SELECT string_agg(id || ':' || label, ',' ORDER BY id, label)
+    FROM transaction_iso.t
+  ) AS t_rows,
+  (
+    SELECT string_agg(id || ':' || label, ',' ORDER BY id, label)
+    FROM transaction_iso.t2
+  ) AS t2_rows;
+  SELECT (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/data',
+      true,
+      false
+    )
+  ) AS data_files,
+  (
+    SELECT count(*)
+    FROM pg_ls_dir(
+      pg_relation_filepath('transaction_iso.t'::regclass) || '_iceberg/metadata',
+      true,
+      false
+    )
+  ) AS metadata_files;
+
+t_has_lower_oid|t_location_unchanged
+---------------+--------------------
+t              |t                   
+(1 row)
+
+t_rows             |t2_rows
+-------------------+-------
+1:file_a,100:file_b|1:s2_b 
+(1 row)
+
+data_files|metadata_files
+----------+--------------
+         2|             4
+(1 row)
+

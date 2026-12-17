@@ -1,0 +1,77 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_lock s2_schedule s2_wait_deferred s2_verify_uncompacted s1_commit s2_schedule s2_wait_maintained s2_verify
+step s1_begin: BEGIN;
+step s1_lock: LOCK TABLE auto_maintenance_iso.t IN SHARE UPDATE EXCLUSIVE MODE;
+step s2_schedule: 
+  UPDATE iceberg.iceberg_metadata
+  SET maintenance_due_at = '-infinity'
+  WHERE relid = 'auto_maintenance_iso.t'::regclass;
+  SELECT lagodb.request_worker_wakeup(
+    'lagodb_iceberg', 'iceberg_maintenance'
+  );
+
+request_worker_wakeup
+---------------------
+                     
+(1 row)
+
+step s2_wait_deferred: SELECT auto_maintenance_iso.wait_for_due('auto_maintenance_iso.t', true);
+wait_for_due
+------------
+            
+(1 row)
+
+step s2_verify_uncompacted: 
+  SELECT current_data_objects
+  FROM lagodb.table_maintenance_stats('auto_maintenance_iso.t');
+
+current_data_objects
+--------------------
+                   6
+(1 row)
+
+step s1_commit: COMMIT;
+step s2_schedule: 
+  UPDATE iceberg.iceberg_metadata
+  SET maintenance_due_at = '-infinity'
+  WHERE relid = 'auto_maintenance_iso.t'::regclass;
+  SELECT lagodb.request_worker_wakeup(
+    'lagodb_iceberg', 'iceberg_maintenance'
+  );
+
+request_worker_wakeup
+---------------------
+                     
+(1 row)
+
+step s2_wait_maintained: SELECT auto_maintenance_iso.wait_for_due('auto_maintenance_iso.t', false);
+wait_for_due
+------------
+            
+(1 row)
+
+step s2_verify: 
+  SELECT current_data_objects
+  FROM lagodb.table_maintenance_stats('auto_maintenance_iso.t');
+  SELECT maintenance_due_at
+  FROM iceberg.iceberg_metadata
+  WHERE relid = 'auto_maintenance_iso.t'::regclass;
+  SELECT array_agg(id ORDER BY id) AS ids
+  FROM auto_maintenance_iso.t;
+
+current_data_objects
+--------------------
+                   1
+(1 row)
+
+maintenance_due_at
+------------------
+                  
+(1 row)
+
+ids          
+-------------
+{1,2,3,4,5,6}
+(1 row)
+

@@ -1,0 +1,326 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s1_update s2_begin s2_update s1_commit s2_commit obs_t
+step s1_begin: BEGIN;
+step s1_update: UPDATE dml_concurrent_iso.t SET label = 's1' WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_update: UPDATE dml_concurrent_iso.t SET label = 's2' WHERE id = 1;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with delete files added after scan snapshot: 1 conflicting delete files
+step obs_t: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t;
+rows           
+---------------
+1:s1,100:file_b
+(1 row)
+
+
+starting permutation: s1_begin s1_delete s2_begin s2_update s1_commit s2_commit obs_t
+step s1_begin: BEGIN;
+step s1_delete: DELETE FROM dml_concurrent_iso.t WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_update: UPDATE dml_concurrent_iso.t SET label = 's2' WHERE id = 1;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with delete files added after scan snapshot: 1 conflicting delete files
+step obs_t: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t;
+rows      
+----------
+100:file_b
+(1 row)
+
+
+starting permutation: s1_begin s1_delete s2_begin s2_update_other s1_commit s2_commit obs_t
+step s1_begin: BEGIN;
+step s1_delete: DELETE FROM dml_concurrent_iso.t WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_update_other: UPDATE dml_concurrent_iso.t SET label = 's2' WHERE id = 100;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_t: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t;
+rows  
+------
+100:s2
+(1 row)
+
+
+starting permutation: s1_begin s1_insert_overlap s2_begin s2_update s1_commit s2_commit obs_t
+step s1_begin: BEGIN;
+step s1_insert_overlap: INSERT INTO dml_concurrent_iso.t VALUES (1, 'inserted');
+step s2_begin: BEGIN;
+step s2_update: UPDATE dml_concurrent_iso.t SET label = 's2' WHERE id = 1;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_t: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t;
+rows                          
+------------------------------
+1:file_a,1:inserted,100:file_b
+(1 row)
+
+
+starting permutation: s2_begin s2_update s1_insert_overlap s1_insert_200 s1_insert_300 s2_commit obs_t
+step s2_begin: BEGIN;
+step s2_update: UPDATE dml_concurrent_iso.t SET label = 's2' WHERE id = 1;
+step s1_insert_overlap: INSERT INTO dml_concurrent_iso.t VALUES (1, 'inserted');
+step s1_insert_200: INSERT INTO dml_concurrent_iso.t VALUES (200, 'late_1');
+step s1_insert_300: INSERT INTO dml_concurrent_iso.t VALUES (300, 'late_2');
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_t: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t;
+rows                                                
+----------------------------------------------------
+1:file_a,1:inserted,100:file_b,200:late_1,300:late_2
+(1 row)
+
+
+starting permutation: s1_setup_shared s1_begin s1_delete_shared s2_begin s2_delete_shared s1_commit s2_commit obs_shared
+step s1_setup_shared: 
+  CREATE TABLE dml_concurrent_iso.t_shared (
+    id integer,
+    label text
+  ) USING iceberg WITH (autovacuum_enabled = off);
+  INSERT INTO dml_concurrent_iso.t_shared
+  VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+step s1_begin: BEGIN;
+step s1_delete_shared: DELETE FROM dml_concurrent_iso.t_shared WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_delete_shared: DELETE FROM dml_concurrent_iso.t_shared WHERE id = 2;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_shared: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t_shared;
+rows
+----
+3:c 
+(1 row)
+
+
+starting permutation: s1_setup_v3 s1_begin s1_delete_v3 s2_begin s2_delete_v3 s1_commit s2_commit obs_v3
+step s1_setup_v3: 
+  CREATE TABLE dml_concurrent_iso.t_v3 (
+    id integer,
+    label text
+  ) USING iceberg WITH (
+    autovacuum_enabled = off,
+    "format-version" = 3
+  );
+  INSERT INTO dml_concurrent_iso.t_v3
+  VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+step s1_begin: BEGIN;
+step s1_delete_v3: DELETE FROM dml_concurrent_iso.t_v3 WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_delete_v3: DELETE FROM dml_concurrent_iso.t_v3 WHERE id = 2;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with deletion vectors added after scan snapshot: 1 conflicting deletion vectors
+step obs_v3: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t_v3;
+rows   
+-------
+2:b,3:c
+(1 row)
+
+
+starting permutation: s1_setup_compact s1_begin s1_update_compact s2_vacuum_compact s1_commit obs_compact
+step s1_setup_compact: 
+  CREATE TABLE dml_concurrent_iso.t_compact (
+    id integer,
+    label text
+  ) USING iceberg WITH (autovacuum_enabled = off);
+  INSERT INTO dml_concurrent_iso.t_compact VALUES (1, 'r1');
+  INSERT INTO dml_concurrent_iso.t_compact VALUES (2, 'r2');
+  INSERT INTO dml_concurrent_iso.t_compact VALUES (3, 'r3');
+  INSERT INTO dml_concurrent_iso.t_compact VALUES (4, 'r4');
+  INSERT INTO dml_concurrent_iso.t_compact VALUES (5, 'r5');
+
+step s1_begin: BEGIN;
+step s1_update_compact: UPDATE dml_concurrent_iso.t_compact SET label = 's1' WHERE id = 1;
+step s2_vacuum_compact: VACUUM dml_concurrent_iso.t_compact;
+step s1_commit: COMMIT;
+ERROR:  row delta referenced data files are no longer live: 1 missing data files
+step obs_compact: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t_compact;
+rows                    
+------------------------
+1:r1,2:r2,3:r3,4:r4,5:r5
+(1 row)
+
+
+starting permutation: s1_setup_upd_snap s1_begin s1_insert_upd_snap s2_begin s2_update_upd_snap s1_commit s2_commit obs_upd_snap
+step s1_setup_upd_snap: 
+  CREATE TABLE dml_concurrent_iso.t_update_snapshot (
+    id integer,
+    label text
+  ) USING iceberg WITH (
+    autovacuum_enabled = off,
+    "write.update.isolation-level" = 'snapshot'
+  );
+  INSERT INTO dml_concurrent_iso.t_update_snapshot VALUES (1, 'base');
+  INSERT INTO dml_concurrent_iso.t_update_snapshot VALUES (100, 'keep');
+
+step s1_begin: BEGIN;
+step s1_insert_upd_snap: INSERT INTO dml_concurrent_iso.t_update_snapshot VALUES (1, 'inserted');
+step s2_begin: BEGIN;
+step s2_update_upd_snap: UPDATE dml_concurrent_iso.t_update_snapshot SET label = 's2' WHERE id = 1;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_upd_snap: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t_update_snapshot;
+rows                    
+------------------------
+1:inserted,1:s2,100:keep
+(1 row)
+
+
+starting permutation: s1_setup_upd_snap s1_begin s1_delete_upd_snap s2_begin s2_update_upd_snap s1_commit s2_commit obs_upd_snap
+step s1_setup_upd_snap: 
+  CREATE TABLE dml_concurrent_iso.t_update_snapshot (
+    id integer,
+    label text
+  ) USING iceberg WITH (
+    autovacuum_enabled = off,
+    "write.update.isolation-level" = 'snapshot'
+  );
+  INSERT INTO dml_concurrent_iso.t_update_snapshot VALUES (1, 'base');
+  INSERT INTO dml_concurrent_iso.t_update_snapshot VALUES (100, 'keep');
+
+step s1_begin: BEGIN;
+step s1_delete_upd_snap: DELETE FROM dml_concurrent_iso.t_update_snapshot WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_update_upd_snap: UPDATE dml_concurrent_iso.t_update_snapshot SET label = 's2' WHERE id = 1;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with delete files added after scan snapshot: 1 conflicting delete files
+step obs_upd_snap: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t_update_snapshot;
+rows    
+--------
+100:keep
+(1 row)
+
+
+starting permutation: s1_setup_del_snap s1_begin s1_insert_del_snap s2_begin s2_delete_del_snap s1_commit s2_commit obs_del_snap
+step s1_setup_del_snap: 
+  CREATE TABLE dml_concurrent_iso.t_delete_snapshot (
+    id integer,
+    label text
+  ) USING iceberg WITH (
+    autovacuum_enabled = off,
+    "write.delete.isolation-level" = 'snapshot'
+  );
+  INSERT INTO dml_concurrent_iso.t_delete_snapshot VALUES (1, 'base');
+
+step s1_begin: BEGIN;
+step s1_insert_del_snap: INSERT INTO dml_concurrent_iso.t_delete_snapshot VALUES (1, 'inserted');
+step s2_begin: BEGIN;
+step s2_delete_del_snap: DELETE FROM dml_concurrent_iso.t_delete_snapshot WHERE id = 1;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_del_snap: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.t_delete_snapshot;
+rows      
+----------
+1:inserted
+(1 row)
+
+
+starting permutation: s1_setup_merge s1_begin s1_merge s2_begin s2_merge s1_commit s2_commit obs_merge
+step s1_setup_merge: 
+  CREATE TABLE dml_concurrent_iso.merge_t (
+    id integer,
+    label text
+  ) USING iceberg WITH (autovacuum_enabled = off);
+
+step s1_begin: BEGIN;
+step s1_merge: 
+  MERGE INTO dml_concurrent_iso.merge_t AS target
+  USING (VALUES (200, 's1')) AS source(id, label)
+  ON target.id = source.id
+  WHEN NOT MATCHED THEN
+    INSERT (id, label) VALUES (source.id, source.label);
+
+step s2_begin: BEGIN;
+step s2_merge: 
+  MERGE INTO dml_concurrent_iso.merge_t AS target
+  USING (VALUES (200, 's2')) AS source(id, label)
+  ON target.id = source.id
+  WHEN NOT MATCHED THEN
+    INSERT (id, label) VALUES (source.id, source.label);
+
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_merge: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.merge_t;
+rows  
+------
+200:s1
+(1 row)
+
+
+starting permutation: s1_setup_merge_snap s1_begin s1_merge_snapshot s2_begin s2_merge_snapshot s1_commit s2_commit obs_merge_snapshot
+step s1_setup_merge_snap: 
+  CREATE TABLE dml_concurrent_iso.merge_snapshot_t (
+    id integer,
+    label text
+  ) USING iceberg WITH (
+    autovacuum_enabled = off,
+    "write.merge.isolation-level" = 'snapshot'
+  );
+
+step s1_begin: BEGIN;
+step s1_merge_snapshot: 
+  MERGE INTO dml_concurrent_iso.merge_snapshot_t AS target
+  USING (VALUES (300, 's1')) AS source(id, label)
+  ON target.id = source.id
+  WHEN NOT MATCHED THEN
+    INSERT (id, label) VALUES (source.id, source.label);
+
+step s2_begin: BEGIN;
+step s2_merge_snapshot: 
+  MERGE INTO dml_concurrent_iso.merge_snapshot_t AS target
+  USING (VALUES (300, 's2')) AS source(id, label)
+  ON target.id = source.id
+  WHEN NOT MATCHED THEN
+    INSERT (id, label) VALUES (source.id, source.label);
+
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_merge_snapshot: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.merge_snapshot_t;
+rows         
+-------------
+300:s1,300:s2
+(1 row)
+
+
+starting permutation: s1_setup_merge_snap s1_begin_serializable s1_merge_snapshot s2_begin_serializable s2_merge_snapshot s1_commit s2_commit obs_merge_snapshot
+step s1_setup_merge_snap: 
+  CREATE TABLE dml_concurrent_iso.merge_snapshot_t (
+    id integer,
+    label text
+  ) USING iceberg WITH (
+    autovacuum_enabled = off,
+    "write.merge.isolation-level" = 'snapshot'
+  );
+
+step s1_begin_serializable: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step s1_merge_snapshot: 
+  MERGE INTO dml_concurrent_iso.merge_snapshot_t AS target
+  USING (VALUES (300, 's1')) AS source(id, label)
+  ON target.id = source.id
+  WHEN NOT MATCHED THEN
+    INSERT (id, label) VALUES (source.id, source.label);
+
+step s2_begin_serializable: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step s2_merge_snapshot: 
+  MERGE INTO dml_concurrent_iso.merge_snapshot_t AS target
+  USING (VALUES (300, 's2')) AS source(id, label)
+  ON target.id = source.id
+  WHEN NOT MATCHED THEN
+    INSERT (id, label) VALUES (source.id, source.label);
+
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_merge_snapshot: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_concurrent_iso.merge_snapshot_t;
+rows  
+------
+300:s1
+(1 row)
+

@@ -1,23 +1,54 @@
 Parsed test spec with 3 sessions
 
-starting permutation: s1_begin s1_add_local s1_insert_local s2_swap_metadata s1_commit s3_columns s3_rows
+starting permutation: s1_begin s1_add_col s1_insert s2_select_id s1_commit obs_cols obs_rows_evolved
 step s1_begin: BEGIN;
-step s1_add_local: ALTER TABLE schema_evolution_iso.concurrent_t ADD COLUMN local_col int;
-step s1_insert_local: INSERT INTO schema_evolution_iso.concurrent_t (id, local_col) VALUES (1, 10);
-step s2_swap_metadata: 
-  UPDATE iceberg.iceberg_metadata AS target
-  SET metadata_location = external.metadata_location,
-      previous_metadata_location = target.metadata_location
-  FROM schema_evolution_iso.external_commits AS external
-  WHERE target.relid = 'schema_evolution_iso.concurrent_t'::regclass
-    AND external.relid = target.relid;
-
+step s1_add_col: ALTER TABLE schema_evolution_iso.t ADD COLUMN extra integer;
+step s1_insert: INSERT INTO schema_evolution_iso.t (id, extra) VALUES (2, 20);
+step s2_select_id: SELECT id FROM schema_evolution_iso.t ORDER BY id; <waiting ...>
 step s1_commit: COMMIT;
-ERROR:  Iceberg schema evolution conflicts with the current table schema
-step s3_columns: 
+step s2_select_id: <... completed>
+id
+--
+ 1
+ 2
+(2 rows)
+
+step obs_cols: 
   SELECT string_agg(attname, ',' ORDER BY attnum) AS cols
   FROM pg_attribute
-  WHERE attrelid = 'schema_evolution_iso.concurrent_t'::regclass
+  WHERE attrelid = 'schema_evolution_iso.t'::regclass
+    AND attnum > 0
+    AND NOT attisdropped;
+
+cols    
+--------
+id,extra
+(1 row)
+
+step obs_rows_evolved: SELECT id, extra FROM schema_evolution_iso.t ORDER BY id;
+id|extra
+--+-----
+ 1|     
+ 2|   20
+(2 rows)
+
+
+starting permutation: s1_begin s1_add_col s1_insert s2_select_id s1_rollback obs_cols obs_rows_base
+step s1_begin: BEGIN;
+step s1_add_col: ALTER TABLE schema_evolution_iso.t ADD COLUMN extra integer;
+step s1_insert: INSERT INTO schema_evolution_iso.t (id, extra) VALUES (2, 20);
+step s2_select_id: SELECT id FROM schema_evolution_iso.t ORDER BY id; <waiting ...>
+step s1_rollback: ROLLBACK;
+step s2_select_id: <... completed>
+id
+--
+ 1
+(1 row)
+
+step obs_cols: 
+  SELECT string_agg(attname, ',' ORDER BY attnum) AS cols
+  FROM pg_attribute
+  WHERE attrelid = 'schema_evolution_iso.t'::regclass
     AND attnum > 0
     AND NOT attisdropped;
 
@@ -26,43 +57,71 @@ cols
 id  
 (1 row)
 
-step s3_rows: SELECT count(*) AS rows FROM schema_evolution_iso.concurrent_t;
-rows
-----
-   0
+step obs_rows_base: SELECT id FROM schema_evolution_iso.t ORDER BY id;
+id
+--
+ 1
 (1 row)
 
 
-starting permutation: s1_begin_rebase s1_add_rebase s2_swap_data_metadata s1_commit_rebase s3_rebase_columns s3_rebase_rows
-step s1_begin_rebase: BEGIN;
-step s1_add_rebase: ALTER TABLE schema_evolution_iso.data_rebase_t ADD COLUMN added_col int;
-step s2_swap_data_metadata: 
-  UPDATE iceberg.iceberg_metadata AS target
-  SET metadata_location = external.metadata_location,
-      previous_metadata_location = target.metadata_location
-  FROM schema_evolution_iso.external_commits AS external
-  WHERE target.relid = 'schema_evolution_iso.data_rebase_t'::regclass
-    AND external.relid = target.relid;
+starting permutation: s1_begin s1_add_col s1_insert s2_begin s2_touch_meta s1_commit s2_commit obs_cols obs_rows_evolved
+step s1_begin: BEGIN;
+step s1_add_col: ALTER TABLE schema_evolution_iso.t ADD COLUMN extra integer;
+step s1_insert: INSERT INTO schema_evolution_iso.t (id, extra) VALUES (2, 20);
+step s2_begin: BEGIN;
+step s2_touch_meta: 
+  UPDATE iceberg.iceberg_metadata
+  SET maintenance_due_at = 'infinity'
+  WHERE relid = 'schema_evolution_iso.t'::regclass;
 
-step s1_commit_rebase: COMMIT;
-step s3_rebase_columns: 
+step s1_commit: COMMIT; <waiting ...>
+step s2_commit: COMMIT;
+s1: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s1_commit: <... completed>
+step obs_cols: 
   SELECT string_agg(attname, ',' ORDER BY attnum) AS cols
   FROM pg_attribute
-  WHERE attrelid = 'schema_evolution_iso.data_rebase_t'::regclass
+  WHERE attrelid = 'schema_evolution_iso.t'::regclass
     AND attnum > 0
     AND NOT attisdropped;
 
-cols        
-------------
-id,added_col
+cols    
+--------
+id,extra
 (1 row)
 
-step s3_rebase_rows: 
-  SELECT count(*) AS rows, count(added_col) AS added_values
-  FROM schema_evolution_iso.data_rebase_t;
+step obs_rows_evolved: SELECT id, extra FROM schema_evolution_iso.t ORDER BY id;
+id|extra
+--+-----
+ 1|     
+ 2|   20
+(2 rows)
 
-rows|added_values
-----+------------
-   1|           0
+
+starting permutation: s1_setup_empty s1_begin s1_insert_empty s1_add_col_empty s1_delete_empty s2_begin s2_touch_empty_meta s1_commit s2_commit obs_empty_rows
+step s1_setup_empty: 
+  CREATE TABLE schema_evolution_iso.empty_t (id integer)
+    USING iceberg WITH (autovacuum_enabled = off);
+
+step s1_begin: BEGIN;
+step s1_insert_empty: INSERT INTO schema_evolution_iso.empty_t VALUES (1), (2);
+step s1_add_col_empty: ALTER TABLE schema_evolution_iso.empty_t ADD COLUMN extra integer;
+step s1_delete_empty: DELETE FROM schema_evolution_iso.empty_t WHERE id = 1;
+step s2_begin: BEGIN;
+step s2_touch_empty_meta: 
+  UPDATE iceberg.iceberg_metadata
+  SET maintenance_due_at = 'infinity'
+  WHERE relid = 'schema_evolution_iso.empty_t'::regclass;
+
+step s1_commit: COMMIT; <waiting ...>
+step s2_commit: COMMIT;
+s1: NOTICE:  Concurrent Iceberg update detected, rebasing...
+DETAIL:  lagodb
+step s1_commit: <... completed>
+step obs_empty_rows: SELECT id, extra FROM schema_evolution_iso.empty_t ORDER BY id;
+id|extra
+--+-----
+ 2|     
 (1 row)
 

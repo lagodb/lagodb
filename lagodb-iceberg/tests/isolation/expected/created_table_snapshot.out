@@ -1,0 +1,167 @@
+Parsed test spec with 2 sessions
+
+starting permutation: r_am r_begin r_snapshot w_create r_read r_own_write r_read r_rollback r_read
+step r_am: SET lagodb.customscan_mode = 'off'; SET lagodb.query_offload_mode = 'off';
+step r_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step r_snapshot: SELECT id FROM created_table_snapshot_iso.anchor;
+id
+--
+ 1
+(1 row)
+
+step w_create: 
+  CREATE TABLE created_table_snapshot_iso.t (id integer)
+    USING iceberg WITH (autovacuum_enabled = off);
+  INSERT INTO created_table_snapshot_iso.t VALUES (1);
+
+step r_read: SELECT id FROM created_table_snapshot_iso.t WHERE id >= 1 ORDER BY id;
+id
+--
+(0 rows)
+
+step r_own_write: INSERT INTO created_table_snapshot_iso.t VALUES (2);
+step r_read: SELECT id FROM created_table_snapshot_iso.t WHERE id >= 1 ORDER BY id;
+id
+--
+ 2
+(1 row)
+
+step r_rollback: ROLLBACK;
+step r_read: SELECT id FROM created_table_snapshot_iso.t WHERE id >= 1 ORDER BY id;
+id
+--
+ 1
+(1 row)
+
+
+starting permutation: r_custom r_begin r_snapshot w_create r_read r_own_write r_read r_rollback r_read
+step r_custom: SET lagodb.customscan_mode = 'force'; SET lagodb.query_offload_mode = 'off';
+step r_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step r_snapshot: SELECT id FROM created_table_snapshot_iso.anchor;
+id
+--
+ 1
+(1 row)
+
+step w_create: 
+  CREATE TABLE created_table_snapshot_iso.t (id integer)
+    USING iceberg WITH (autovacuum_enabled = off);
+  INSERT INTO created_table_snapshot_iso.t VALUES (1);
+
+step r_read: SELECT id FROM created_table_snapshot_iso.t WHERE id >= 1 ORDER BY id;
+id
+--
+(0 rows)
+
+step r_own_write: INSERT INTO created_table_snapshot_iso.t VALUES (2);
+step r_read: SELECT id FROM created_table_snapshot_iso.t WHERE id >= 1 ORDER BY id;
+id
+--
+ 2
+(1 row)
+
+step r_rollback: ROLLBACK;
+step r_read: SELECT id FROM created_table_snapshot_iso.t WHERE id >= 1 ORDER BY id;
+id
+--
+ 1
+(1 row)
+
+
+starting permutation: r_offload r_begin r_snapshot w_create r_read_offload r_explain_offload r_own_write r_read_offload r_rollback r_read_offload
+step r_offload: SET lagodb.customscan_mode = 'off'; SET lagodb.query_offload_mode = 'force';
+step r_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step r_snapshot: SELECT id FROM created_table_snapshot_iso.anchor;
+id
+--
+ 1
+(1 row)
+
+step w_create: 
+  CREATE TABLE created_table_snapshot_iso.t (id integer)
+    USING iceberg WITH (autovacuum_enabled = off);
+  INSERT INTO created_table_snapshot_iso.t VALUES (1);
+
+step r_read_offload: 
+  SELECT id, count(*) AS rows
+  FROM created_table_snapshot_iso.t
+  WHERE id >= 1
+  GROUP BY id
+  ORDER BY id;
+
+id|rows
+--+----
+(0 rows)
+
+step r_explain_offload: 
+  EXPLAIN (COSTS OFF)
+  SELECT id, count(*) AS rows
+  FROM created_table_snapshot_iso.t
+  WHERE id >= 1
+  GROUP BY id
+  ORDER BY id;
+
+QUERY PLAN                                  
+--------------------------------------------
+Custom Scan (LagoDB Query Offload)          
+  Engine: DataFusion                        
+  ->  Sort                                  
+        Sort Key: id ASC NULLS LAST         
+        ->  Aggregate                       
+              Group Key: id                 
+              Aggregates: COUNT(*)          
+              ->  Table Scan on t           
+                    Access Method: iceberg  
+                    Filter: (id >= 1)       
+                    Pushed Filter: (id >= 1)
+(11 rows)
+
+step r_own_write: INSERT INTO created_table_snapshot_iso.t VALUES (2);
+step r_read_offload: 
+  SELECT id, count(*) AS rows
+  FROM created_table_snapshot_iso.t
+  WHERE id >= 1
+  GROUP BY id
+  ORDER BY id;
+
+id|rows
+--+----
+ 2|   1
+(1 row)
+
+step r_rollback: ROLLBACK;
+step r_read_offload: 
+  SELECT id, count(*) AS rows
+  FROM created_table_snapshot_iso.t
+  WHERE id >= 1
+  GROUP BY id
+  ORDER BY id;
+
+id|rows
+--+----
+ 1|   1
+(1 row)
+
+
+starting permutation: r_offload w_lock_anchor r_stable_read w_create w_publish r_fresh_count
+step r_offload: SET lagodb.customscan_mode = 'off'; SET lagodb.query_offload_mode = 'force';
+step w_lock_anchor: BEGIN; LOCK TABLE created_table_snapshot_iso.anchor IN ACCESS EXCLUSIVE MODE;
+step r_stable_read: SELECT created_table_snapshot_iso.count_created_table() AS rows; <waiting ...>
+step w_create: 
+  CREATE TABLE created_table_snapshot_iso.t (id integer)
+    USING iceberg WITH (autovacuum_enabled = off);
+  INSERT INTO created_table_snapshot_iso.t VALUES (1);
+
+step w_publish: COMMIT;
+step r_stable_read: <... completed>
+rows
+----
+   0
+(1 row)
+
+step r_fresh_count: SELECT count(*) AS rows FROM created_table_snapshot_iso.t;
+rows
+----
+   1
+(1 row)
+

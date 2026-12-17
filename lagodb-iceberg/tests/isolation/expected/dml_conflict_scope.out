@@ -1,0 +1,300 @@
+Parsed test spec with 4 sessions
+
+starting permutation: s2_begin s2_delete s1_begin s1_insert s1_commit s2_commit obs_rows
+step s2_begin: BEGIN;
+step s2_delete: DELETE FROM dml_scope_iso.t WHERE id = 1;
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows              
+------------------
+100:source,200:new
+(1 row)
+
+
+starting permutation: s2_begin s2_update s1_begin s1_update s1_commit s2_commit obs_rows
+step s2_begin: BEGIN;
+step s2_update: UPDATE dml_scope_iso.t SET label = 's2' WHERE id = 1;
+step s1_begin: BEGIN;
+step s1_update: UPDATE dml_scope_iso.t SET label = 's1' WHERE id = 100;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows       
+-----------
+1:s2,100:s1
+(1 row)
+
+
+starting permutation: s2_begin s2_delete s1_begin s1_insert_overlap s1_commit s2_commit obs_rows
+step s2_begin: BEGIN;
+step s2_delete: DELETE FROM dml_scope_iso.t WHERE id = 1;
+step s1_begin: BEGIN;
+step s1_insert_overlap: INSERT INTO dml_scope_iso.t VALUES (1, 'inserted');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                        
+----------------------------
+1:base,1:inserted,100:source
+(1 row)
+
+
+starting permutation: s2_begin s2_del_abs s1_begin s1_insert s1_commit s2_commit obs_rows
+step s2_begin: BEGIN;
+step s2_del_abs: DELETE FROM dml_scope_iso.t WHERE abs(id) = 1;
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                     
+-------------------------
+1:base,100:source,200:new
+(1 row)
+
+
+starting permutation: s2_begin s2_del_mixed_and s1_begin s1_insert s1_commit s2_commit obs_rows
+step s2_begin: BEGIN;
+step s2_del_mixed_and: DELETE FROM dml_scope_iso.t WHERE id = 1 AND abs(id) = 1;
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows              
+------------------
+100:source,200:new
+(1 row)
+
+
+starting permutation: s2_begin s2_del_or s1_begin s1_insert s1_commit s2_commit obs_rows
+step s2_begin: BEGIN;
+step s2_del_or: DELETE FROM dml_scope_iso.t WHERE id = 1 OR abs(id) = 1;
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                     
+-------------------------
+1:base,100:source,200:new
+(1 row)
+
+
+starting permutation: s2p_prepare s2p_begin s2p_delete s1_begin s1_insert s1_commit s2p_commit obs_rows
+step s2p_prepare: PREPARE delete_param(integer) AS DELETE FROM dml_scope_iso.t WHERE id = $1;
+step s2p_begin: BEGIN;
+step s2p_delete: EXECUTE delete_param(1);
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2p_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                     
+-------------------------
+1:base,100:source,200:new
+(1 row)
+
+
+starting permutation: s2_begin s2_update_self s1_begin s1_insert_source s1_commit s2_commit obs_rows
+step s2_begin: BEGIN;
+step s2_update_self: 
+  UPDATE dml_scope_iso.t AS target
+  SET label = 's2'
+  FROM dml_scope_iso.t AS source
+  WHERE target.id = 1 AND source.id = 100;
+
+step s1_begin: BEGIN;
+step s1_insert_source: INSERT INTO dml_scope_iso.t VALUES (100, 'new_source');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                          
+------------------------------
+1:s2,100:new_source,100:source
+(1 row)
+
+
+starting permutation: s2_begin s2_update_self s1_begin s1_insert_overlap s1_commit s2_commit obs_rows
+step s2_begin: BEGIN;
+step s2_update_self: 
+  UPDATE dml_scope_iso.t AS target
+  SET label = 's2'
+  FROM dml_scope_iso.t AS source
+  WHERE target.id = 1 AND source.id = 100;
+
+step s1_begin: BEGIN;
+step s1_insert_overlap: INSERT INTO dml_scope_iso.t VALUES (1, 'inserted');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                        
+----------------------------
+1:base,1:inserted,100:source
+(1 row)
+
+
+starting permutation: s1_setup_merge s1_begin s1_merge_dynamic s2_begin s2_merge_dynamic s1_commit s2_commit obs_merge
+step s1_setup_merge: 
+  CREATE TABLE dml_scope_iso.merge_t (
+    id integer,
+    label text
+  ) USING iceberg WITH (autovacuum_enabled = off);
+  CREATE TABLE dml_scope_iso.merge_source_1 (id integer, label text);
+  CREATE TABLE dml_scope_iso.merge_source_2 (id integer, label text);
+  INSERT INTO dml_scope_iso.merge_source_1 VALUES (200, 's1');
+  INSERT INTO dml_scope_iso.merge_source_2 VALUES (201, 's2');
+
+step s1_begin: BEGIN;
+step s1_merge_dynamic: 
+  MERGE INTO dml_scope_iso.merge_t AS target
+  USING dml_scope_iso.merge_source_1 AS source
+  ON target.id = source.id
+  WHEN NOT MATCHED THEN
+    INSERT (id, label) VALUES (source.id, source.label);
+
+step s2_begin: BEGIN;
+step s2_merge_dynamic: 
+  MERGE INTO dml_scope_iso.merge_t AS target
+  USING dml_scope_iso.merge_source_2 AS source
+  ON target.id = source.id
+  WHEN NOT MATCHED THEN
+    INSERT (id, label) VALUES (source.id, source.label);
+
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_merge: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.merge_t;
+rows  
+------
+200:s1
+(1 row)
+
+
+starting permutation: s2_seqscan s2_begin s2_delete s1_begin s1_insert s1_commit s2_commit obs_rows
+step s2_seqscan: SET lagodb.customscan_mode = 'off';
+step s2_begin: BEGIN;
+step s2_delete: DELETE FROM dml_scope_iso.t WHERE id = 1;
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows              
+------------------
+100:source,200:new
+(1 row)
+
+
+starting permutation: s2_seqscan s2_begin s2_delete s1_begin s1_insert_overlap s1_commit s2_commit obs_rows
+step s2_seqscan: SET lagodb.customscan_mode = 'off';
+step s2_begin: BEGIN;
+step s2_delete: DELETE FROM dml_scope_iso.t WHERE id = 1;
+step s1_begin: BEGIN;
+step s1_insert_overlap: INSERT INTO dml_scope_iso.t VALUES (1, 'inserted');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                        
+----------------------------
+1:base,1:inserted,100:source
+(1 row)
+
+
+starting permutation: s2_seqscan s2_begin s2_del_mixed_and s1_begin s1_insert s1_commit s2_commit obs_rows
+step s2_seqscan: SET lagodb.customscan_mode = 'off';
+step s2_begin: BEGIN;
+step s2_del_mixed_and: DELETE FROM dml_scope_iso.t WHERE id = 1 AND abs(id) = 1;
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows              
+------------------
+100:source,200:new
+(1 row)
+
+
+starting permutation: s2_seqscan s2_begin s2_del_or s1_begin s1_insert s1_commit s2_commit obs_rows
+step s2_seqscan: SET lagodb.customscan_mode = 'off';
+step s2_begin: BEGIN;
+step s2_del_or: DELETE FROM dml_scope_iso.t WHERE id = 1 OR abs(id) = 1;
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                     
+-------------------------
+1:base,100:source,200:new
+(1 row)
+
+
+starting permutation: s2p_seqscan s2p_prepare s2p_begin s2p_delete s1_begin s1_insert s1_commit s2p_commit obs_rows
+step s2p_seqscan: SET lagodb.customscan_mode = 'off';
+step s2p_prepare: PREPARE delete_param(integer) AS DELETE FROM dml_scope_iso.t WHERE id = $1;
+step s2p_begin: BEGIN;
+step s2p_delete: EXECUTE delete_param(1);
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO dml_scope_iso.t VALUES (200, 'new');
+step s1_commit: COMMIT;
+step s2p_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                     
+-------------------------
+1:base,100:source,200:new
+(1 row)
+
+
+starting permutation: s2_seqscan s2_begin s2_update_self s1_begin s1_insert_source s1_commit s2_commit obs_rows
+step s2_seqscan: SET lagodb.customscan_mode = 'off';
+step s2_begin: BEGIN;
+step s2_update_self: 
+  UPDATE dml_scope_iso.t AS target
+  SET label = 's2'
+  FROM dml_scope_iso.t AS source
+  WHERE target.id = 1 AND source.id = 100;
+
+step s1_begin: BEGIN;
+step s1_insert_source: INSERT INTO dml_scope_iso.t VALUES (100, 'new_source');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                          
+------------------------------
+1:s2,100:new_source,100:source
+(1 row)
+
+
+starting permutation: s2_seqscan s2_begin s2_update_self s1_begin s1_insert_overlap s1_commit s2_commit obs_rows
+step s2_seqscan: SET lagodb.customscan_mode = 'off';
+step s2_begin: BEGIN;
+step s2_update_self: 
+  UPDATE dml_scope_iso.t AS target
+  SET label = 's2'
+  FROM dml_scope_iso.t AS source
+  WHERE target.id = 1 AND source.id = 100;
+
+step s1_begin: BEGIN;
+step s1_insert_overlap: INSERT INTO dml_scope_iso.t VALUES (1, 'inserted');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  row delta conflicts with data files added after scan snapshot: 1 conflicting data files
+step obs_rows: SELECT string_agg(id || ':' || label, ',' ORDER BY id, label) AS rows FROM dml_scope_iso.t;
+rows                        
+----------------------------
+1:base,1:inserted,100:source
+(1 row)
+

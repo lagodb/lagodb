@@ -1,0 +1,182 @@
+Parsed test spec with 2 sessions
+
+starting permutation: r_am r_begin r_snapshot w_evolve r_read_all r_read_filtered r_commit r_read_all
+step r_am: SET lagodb.customscan_mode = 'off'; SET lagodb.query_offload_mode = 'off';
+step r_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step r_snapshot: SELECT id FROM schema_snapshot_iso.anchor;
+id
+--
+ 1
+(1 row)
+
+step w_evolve: 
+  BEGIN;
+  ALTER TABLE schema_snapshot_iso.t RENAME COLUMN id TO renamed;
+  ALTER TABLE schema_snapshot_iso.t
+    ADD COLUMN extra integer,
+    DROP COLUMN dropped;
+  INSERT INTO schema_snapshot_iso.t (renamed, extra) VALUES (2, 20);
+  COMMIT;
+
+step r_read_all: SELECT renamed, extra FROM schema_snapshot_iso.t ORDER BY renamed;
+renamed|extra
+-------+-----
+      1|     
+(1 row)
+
+step r_read_filtered: 
+  SELECT renamed, extra
+  FROM schema_snapshot_iso.t
+  WHERE renamed >= 1 AND extra IS NULL
+  ORDER BY renamed;
+
+renamed|extra
+-------+-----
+      1|     
+(1 row)
+
+step r_commit: COMMIT;
+step r_read_all: SELECT renamed, extra FROM schema_snapshot_iso.t ORDER BY renamed;
+renamed|extra
+-------+-----
+      1|     
+      2|   20
+(2 rows)
+
+
+starting permutation: r_custom r_begin r_snapshot w_evolve r_read_all r_read_filtered r_explain_filtered r_commit r_read_all
+step r_custom: SET lagodb.customscan_mode = 'force'; SET lagodb.query_offload_mode = 'off';
+step r_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step r_snapshot: SELECT id FROM schema_snapshot_iso.anchor;
+id
+--
+ 1
+(1 row)
+
+step w_evolve: 
+  BEGIN;
+  ALTER TABLE schema_snapshot_iso.t RENAME COLUMN id TO renamed;
+  ALTER TABLE schema_snapshot_iso.t
+    ADD COLUMN extra integer,
+    DROP COLUMN dropped;
+  INSERT INTO schema_snapshot_iso.t (renamed, extra) VALUES (2, 20);
+  COMMIT;
+
+step r_read_all: SELECT renamed, extra FROM schema_snapshot_iso.t ORDER BY renamed;
+renamed|extra
+-------+-----
+      1|     
+(1 row)
+
+step r_read_filtered: 
+  SELECT renamed, extra
+  FROM schema_snapshot_iso.t
+  WHERE renamed >= 1 AND extra IS NULL
+  ORDER BY renamed;
+
+renamed|extra
+-------+-----
+      1|     
+(1 row)
+
+step r_explain_filtered: 
+  EXPLAIN (COSTS OFF)
+  SELECT renamed, extra
+  FROM schema_snapshot_iso.t
+  WHERE renamed >= 1 AND extra IS NULL
+  ORDER BY renamed;
+
+QUERY PLAN                                               
+---------------------------------------------------------
+Sort                                                     
+  Sort Key: renamed                                      
+  ->  Custom Scan (lagodb-iceberg) on t                  
+        Pushed Filter: (extra IS NULL) AND (renamed >= 1)
+(4 rows)
+
+step r_commit: COMMIT;
+step r_read_all: SELECT renamed, extra FROM schema_snapshot_iso.t ORDER BY renamed;
+renamed|extra
+-------+-----
+      1|     
+      2|   20
+(2 rows)
+
+
+starting permutation: r_offload r_begin r_snapshot w_evolve r_read_all_offload r_read_filtered_offload r_explain_filtered_offload r_commit r_read_all_offload
+step r_offload: SET lagodb.customscan_mode = 'off'; SET lagodb.query_offload_mode = 'force';
+step r_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step r_snapshot: SELECT id FROM schema_snapshot_iso.anchor;
+id
+--
+ 1
+(1 row)
+
+step w_evolve: 
+  BEGIN;
+  ALTER TABLE schema_snapshot_iso.t RENAME COLUMN id TO renamed;
+  ALTER TABLE schema_snapshot_iso.t
+    ADD COLUMN extra integer,
+    DROP COLUMN dropped;
+  INSERT INTO schema_snapshot_iso.t (renamed, extra) VALUES (2, 20);
+  COMMIT;
+
+step r_read_all_offload: 
+  SELECT renamed, extra, count(*) AS rows
+  FROM schema_snapshot_iso.t
+  GROUP BY renamed, extra
+  ORDER BY renamed;
+
+renamed|extra|rows
+-------+-----+----
+      1|     |   1
+(1 row)
+
+step r_read_filtered_offload: 
+  SELECT renamed, extra, count(*) AS rows
+  FROM schema_snapshot_iso.t
+  WHERE renamed >= 1 AND extra IS NULL
+  GROUP BY renamed, extra
+  ORDER BY renamed;
+
+renamed|extra|rows
+-------+-----+----
+      1|     |   1
+(1 row)
+
+step r_explain_filtered_offload: 
+  EXPLAIN (COSTS OFF)
+  SELECT renamed, extra, count(*) AS rows
+  FROM schema_snapshot_iso.t
+  WHERE renamed >= 1 AND extra IS NULL
+  GROUP BY renamed, extra
+  ORDER BY renamed;
+
+QUERY PLAN                                                             
+-----------------------------------------------------------------------
+Custom Scan (LagoDB Query Offload)                                     
+  Engine: DataFusion                                                   
+  ->  Sort                                                             
+        Sort Key: renamed ASC NULLS LAST                               
+        ->  Aggregate                                                  
+              Group Key: renamed, extra                                
+              Aggregates: COUNT(*)                                     
+              ->  Table Scan on t                                      
+                    Access Method: iceberg                             
+                    Filter: (renamed >= 1) AND (extra IS NULL)         
+                    Pushed Filter: ((renamed >= 1) AND (extra IS NULL))
+(11 rows)
+
+step r_commit: COMMIT;
+step r_read_all_offload: 
+  SELECT renamed, extra, count(*) AS rows
+  FROM schema_snapshot_iso.t
+  GROUP BY renamed, extra
+  ORDER BY renamed;
+
+renamed|extra|rows
+-------+-----+----
+      1|     |   1
+      2|   20|   1
+(2 rows)
+

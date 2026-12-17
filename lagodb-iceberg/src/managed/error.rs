@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 
+use iceberg_lite::{Error as IcebergLiteError, ErrorKind};
 use lagodb_core::diag::{PgError, PgReportError, SqlStateError};
 use lagodb_core::extension_worker::WorkerNotificationError;
 use lagodb_core::object_cleanup::ObjectCleanupError;
@@ -38,7 +39,7 @@ pub(crate) enum ManagedTableError {
     Vacuum(#[from] IcebergVacuumError),
 
     #[error(
-        "failed to commit metadata for relid {relid} after {max_retries} retries due to concurrent updates"
+        "failed to commit Iceberg metadata after {max_retries} retries due to concurrent updates"
     )]
     MetadataCommitConflict {
         relid: pg_sys::Oid,
@@ -87,6 +88,16 @@ pub(crate) enum ManagedTableError {
 
 pub(crate) type ManagedResult<T> = Result<T, ManagedTableError>;
 
+impl ManagedTableError {
+    pub(super) fn from_vacuum_commit_error(error: IcebergLiteError) -> Self {
+        if error.kind() == ErrorKind::DataConflict {
+            IcebergVacuumError::RewriteConflict { source: error }.into()
+        } else {
+            error.into()
+        }
+    }
+}
+
 impl SqlStateError for ManagedTableError {
     fn sql_error_code(&self) -> PgSqlErrorCode {
         match self {
@@ -134,6 +145,16 @@ impl SqlStateError for ManagedTableError {
             Self::TableOptionError(error) => Some(error),
             Self::ObjectCleanupError(error) => Some(error),
             _ => None,
+        }
+    }
+
+    fn append_pg_report_details(&self, details: &mut Vec<String>) {
+        if let Some(source) = self.pg_report_transparent_source() {
+            source.append_pg_report_details(details);
+        } else if let Self::MetadataCommitConflict { relid, .. } = self {
+            details.push(format!("relid: {relid}"));
+        } else {
+            self.append_untyped_pg_report_details(details);
         }
     }
 

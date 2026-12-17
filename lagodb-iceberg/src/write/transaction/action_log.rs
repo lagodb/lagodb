@@ -142,9 +142,18 @@ impl<E, G> TableCommitPlan<'_, E, G> {
                 } => {
                     let delta = epoch.delta()?;
                     let validations = epoch.validations();
+                    // Every staged file in LagoDB is newly written under a fresh
+                    // UUIDv7 name by controlled writers (per-delta duplicates are
+                    // rejected by SnapshotDelta, cross-epoch uniqueness comes from
+                    // fresh UUIDv7 paths, managed retries only replay after CAS
+                    // rejection, and foreign publications never replay), so
+                    // scanning all committed manifests for duplicate paths is
+                    // redundant. Any future path that registers pre-existing
+                    // external files must keep duplicate checks enabled.
                     transaction = if validations.is_empty() {
-                        let mut action =
-                            transaction.snapshot_delta(Arc::clone(delta));
+                        let mut action = transaction
+                            .snapshot_delta(Arc::clone(delta))
+                            .with_check_duplicate(false);
                         if *truncate_base {
                             action = action.truncate_base();
                         }
@@ -152,6 +161,7 @@ impl<E, G> TableCommitPlan<'_, E, G> {
                     } else {
                         let mut action = transaction
                             .row_delta(Arc::clone(delta))
+                            .with_check_duplicate(false)
                             .add_validations(validations);
                         if *truncate_base {
                             action = action.truncate_base();

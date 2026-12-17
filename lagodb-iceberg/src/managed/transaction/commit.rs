@@ -81,7 +81,11 @@ impl<'a> TableCommitCoordinator<'a> {
             if let Some(published) = self.attempt(retry_count)? {
                 return self.complete(published);
             }
-            diag::report_notice("Concurrent Iceberg update detected, rebasing...");
+            if retry_count < max_retry_count {
+                diag::report_notice(
+                    "Concurrent Iceberg update detected, rebasing...",
+                );
+            }
         }
         Err(ManagedTableError::MetadataCommitConflict {
             relid: self.relid,
@@ -129,7 +133,14 @@ impl<'a> TableCommitCoordinator<'a> {
         let updated_table = self
             .plan
             .apply_to_transaction(tx, base_table.metadata())?
-            .commit(&catalog)?;
+            .commit(&catalog)
+            .map_err(|error| {
+                if vacuum_attempt.is_some() {
+                    ManagedTableError::from_vacuum_commit_error(error)
+                } else {
+                    error.into()
+                }
+            })?;
         let new_location = updated_table.metadata_location().ok_or(
             IcebergError::InvariantViolated(
                 "materialized Iceberg table has no metadata location",
