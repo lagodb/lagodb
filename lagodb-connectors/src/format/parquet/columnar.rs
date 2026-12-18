@@ -150,7 +150,8 @@ impl ParquetBatchBinding for ParquetColumnarBinding {
 }
 
 /// Conversion of one file column to its canonical type.
-enum ColumnConversion {
+#[derive(Clone)]
+pub(super) enum ColumnConversion {
     Identity,
     /// A zone-aware microsecond timestamp under the canonical zone label;
     /// the stored UTC instants are unchanged.
@@ -171,7 +172,7 @@ enum ColumnConversion {
 }
 
 impl ColumnConversion {
-    fn bind(file: &DataType, canonical: &DataType) -> Option<Self> {
+    pub(super) fn bind(file: &DataType, canonical: &DataType) -> Option<Self> {
         if file == canonical {
             return Some(Self::Identity);
         }
@@ -217,7 +218,7 @@ impl ColumnConversion {
         })
     }
 
-    fn convert(&self, array: ArrayRef) -> Result<ArrayRef, ArrowError> {
+    pub(super) fn convert(&self, array: ArrayRef) -> Result<ArrayRef, ArrowError> {
         Ok(match self {
             Self::Identity => array,
             Self::Retimezone(timezone) => Arc::new(

@@ -1,6 +1,7 @@
 //! Parquet configuration, shared file codecs, and predicates.
 
 mod columnar;
+mod file_runner;
 mod filter;
 mod output_writer;
 mod read_binding;
@@ -19,9 +20,10 @@ use super::{
 };
 
 pub(crate) use columnar::{DeclaredColumn, ParquetColumnarBinding};
+pub(crate) use file_runner::ParquetScanFilterOptions;
 pub(crate) use filter::{
-    ParquetBoundPredicate, ParquetFilePredicate, ParquetFilterPlanner,
-    ParquetPlannedPredicate, ParquetRuntimePredicateTranslator,
+    ParquetBoundPredicate, ParquetFilterPlanner, ParquetPlannedPredicate,
+    ParquetRuntimePredicateTranslator,
 };
 pub(crate) use output_writer::ParquetOutputWriter;
 pub(crate) use read_binding::ParquetReadBinding;

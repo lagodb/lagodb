@@ -440,16 +440,20 @@ $$, analyze_plan => true, verbose_plan => true, mask_local_memory => true);
                                                Metric: planned_bytes: 931
                                                Metric: planned_files: 1
                                                Metric: planned_tasks: 1
+                                               Metric: row_filter_rows_evaluated: 0
+                                               Metric: row_filter_rows_pruned: 0
                                    ->  CooperativeExec
                                          Details: CooperativeExec
                                          ->  ExternalTableScanExec
                                                Details: ExternalTableScanExec: scan=0, runtime_filters=1
-                                               Metric: dynamic_filter_input_rows: 3
-                                               Metric: dynamic_filter_output_rows: 3
+                                               Metric: dynamic_filter_input_rows: 0
+                                               Metric: dynamic_filter_output_rows: 0
                                                Metric: planned_bytes: 1293
                                                Metric: planned_files: 1
                                                Metric: planned_tasks: 1
-(98 rows)
+                                               Metric: row_filter_rows_evaluated: 0
+                                               Metric: row_filter_rows_pruned: 0
+(102 rows)
 
 -- Like JIT timing, engine setup time appears only when EXPLAIN collects
 -- timing.

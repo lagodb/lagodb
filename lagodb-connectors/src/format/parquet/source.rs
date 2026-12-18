@@ -7,19 +7,17 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use lagodb_arrow::BoundBatch;
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{
-    ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
-};
-use parquet::file::metadata::ParquetMetaData;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::file::metadata::PageIndexPolicy;
 
 use crate::error::ConnectorError;
 use crate::format::FormatKind;
 use crate::storage::{InputFile, InputFiles, ReadProgress};
 
+use super::ParquetBoundPredicate;
+use super::file_runner::{ParquetFileRunner, ParquetScanFilterOptions};
 use super::read_binding::ParquetReadBinding;
 use super::reader::ParquetObjectReader;
-use super::{ParquetBoundPredicate, ParquetFilePredicate};
 
 const PARQUET_BATCH_SIZE: usize = 8_192;
 
@@ -98,8 +96,9 @@ struct SourceBinding<B> {
 pub(crate) struct ParquetBatchSource<S = InputFiles, B = ParquetReadBinding> {
     splits: S,
     binding: Option<SourceBinding<B>>,
-    reader: Option<ParquetRecordBatchReader>,
+    runner: Option<ParquetFileRunner>,
     filters: Box<[ParquetBoundPredicate]>,
+    filter_options: ParquetScanFilterOptions,
     batch_size: usize,
     completed_bytes: u64,
     progress: Option<ReadProgress>,
@@ -111,22 +110,30 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
         filters: Box<[ParquetBoundPredicate]>,
         bind: impl FnOnce(&Schema) -> Result<B, ConnectorError>,
     ) -> Result<Self, S::Error> {
-        Self::open_with_batch_size(splits, filters, PARQUET_BATCH_SIZE, bind)
+        Self::open_with_options(
+            splits,
+            filters,
+            PARQUET_BATCH_SIZE,
+            ParquetScanFilterOptions::default(),
+            bind,
+        )
     }
 
     /// Bind from the first split's schema. Every later split must have the
     /// same root fields; batches are not checked again.
-    pub(crate) fn open_with_batch_size(
+    pub(crate) fn open_with_options(
         splits: S,
         filters: Box<[ParquetBoundPredicate]>,
         batch_size: usize,
+        filter_options: ParquetScanFilterOptions,
         bind: impl FnOnce(&Schema) -> Result<B, ConnectorError>,
     ) -> Result<Self, S::Error> {
         let mut source = Self {
             splits,
             binding: None,
-            reader: None,
+            runner: None,
             filters,
+            filter_options,
             batch_size,
             completed_bytes: 0,
             progress: None,
@@ -134,23 +141,28 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
         let Some(first) = source.splits.next_split() else {
             return Ok(source);
         };
-        let (builder, range) = source.begin_split(first?)?;
-        let schema = Arc::clone(builder.schema());
+        let (object, metadata, range) = source.begin_split(first?)?;
+        let schema = Arc::clone(metadata.schema());
         let binding = bind(&schema)?;
-        source.reader = source.build_reader(builder, binding.roots(), range)?;
+        source.runner = ParquetFileRunner::try_new(
+            object,
+            metadata,
+            &source.filters,
+            binding.roots(),
+            range,
+            &source.filter_options,
+            source.batch_size,
+        )?;
         source.binding = Some(SourceBinding { schema, binding });
         Ok(source)
     }
 
-    /// Adopt the split's predicates and open its footer.
+    /// Adopt the split's predicates and open its footer once.
     fn begin_split(
         &mut self,
         split: ParquetSplit,
     ) -> Result<
-        (
-            ParquetRecordBatchReaderBuilder<ParquetObjectReader>,
-            Option<Range<u64>>,
-        ),
+        (ParquetObjectReader, ArrowReaderMetadata, Option<Range<u64>>),
         ConnectorError,
     > {
         let ParquetSplit {
@@ -163,98 +175,57 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
         }
         let (object, progress) = ParquetObjectReader::with_progress(file);
         self.progress = Some(progress);
-        Ok((ParquetRecordBatchReaderBuilder::try_new(object)?, range))
-    }
-
-    /// `None` when no row group of the split can match.
-    fn build_reader(
-        &self,
-        builder: ParquetRecordBatchReaderBuilder<ParquetObjectReader>,
-        roots: &[usize],
-        range: Option<Range<u64>>,
-    ) -> Result<Option<ParquetRecordBatchReader>, ConnectorError> {
-        let projection =
-            ProjectionMask::roots(builder.parquet_schema(), roots.iter().copied());
-        let mut builder = builder.with_projection(projection);
-        let mut row_groups =
-            range.map(|range| Self::owned_row_groups(builder.metadata(), range));
-        if !self.filters.is_empty() {
-            let predicate = ParquetFilePredicate::try_new(
-                &self.filters,
-                builder.parquet_schema(),
-                builder.schema(),
-            )?;
-            let metadata = builder.metadata();
-            let selected = match row_groups {
-                Some(owned) => owned
-                    .into_iter()
-                    .filter(|index| {
-                        predicate.row_group_might_match(metadata.row_group(*index))
-                    })
-                    .collect(),
-                None => predicate.selected_row_groups(metadata),
-            };
-            row_groups = Some(selected);
-            if let Some(row_filter) = predicate.into_row_filter() {
-                builder = builder.with_row_filter(row_filter);
-            }
+        let mut arrow_options = ArrowReaderOptions::new();
+        if self.filter_options.has_external_row_filters()
+            || (self.filter_options.row_filter_enabled() && !self.filters.is_empty())
+        {
+            arrow_options =
+                arrow_options.with_offset_index_policy(PageIndexPolicy::Optional);
         }
-        if let Some(row_groups) = row_groups {
-            if row_groups.is_empty() {
-                return Ok(None);
-            }
-            builder = builder.with_row_groups(row_groups);
-        }
-        Ok(Some(builder.with_batch_size(self.batch_size).build()?))
-    }
-
-    /// Row groups are stored sequentially after the 4-byte magic header; a
-    /// range owns each row group whose midpoint it contains.
-    fn owned_row_groups(metadata: &ParquetMetaData, range: Range<u64>) -> Vec<usize> {
-        let mut offset = 4_u64;
-        let mut owned = Vec::new();
-        for (index, row_group) in metadata.row_groups().iter().enumerate() {
-            let size = u64::try_from(row_group.compressed_size()).unwrap_or(0);
-            if range.contains(&offset.saturating_add(size / 2)) {
-                owned.push(index);
-            }
-            offset = offset.saturating_add(size);
-        }
-        owned
+        let metadata = object.load_metadata(arrow_options)?;
+        Ok((object, metadata, range))
     }
 
     fn open_next_reader(&mut self) -> Result<bool, S::Error> {
         let Some(split) = self.splits.next_split() else {
             return Ok(false);
         };
-        let (builder, range) = self.begin_split(split?)?;
+        let (object, metadata, range) = self.begin_split(split?)?;
         let binding = self
             .binding
             .as_ref()
             .expect("non-empty input has a bound schema");
-        if builder.schema().fields() != binding.schema.fields() {
+        if metadata.schema().fields() != binding.schema.fields() {
             return Err(ConnectorError::invalid_object_schema(
                 FormatKind::Parquet,
                 "objects under one prefix do not share the same Arrow schema",
             )
             .into());
         }
-        self.reader = self.build_reader(builder, binding.binding.roots(), range)?;
+        self.runner = ParquetFileRunner::try_new(
+            object,
+            metadata,
+            &self.filters,
+            binding.binding.roots(),
+            range,
+            &self.filter_options,
+            self.batch_size,
+        )?;
         Ok(true)
     }
 
     pub(crate) fn next_batch(&mut self) -> Result<Option<B::Batch>, S::Error> {
         loop {
-            if let Some(reader) = self.reader.as_mut()
-                && let Some(batch) = reader.next()
+            if let Some(runner) = self.runner.as_mut()
+                && let Some(batch) = runner.next_batch()?
             {
-                let batch = batch.map_err(ConnectorError::from)?;
                 if batch.num_rows() == 0 {
                     continue;
                 }
                 let binding = self.binding.as_ref().expect("a reader has a binding");
                 // SAFETY: every split's root fields are checked at open; the
-                // reader applies exactly this binding's root projection.
+                // runner yields batches projected to `binding.roots()` with
+                // logical Arrow types restored.
                 return Ok(Some(unsafe { binding.binding.bind_batch(batch) }?));
             }
             self.close_reader();
@@ -265,7 +236,7 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
     }
 
     pub(crate) fn close_reader(&mut self) {
-        self.reader = None;
+        self.runner = None;
         if let Some(progress) = self.progress.take() {
             self.completed_bytes =
                 self.completed_bytes.saturating_add(progress.bytes());

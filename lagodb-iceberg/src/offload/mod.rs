@@ -9,6 +9,7 @@ mod filter;
 mod plan;
 mod projection;
 mod provider;
+mod row_filter;
 mod scan;
 mod stream;
 mod worker;

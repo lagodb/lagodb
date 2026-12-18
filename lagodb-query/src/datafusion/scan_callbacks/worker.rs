@@ -15,10 +15,10 @@ use lagodb_core::runtime_api::{
     CALLBACK_FAILED, CALLBACK_OK, CallbackErrorReport, DecodeTableScanWorkerSource,
     OpenTableScanWorkerStream, PrepareTableScanWorkerSource,
     PreparedWorkerSourceResult, ReleasePreparedTableScanWorkerSource,
-    ReleaseTableScanWorkerSource, SourceWorkId, TableScanTaskMetrics,
-    TableScanWorkerDescriptor, TableScanWorkerSourceRequest,
-    TableScanWorkerStreamRequest, WORKER_SOURCE_FAILED, WORKER_SOURCE_READY,
-    WORKER_SOURCE_UNSUPPORTED, WorkerTableScanSourceResult,
+    ReleaseTableScanWorkerSource, SourceWorkId, TableScanRowFilter,
+    TableScanRuntimePredicate, TableScanTaskMetrics, TableScanWorkerDescriptor,
+    TableScanWorkerSourceRequest, TableScanWorkerStreamRequest, WORKER_SOURCE_FAILED,
+    WORKER_SOURCE_READY, WORKER_SOURCE_UNSUPPORTED, WorkerTableScanSourceResult,
 };
 use pgrx::prelude::PgSqlErrorCode;
 
@@ -211,12 +211,16 @@ impl WorkerTableScanSource {
         self: &Arc<Self>,
         work_ids: &[SourceWorkId],
         maximum_batch_rows: u64,
+        runtime_predicate: *const TableScanRuntimePredicate,
+        row_filters: &[TableScanRowFilter<'_>],
     ) -> Result<WorkerProviderStreamReader, PgReportError> {
         let error_slot = Arc::new(StreamErrorSlot::new());
         let request = TableScanWorkerStreamRequest::new(
             work_ids,
             maximum_batch_rows,
             error_slot.as_non_null(),
+            runtime_predicate,
+            row_filters,
         );
         let mut stream = FFI_ArrowArrayStream::empty();
         let mut error = CallbackErrorReport::default();

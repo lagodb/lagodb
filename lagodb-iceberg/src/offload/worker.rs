@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use bincode::Options;
-use iceberg_lite::arrow::ArrowReaderBuilder;
+use iceberg_lite::arrow::{ArrowReaderBuilder, StaticFilterExecutionMode};
 use iceberg_lite::catalog::TableIdent;
+use iceberg_lite::expr::Bind;
 use iceberg_lite::io::FileIO;
+use lagodb_arrow::scan::WorkerStreamOptions;
 use lagodb_core::handles::RelationGuard;
 use lagodb_core::runtime_api::SourceWorkId;
 use pgrx::pg_sys;
@@ -17,10 +19,12 @@ use crate::foreign::{
     ForeignTableIdentity, PlanSourceIdentity, ResolvedForeignTableBinding,
 };
 use crate::managed::StorageContext;
+use crate::predicate::IcebergRuntimePredicateTranslator;
 use crate::scan::ScanError;
 use crate::scan::parallel::{GroupedTaskRanges, TaskInventory};
 
 use super::error::Error;
+use super::row_filter::IcebergScanRowFilter;
 use super::scan::PlannedTasks;
 use super::stream::WorkerStream;
 
@@ -246,15 +250,43 @@ impl WorkerSource {
         &self,
         work_ids: &[SourceWorkId],
         batch_size: usize,
+        mut options: WorkerStreamOptions,
     ) -> Result<WorkerStream, Error> {
         let mut tasks = Vec::with_capacity(work_ids.len());
         for work_id in work_ids {
             tasks.extend(self.inventory.group_tasks(*work_id)?);
         }
+        let projected_field_ids = self.inventory.project_field_ids();
+        let supplemental_predicate = match options.take_runtime_predicate() {
+            Some(runtime_predicate) => IcebergRuntimePredicateTranslator::new(
+                self.schema.as_ref(),
+                projected_field_ids,
+            )
+            .translate(&runtime_predicate)?
+            .into_predicate()
+            .map(|predicate| {
+                predicate
+                    .rewrite_not()
+                    .bind(
+                        Arc::clone(self.inventory.schema()),
+                        self.inventory.case_sensitive(),
+                    )
+                    .map_err(ScanError::from)
+            })
+            .transpose()?,
+            None => None,
+        };
+        let external_row_filters = IcebergScanRowFilter::from_scan_filters(
+            options.take_row_filters(),
+            projected_field_ids,
+        )?;
         let batches = ArrowReaderBuilder::new(self.file_io.clone())
             .with_batch_size(batch_size)
+            .with_static_filter_execution_mode(StaticFilterExecutionMode::PostDecode)
+            .with_compact_decimal_enabled(true)
+            .with_external_row_filters(external_row_filters)
             .build()
-            .read(tasks)
+            .read_with_supplemental_predicate(tasks, supplemental_predicate)
             .map_err(ScanError::from)?;
         Ok(WorkerStream::new(Arc::clone(&self.schema), batches))
     }

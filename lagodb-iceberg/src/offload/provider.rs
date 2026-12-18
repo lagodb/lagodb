@@ -307,7 +307,7 @@ impl TableScanWorkerProvider for Provider {
                     value: options.maximum_batch_rows(),
                 }
             })?;
-        source.open(work_ids, batch_size)
+        source.open(work_ids, batch_size, options)
     }
 }
 

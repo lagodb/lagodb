@@ -170,10 +170,15 @@ impl SqlStateError for IcebergError {
             Self::ArrowConversion(error) => error.pg_report_message(),
             Self::Postgres(error) => Cow::Borrowed(error.message()),
             Self::UuidConversionError(error) => Cow::Owned(error.to_string()),
-            Self::IcebergLiteError(error) => match Self::storage_bridge(error) {
-                Some(storage) => storage.pg_report_message(),
-                None => Cow::Borrowed(error.message()),
-            },
+            Self::IcebergLiteError(error) => {
+                if let Some(report) = Self::pg_report_cause(error) {
+                    Cow::Borrowed(report.message())
+                } else if let Some(storage) = Self::storage_bridge(error) {
+                    storage.pg_report_message()
+                } else {
+                    Cow::Borrowed(error.message())
+                }
+            }
             Self::ArrowError(error) => Cow::Owned(error.to_string()),
             Self::BinaryCodecError(error) => Cow::Owned(error.to_string()),
             error => Cow::Owned(error.to_string()),
@@ -185,10 +190,17 @@ impl SqlStateError for IcebergError {
             Self::StorageError(error) => error.append_pg_report_details(details),
             Self::ArrowConversion(error) => error.append_pg_report_details(details),
             Self::Postgres(_) => {}
-            Self::IcebergLiteError(error) => match Self::storage_bridge(error) {
-                Some(storage) => storage.append_pg_report_details(details),
-                None => details.extend(Self::iceberg_lite_lines(error)),
-            },
+            Self::IcebergLiteError(error) => {
+                if let Some(report) = Self::pg_report_cause(error) {
+                    if let Some(detail) = report.detail() {
+                        details.push(detail.to_owned());
+                    }
+                } else if let Some(storage) = Self::storage_bridge(error) {
+                    storage.append_pg_report_details(details);
+                } else {
+                    details.extend(Self::iceberg_lite_lines(error));
+                }
+            }
             Self::SchemaEvolutionConflict { source } => {
                 details.extend(Self::iceberg_lite_lines(source))
             }
@@ -204,6 +216,16 @@ impl SqlStateError for IcebergError {
             Self::Postgres(error) => Ok(error),
             Self::ArrowConversion(error) => {
                 error.try_into_pg_report().map_err(Self::ArrowConversion)
+            }
+            Self::IcebergLiteError(ref error)
+                if let Some(report) = Self::pg_report_cause(error) =>
+            {
+                Ok(PgReportError::from_parts(
+                    report.sql_error_code(),
+                    report.message().to_owned(),
+                    report.detail().map(str::to_owned),
+                    report.hint().map(str::to_owned),
+                ))
             }
             error => Err(error),
         }
@@ -236,6 +258,14 @@ impl IcebergError {
             return None;
         }
         StdError::source(error)?.downcast_ref::<StorageError>()
+    }
+
+    /// A structured [`PgReportError`] carried through an Iceberg reader
+    /// callback (for example, an external row filter error wrapped by Parquet
+    /// and Arrow layers).
+    fn pg_report_cause(error: &IcebergLiteError) -> Option<&PgReportError> {
+        ErrorChain::causes(error)
+            .find_map(|cause| cause.downcast_ref::<PgReportError>())
     }
 
     /// The report lines of an iceberg-lite error chain, outermost first: each
@@ -339,6 +369,9 @@ fn iceberg_lite_sql_error_code(error: &IcebergLiteError) -> PgSqlErrorCode {
                 | RestErrorKind::CommitStateUnknown
                 | RestErrorKind::Unexpected => PgSqlErrorCode::ERRCODE_FDW_ERROR,
             };
+        }
+        if let Some(pg_error) = source.downcast_ref::<PgReportError>() {
+            return pg_error.sql_error_code();
         }
         if let Some(storage_error) = source.downcast_ref::<StorageError>() {
             return storage_sql_error_code(storage_error);

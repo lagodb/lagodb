@@ -18,8 +18,8 @@ use crate::datafusion::scan_callbacks::{
     WorkerProviderStreamReader, WorkerTableScanSource,
 };
 use crate::datafusion::table_scan::{
-    ActiveBatchRuntimeFilters, BatchFilterActivation, BatchFilterRefresh,
-    RuntimeFilterSet,
+    ActiveWorkerRuntimeFilters, BatchFilterRefresh, RuntimeFilterSet,
+    WorkerFilterActivation,
 };
 
 pub(super) struct ParallelTableScanStream {
@@ -29,7 +29,7 @@ pub(super) struct ParallelTableScanStream {
     // Field order drops the provider reader before runtime filter owners and
     // the worker source handle.
     reader: Option<WorkerProviderStreamReader>,
-    runtime_filters: Option<ActiveBatchRuntimeFilters>,
+    runtime_filters: Option<ActiveWorkerRuntimeFilters>,
     pending_filters: Option<RuntimeFilterSet>,
     source: Arc<WorkerTableScanSource>,
     host: Arc<dyn ParallelWorkerHost>,
@@ -67,22 +67,31 @@ impl ParallelTableScanStream {
         if self.reader.is_some() {
             return Ok(true);
         }
+        let counters = self
+            .metrics
+            .as_ref()
+            .map(ParallelScanMetrics::row_filter_counters);
         let filters = match self
             .pending_filters
             .take()
             .expect("a lazy parallel table scan opens exactly once")
-            .activate_batch()?
+            .activate_worker(&self.schema, counters)?
         {
-            BatchFilterActivation::Empty => {
+            WorkerFilterActivation::Empty => {
                 self.finished = true;
                 return Ok(false);
             }
-            BatchFilterActivation::PassThrough => None,
-            BatchFilterActivation::Filtering(filters) => Some(filters),
+            WorkerFilterActivation::Active(filters) => filters,
         };
+        let row_filters = filters.collect_row_filter_abis();
         let mut reader = self
             .source
-            .open_stream(&self.work_ids, self.maximum_batch_rows)
+            .open_stream(
+                &self.work_ids,
+                self.maximum_batch_rows,
+                filters.runtime_predicate(),
+                &row_filters,
+            )
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         if reader.schema() != self.schema {
             let primary = DataFusionError::Execution(
@@ -97,7 +106,7 @@ impl ParallelTableScanStream {
             });
         }
         self.reader = Some(reader);
-        self.runtime_filters = filters;
+        self.runtime_filters = Some(filters);
         Ok(true)
     }
 
@@ -144,6 +153,9 @@ impl Stream for ParallelTableScanStream {
             Ok(true) => {}
             Ok(false) => return Poll::Ready(None),
             Err(error) => {
+                if let Some(cancelled) = self.poll_cancellation() {
+                    return cancelled;
+                }
                 self.finished = true;
                 return Poll::Ready(Some(Err(error)));
             }
@@ -174,14 +186,14 @@ impl Stream for ParallelTableScanStream {
             .as_mut()
             .expect("an open parallel table scan has a provider reader")
             .next();
+        if let Some(cancelled) = self.poll_cancellation() {
+            return cancelled;
+        }
         if let Some(Err(error)) = next {
             self.finished = true;
             let primary = DataFusionError::ArrowError(Box::new(error), None);
             let error = self.close_reader_with_error(primary);
             return Poll::Ready(Some(Err(error)));
-        }
-        if let Some(cancelled) = self.poll_cancellation() {
-            return cancelled;
         }
         match next {
             Some(Ok(batch)) => {
@@ -194,8 +206,8 @@ impl Stream for ParallelTableScanStream {
                 let input_rows = batch.num_rows();
                 match filters.apply(batch) {
                     Ok(filtered) => {
-                        if !filters.is_empty()
-                            && let Some(metrics) = &self.metrics
+                        if let Some(metrics) = &self.metrics
+                            && filters.has_batch_filter()
                         {
                             metrics.record_dynamic_filter(
                                 input_rows,

@@ -8,6 +8,7 @@ mod adapter;
 mod export;
 mod parallel;
 mod provider;
+mod row_filter;
 
 pub use adapter::TableScanAdapter;
 pub use parallel::{
@@ -19,3 +20,4 @@ pub use provider::{
     ScanProjection, ScanStreamOptions, ScanSupport, ScanTaskPlanningOptions,
     TableScanProvider, TableScanStream,
 };
+pub use row_filter::{RowFilterPlacement, ScanRowFilter, SelectionDensityObserver};

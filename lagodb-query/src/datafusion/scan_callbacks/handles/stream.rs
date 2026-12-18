@@ -7,8 +7,8 @@ use std::sync::Arc;
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use lagodb_core::diag::PgReportError;
 use lagodb_core::runtime_api::{
-    CallbackErrorReport, TableScanRuntimePredicate, TableScanStreamRequest,
-    TableScanTaskMetrics,
+    CallbackErrorReport, TableScanRowFilter, TableScanRuntimePredicate,
+    TableScanStreamRequest, TableScanTaskMetrics,
 };
 use pgrx::prelude::PgSqlErrorCode;
 
@@ -23,6 +23,7 @@ impl BoundTableScanHandle {
         maximum_batch_rows: u64,
         fixed_predicate: Option<NonNull<c_void>>,
         evolving_predicate: *const TableScanRuntimePredicate,
+        row_filters: &[TableScanRowFilter<'_>],
     ) -> Result<(ProviderStreamReader, TableScanTaskMetrics), PgReportError> {
         let mut active_plan = self.active_plan.lock().map_err(|_| {
             PgReportError::from_message(
@@ -42,6 +43,7 @@ impl BoundTableScanHandle {
             maximum_batch_rows,
             planned.stream_error.as_non_null(),
             evolving_predicate,
+            row_filters,
         );
         let mut stream = FFI_ArrowArrayStream::empty();
         let mut error = CallbackErrorReport::default();

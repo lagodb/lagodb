@@ -180,23 +180,32 @@ impl ParquetBoundPredicate {
 
 /// One bound predicate lowered against one file.
 pub(super) struct LoweredPredicate {
-    pub(super) pruning: FileNode,
+    pruning: FileNode,
     row_filter: LoweredRowFilter,
 }
 
-enum LoweredRowFilter {
+pub(super) enum LoweredRowFilter {
     Whole,
     Projected(FileNode),
     Skipped,
 }
 
-impl LoweredPredicate {
-    pub(super) const fn row_filter(&self) -> Option<&FileNode> {
-        match &self.row_filter {
-            LoweredRowFilter::Whole => Some(&self.pruning),
-            LoweredRowFilter::Projected(node) => Some(node),
-            LoweredRowFilter::Skipped => None,
+impl LoweredRowFilter {
+    pub(super) const fn is_same_as_whole(&self) -> bool {
+        matches!(self, Self::Whole)
+    }
+
+    pub(super) fn into_projected(self) -> Option<FileNode> {
+        match self {
+            Self::Projected(node) => Some(node),
+            Self::Whole | Self::Skipped => None,
         }
+    }
+}
+
+impl LoweredPredicate {
+    pub(super) fn into_parts(self) -> (FileNode, LoweredRowFilter) {
+        (self.pruning, self.row_filter)
     }
 }
 

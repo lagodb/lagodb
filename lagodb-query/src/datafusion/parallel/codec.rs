@@ -35,10 +35,10 @@ use crate::datafusion::pg_arithmetic::{
 };
 use crate::datafusion::pg_ranking;
 use crate::datafusion::physical_plan::CteScanInstanceExec;
-use crate::datafusion::table_scan::RuntimeFilterSet;
 use crate::datafusion::table_scan::static_filters::{
     PushedFilterExplain, StaticFilterSummary,
 };
+use crate::datafusion::table_scan::{RuntimeFilterEntry, RuntimeFilterSet};
 use crate::datafusion::{real_sum, udaf_by_name};
 use crate::plan::NullSensitiveAntiMode;
 use lagodb_core::query_contract::ScanId;
@@ -81,12 +81,20 @@ struct ParallelScanProto {
     #[prost(uint64, tag = "4")]
     maximum_batch_rows: u64,
     #[prost(message, repeated, tag = "5")]
-    runtime_filters: Vec<protobuf::PhysicalExprNode>,
+    runtime_filters: Vec<RuntimeFilterProto>,
     /// EXPLAIN text only: the leader planned and negotiated these filters.
     #[prost(string, repeated, tag = "6")]
     pushed_exact: Vec<String>,
     #[prost(string, repeated, tag = "7")]
     pushed_conservative: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RuntimeFilterProto {
+    #[prost(message, optional, tag = "1")]
+    expression: Option<protobuf::PhysicalExprNode>,
+    #[prost(bool, tag = "2")]
+    keep_post_filter: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -143,10 +151,16 @@ impl ParallelScanProto {
             })?;
         let runtime_filters = scan
             .runtime_filters()
-            .expressions()
+            .entries()
             .iter()
-            .map(|expression| {
-                proto_converter.physical_expr_to_proto(expression, codec)
+            .map(|entry| {
+                Ok(RuntimeFilterProto {
+                    expression: Some(
+                        proto_converter
+                            .physical_expr_to_proto(entry.expression(), codec)?,
+                    ),
+                    keep_post_filter: entry.keep_post_filter(),
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
@@ -269,12 +283,18 @@ impl LagoPhysicalCodec {
         let runtime_filters = proto
             .runtime_filters
             .iter()
-            .map(|expression| {
-                proto_converter.proto_to_physical_expr(
-                    expression,
-                    schema.as_ref(),
-                    &decode_ctx,
-                )
+            .map(|filter| {
+                let expression = filter.expression.as_ref().ok_or_else(|| {
+                    proto_error("parallel table scan runtime filter is missing its expression")
+                })?;
+                Ok(RuntimeFilterEntry::new(
+                    proto_converter.proto_to_physical_expr(
+                        expression,
+                        schema.as_ref(),
+                        &decode_ctx,
+                    )?,
+                    filter.keep_post_filter,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         let assignments: Arc<[Arc<[u32]>]> = proto
@@ -305,7 +325,7 @@ impl LagoPhysicalCodec {
         }?;
         Ok({
             Arc::new(
-                plan.with_runtime_filters(RuntimeFilterSet::from_expressions(
+                plan.with_runtime_filters(RuntimeFilterSet::from_entries(
                     runtime_filters,
                 ))
                 .with_static_filters(

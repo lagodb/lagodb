@@ -1,3 +1,5 @@
+use std::mem;
+
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use lagodb_core::diag::{PgReportError, SqlStateError};
@@ -17,6 +19,8 @@ use lagodb_core::runtime_api::{
 };
 use pgrx::pg_sys;
 use pgrx::prelude::PgSqlErrorCode;
+
+use super::row_filter::ScanRowFilter;
 
 /// Projection requested from a provider table scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,15 +263,15 @@ impl<P> PlannedScanTasks<P> {
 }
 
 /// Immutable batch shape for opening a run-local stream.
-#[derive(Debug, Clone, Copy)]
 pub struct ScanStreamOptions {
     maximum_batch_rows: u64,
     evolving_predicate: *const TableScanRuntimePredicate,
+    row_filters: Vec<ScanRowFilter>,
 }
 
 impl ScanStreamOptions {
     pub(super) fn try_from_request(
-        request: &TableScanStreamRequest,
+        request: &TableScanStreamRequest<'_>,
     ) -> Result<Self, PgReportError> {
         if request.maximum_batch_rows == 0 {
             return Err(PgReportError::from_message(
@@ -275,27 +279,40 @@ impl ScanStreamOptions {
                 "table scan received invalid stream limits",
             ));
         }
+        // SAFETY: `request.row_filters` is borrowed for this synchronous
+        // `open_stream` call; each entry's `context` stays live until the
+        // returned stream's Arrow release callback returns.
+        let row_filters =
+            unsafe { ScanRowFilter::import_all(request.row_filters.as_slice()) }?;
         Ok(Self {
             maximum_batch_rows: request.maximum_batch_rows,
             evolving_predicate: request.evolving_predicate,
+            row_filters,
         })
     }
 
     #[inline]
-    pub const fn maximum_batch_rows(self) -> u64 {
+    pub const fn maximum_batch_rows(&self) -> u64 {
         self.maximum_batch_rows
     }
 
     #[inline]
-    pub const fn has_evolving_predicate(self) -> bool {
+    pub const fn has_evolving_predicate(&self) -> bool {
         !self.evolving_predicate.is_null()
+    }
+
+    /// Take ownership of the imported stream-lifetime row filters once during
+    /// stream initialization.
+    #[inline]
+    pub fn take_row_filters(&mut self) -> Vec<ScanRowFilter> {
+        mem::take(&mut self.row_filters)
     }
 
     /// Read a new evolving predicate snapshot at a provider task boundary.
     /// `last_generation` is the most recently consumed generation; unchanged
     /// state returns `None` without decoding or allocation.
     pub fn runtime_predicate_update(
-        self,
+        &self,
         last_generation: u64,
     ) -> Result<Option<RuntimePredicateUpdate>, RuntimePredicateCodecError> {
         // SAFETY: a non-null evolving slot is engine-owned and stays live until

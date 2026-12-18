@@ -34,6 +34,7 @@ use self::bind::ParquetFilterBinder;
 use self::plan::PlannedNode;
 
 pub(crate) use self::bound::ParquetBoundPredicate;
+pub(crate) use self::execute::BatchRowFilter;
 pub(crate) use self::planner::ParquetFilterPlanner;
 pub(crate) use self::pruning::ParquetFilePredicate;
 pub(crate) use self::runtime_predicate::ParquetRuntimePredicateTranslator;

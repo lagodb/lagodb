@@ -107,6 +107,10 @@ impl DecodedTaskInventory {
         &self.metadata.project_field_ids
     }
 
+    pub(in crate::scan::parallel) const fn case_sensitive(&self) -> bool {
+        self.metadata.case_sensitive
+    }
+
     pub(in crate::scan::parallel) fn group_tasks(
         &self,
         work_id: u32,

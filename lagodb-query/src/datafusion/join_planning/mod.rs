@@ -1,6 +1,7 @@
 //! PostgreSQL planner knowledge applied to one DataFusion planning session.
 
 mod adaptive;
+mod dynamic_filter;
 mod estimates;
 mod hybrid_hash;
 mod null_sensitive;
@@ -19,6 +20,7 @@ use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 
+use self::dynamic_filter::DynamicFilterPlacementRule;
 use self::estimates::PlanEstimates;
 use self::null_sensitive::{
     LagoQueryPlanner, NullSensitiveBuildSideRule, NullSensitiveProbeRule,
@@ -153,6 +155,7 @@ impl<'a> QuerySessionRules<'a> {
             .position(|rule| rule.name() == "EnsureRequirements")
             .expect("the default physical optimizer includes EnsureRequirements");
         rules.insert(ensure_requirements + 1, Arc::new(NullSensitiveProbeRule));
+        rules.push(Arc::new(DynamicFilterPlacementRule));
         rules
     }
 }

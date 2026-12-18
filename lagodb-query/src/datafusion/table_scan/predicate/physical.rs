@@ -166,6 +166,25 @@ impl<'a> PhysicalPredicateAdapter<'a> {
         }
     }
 
+    /// Whether `expression` compares one column with a literal using a plain
+    /// comparison operator: a cheap engine-side bound even when the provider
+    /// IR cannot hold its literal (for example a floating-point value).
+    pub(in crate::datafusion::table_scan) fn is_column_comparison(
+        expression: &Arc<dyn PhysicalExpr>,
+    ) -> bool {
+        let Some(binary) = expression.downcast_ref::<BinaryExpr>() else {
+            return false;
+        };
+        if DataFusionPredicateScalar::comparison_operator(*binary.op()).is_none() {
+            return false;
+        }
+        let (left, right) = (binary.left(), binary.right());
+        (left.downcast_ref::<Column>().is_some()
+            && right.downcast_ref::<Literal>().is_some())
+            || (left.downcast_ref::<Literal>().is_some()
+                && right.downcast_ref::<Column>().is_some())
+    }
+
     fn leaf<'expr>(
         expression: &'expr Arc<dyn PhysicalExpr>,
         provider_predicate: Option<RuntimePruningPredicate<'expr>>,

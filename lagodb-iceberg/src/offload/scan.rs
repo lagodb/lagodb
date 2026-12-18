@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use arrow_schema::SchemaRef;
+use iceberg_lite::arrow::ExternalRowFilter;
 use iceberg_lite::expr::Predicate;
 use iceberg_lite::scan::{
     ArrowRecordBatchIterator, FileScanTask, SharedTaskArrowReader, TableScan,
@@ -35,7 +36,7 @@ impl StatementScan {
     fn reader_scan(&self) -> IcebergResult<&TableScan> {
         self.reader_scan.get_or_try_init(|| {
             self.definition
-                .build_scan(self.field_ids.iter().copied(), None)
+                .build_offload_reader_scan(self.field_ids.iter().copied())
         })
     }
 
@@ -44,11 +45,15 @@ impl StatementScan {
         tasks: Arc<[FileScanTask]>,
         row_filter: Option<Predicate>,
         batch_size: usize,
+        external_row_filters: Vec<Arc<dyn ExternalRowFilter>>,
     ) -> IcebergResult<ArrowRecordBatchIterator> {
         Ok(self
             .reader_scan()?
-            .to_arrow_with_shared_tasks_and_filter_and_batch_size(
-                tasks, row_filter, batch_size,
+            .to_arrow_with_shared_tasks_and_external_filters(
+                tasks,
+                row_filter,
+                batch_size,
+                external_row_filters,
             )?)
     }
 
@@ -57,10 +62,16 @@ impl StatementScan {
         tasks: Arc<[FileScanTask]>,
         batch_size: usize,
         row_filter: Option<Predicate>,
+        external_row_filters: Vec<Arc<dyn ExternalRowFilter>>,
     ) -> IcebergResult<SharedTaskArrowReader> {
         Ok(self
             .reader_scan()?
-            .shared_task_arrow_reader(tasks, batch_size, row_filter)?)
+            .shared_task_arrow_reader_with_external_filters(
+                tasks,
+                batch_size,
+                row_filter,
+                external_row_filters,
+            )?)
     }
 
     pub(super) fn negotiate_predicate(

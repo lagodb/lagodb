@@ -1,11 +1,13 @@
 //! Provider-neutral DataFusion table scan backed by Arrow C Stream.
 
+mod batch_predicate;
 mod metrics;
 mod predicate;
 mod runtime_filters;
 pub(super) mod static_filters;
 mod stream;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -32,10 +34,11 @@ use datafusion::physical_plan::{
 use lagodb_core::query_contract::ScanId;
 use pgrx::pg_sys;
 
+pub(in crate::datafusion) use self::batch_predicate::RowFilterCounters;
 use self::metrics::ScanExecMetrics;
 pub(in crate::datafusion) use self::runtime_filters::{
-    ActiveBatchRuntimeFilters, BatchFilterActivation, BatchFilterRefresh,
-    RuntimeFilterSet,
+    ActiveWorkerRuntimeFilters, BatchFilterRefresh, RuntimeFilterEntry,
+    RuntimeFilterSet, WorkerFilterActivation,
 };
 use self::static_filters::StaticFilterSet;
 use self::stream::ExternalTableScanStream;
@@ -221,6 +224,19 @@ impl ExternalTableScanExec {
     #[inline]
     pub(super) const fn scan(&self) -> ScanId {
         self.scan
+    }
+
+    pub(in crate::datafusion) fn has_runtime_filter_id(&self, expr_id: u64) -> bool {
+        self.runtime_filters.has_expression_id(expr_id)
+    }
+
+    pub(in crate::datafusion) fn with_direct_probe_filters(
+        &self,
+        direct_ids: &HashSet<u64>,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
+        self.runtime_filters
+            .with_direct_probe_filters(direct_ids)
+            .map(|updated| self.with_runtime_filters(updated))
     }
 
     fn with_runtime_filters(

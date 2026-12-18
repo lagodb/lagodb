@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use iceberg_lite::arrow::ExternalRowFilter;
 use iceberg_lite::expr::Predicate;
 use iceberg_lite::scan::{
     ArrowRecordBatchIterator, FileScanTask, SharedTaskArrowReader,
@@ -15,6 +16,7 @@ use lagodb_arrow::scan::{
 use crate::scan::ScanError;
 
 use super::error::Error;
+use super::row_filter::IcebergScanRowFilter;
 use super::scan::{ColumnarScan, PlannedTasks, StatementScan};
 
 enum BatchCursor {
@@ -28,6 +30,7 @@ enum ReaderMode {
     Static {
         tasks: Arc<[FileScanTask]>,
         row_filter: Option<Predicate>,
+        external_row_filters: Vec<Arc<dyn ExternalRowFilter>>,
     },
     Evolving(SharedTaskArrowReader),
 }
@@ -47,20 +50,33 @@ impl ScanStream {
         scan: &ColumnarScan,
         planned: &PlannedTasks,
         batch_size: usize,
-        options: ScanStreamOptions,
+        mut options: ScanStreamOptions,
     ) -> Result<Self, Error> {
         let bound = Arc::clone(scan.statement());
         let tasks = Arc::clone(planned.tasks());
         let row_filter = planned.row_filter().cloned();
         let schema = Arc::clone(planned.schema());
+        let external_row_filters = IcebergScanRowFilter::from_scan_filters(
+            options.take_row_filters(),
+            planned.projected_field_ids(),
+        )?;
         let reader = if options.has_evolving_predicate() {
             ReaderMode::Evolving(
                 bound
-                    .shared_task_reader(tasks, batch_size, row_filter)
+                    .shared_task_reader(
+                        tasks,
+                        batch_size,
+                        row_filter,
+                        external_row_filters,
+                    )
                     .map_err(ScanError::from)?,
             )
         } else {
-            ReaderMode::Static { tasks, row_filter }
+            ReaderMode::Static {
+                tasks,
+                row_filter,
+                external_row_filters,
+            }
         };
         Ok(Self {
             schema,
@@ -103,13 +119,19 @@ impl ScanStream {
     }
 
     fn open_all(&mut self) -> Result<(), ScanError> {
-        let ReaderMode::Static { tasks, row_filter } = &self.reader else {
+        let ReaderMode::Static {
+            tasks,
+            row_filter,
+            external_row_filters,
+        } = &self.reader
+        else {
             unreachable!("static cursor opening requires the static reader mode")
         };
         let cursor = self.bound.open_batches(
             Arc::clone(tasks),
             row_filter.clone(),
             self.batch_size,
+            external_row_filters.clone(),
         )?;
         self.cursor = BatchCursor::OpenAll(cursor);
         Ok(())
@@ -191,10 +213,11 @@ impl TableScanStream for WorkerStream {
     }
 
     fn next_batch(&mut self) -> Result<Option<RecordBatch>, Self::Error> {
-        // Match the parallel engine's cooperative batch boundary. Its stream
-        // wrapper checks STOP/PG interrupts before this call and immediately
-        // after synchronous provider I/O returns; no cancellation check belongs
-        // on the per-row/per-datum path.
+        // Match the parallel engine's cooperative batch boundary. The stream
+        // wrapper checks PostgreSQL interrupts before and immediately after
+        // this synchronous call, and the worker runtime's `RunWatch` observes
+        // leader `Shutdown` / `Abort` between polled batches; no cancellation
+        // check belongs on the per-row/per-datum path.
         self.batches
             .next()
             .transpose()

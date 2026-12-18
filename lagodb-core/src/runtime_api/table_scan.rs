@@ -9,7 +9,9 @@ use std::ptr::{self, NonNull};
 
 use pgrx::pg_sys;
 
-use super::{AbiSlice, CallbackErrorReport, TableScanRuntimePredicate};
+use super::{
+    AbiSlice, CallbackErrorReport, TableScanRowFilter, TableScanRuntimePredicate,
+};
 
 pub const TABLE_SCAN_UNSUPPORTED: u32 = 0;
 pub const TABLE_SCAN_PLANNED: u32 = 1;
@@ -176,7 +178,7 @@ impl Default for PlannedTableScanTasks {
 /// Per-run stream limits supplied by the engine.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct TableScanStreamRequest {
+pub struct TableScanStreamRequest<'a> {
     pub maximum_batch_rows: u64,
     /// Engine-owned error slot that remains live until stream release.
     pub stream_error: NonNull<CallbackErrorReport>,
@@ -184,6 +186,12 @@ pub struct TableScanStreamRequest {
     /// Arrow stream release callback returns; the engine updates it only
     /// between serialized `get_next` calls.
     pub evolving_predicate: *const TableScanRuntimePredicate,
+    /// Optional stream-lifetime vectorized row filters (e.g. dynamic join
+    /// membership lookups). The descriptor array, `columns`, and `input_schema`
+    /// are borrowed for this synchronous `open_stream` call; each entry's
+    /// `context` stays valid and immutable until the Arrow stream release
+    /// callback returns.
+    pub row_filters: AbiSlice<'a, TableScanRowFilter<'a>>,
 }
 
 /// Plan a scan and export its projected Arrow schema into caller-owned
@@ -247,7 +255,7 @@ pub type OpenTableScanStream = unsafe extern "C-unwind" fn(
     context: *mut c_void,
     bound: *mut c_void,
     planned: *mut c_void,
-    request: *const TableScanStreamRequest,
+    request: *const TableScanStreamRequest<'_>,
     stream: *mut c_void,
     error: *mut CallbackErrorReport,
 ) -> u32;
@@ -433,17 +441,19 @@ impl<'a> TableScanTaskPlanningRequest<'a> {
     }
 }
 
-impl TableScanStreamRequest {
+impl<'a> TableScanStreamRequest<'a> {
     #[must_use]
-    pub fn new(
+    pub const fn new(
         maximum_batch_rows: u64,
         stream_error: NonNull<CallbackErrorReport>,
         evolving_predicate: *const TableScanRuntimePredicate,
+        row_filters: &'a [TableScanRowFilter<'a>],
     ) -> Self {
         Self {
             maximum_batch_rows,
             stream_error,
             evolving_predicate,
+            row_filters: AbiSlice::new(row_filters),
         }
     }
 }

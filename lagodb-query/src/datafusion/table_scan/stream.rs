@@ -58,17 +58,31 @@ impl ExternalTableScanStream {
         }
     }
 
-    fn open_if_needed(&mut self) -> Result<()> {
+    fn open_if_needed(&mut self) -> Result<bool> {
         if self.reader.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         let started = self.scan_metrics.as_ref().map(|_| Instant::now());
+        let counters = self
+            .scan_metrics
+            .as_ref()
+            .map(ScanExecMetrics::row_filter_counters);
         let filters = self
             .pending_filters
             .take()
             .expect("a lazy table scan opens exactly once")
-            .activate(&self.projection, Arc::clone(&self.schema), &self.bound)?;
+            .activate(
+                &self.projection,
+                Arc::clone(&self.schema),
+                &self.bound,
+                counters,
+            )?;
+        if filters.is_known_empty() {
+            self.finished = true;
+            return Ok(false);
+        }
         let static_predicates = self.static_filters.handles();
+        let row_filters = filters.collect_row_filter_abis();
         let (reader, task_metrics) = self
             .bound
             .open_stream(
@@ -77,6 +91,7 @@ impl ExternalTableScanStream {
                 self.maximum_batch_rows,
                 filters.fixed_provider_predicate(),
                 filters.evolving_provider_predicate(),
+                &row_filters,
             )
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         if let Some(metrics) = &self.metrics {
@@ -94,7 +109,7 @@ impl ExternalTableScanStream {
         }
         self.reader = Some(reader);
         self.runtime_filters = Some(filters);
-        Ok(())
+        Ok(true)
     }
 
     fn map_error(error: ArrowError) -> DataFusionError {
@@ -127,9 +142,13 @@ impl Stream for ExternalTableScanStream {
         if self.finished {
             return Poll::Ready(None);
         }
-        if let Err(error) = self.open_if_needed() {
-            self.finished = true;
-            return Poll::Ready(Some(Err(error)));
+        match self.open_if_needed() {
+            Ok(true) => {}
+            Ok(false) => return Poll::Ready(None),
+            Err(error) => {
+                self.finished = true;
+                return Poll::Ready(Some(Err(error)));
+            }
         }
         let started = self.scan_metrics.as_ref().map(|_| Instant::now());
         let filters = self
@@ -157,8 +176,8 @@ impl Stream for ExternalTableScanStream {
                         .as_ref()
                         .expect("an open table scan has active runtime filters");
                     let filtered = filters.apply(batch)?;
-                    if !filters.is_empty()
-                        && let Some(scan_metrics) = &self.scan_metrics
+                    if let Some(scan_metrics) = &self.scan_metrics
+                        && !filters.is_empty()
                     {
                         scan_metrics
                             .record_dynamic_filter(input_rows, filtered.num_rows());

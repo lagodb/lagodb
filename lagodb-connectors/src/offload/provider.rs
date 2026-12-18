@@ -163,8 +163,10 @@ impl TableScanProvider for Provider {
         &self,
         bound: &Self::BoundScan,
         planned: &Self::PlannedTasks,
-        options: ScanStreamOptions,
+        mut options: ScanStreamOptions,
     ) -> Result<Self::Stream, Self::Error> {
+        let maximum_batch_rows = options.maximum_batch_rows();
+        let row_filters = options.take_row_filters();
         let evolving = options.has_evolving_predicate().then(|| {
             EvolvingFilters::new(
                 options,
@@ -180,7 +182,8 @@ impl TableScanProvider for Provider {
                 evolving,
             ),
             planned.filters().into(),
-            options.maximum_batch_rows(),
+            row_filters,
+            maximum_batch_rows,
         )
     }
 }
@@ -219,7 +222,7 @@ impl TableScanWorkerProvider for Provider {
         work_ids: &[SourceWorkId],
         options: WorkerStreamOptions,
     ) -> Result<Self::WorkerStream, Self::Error> {
-        source.open(work_ids, options.maximum_batch_rows())
+        source.open(work_ids, options)
     }
 }
 

@@ -1607,8 +1607,8 @@ $$, analyze_plan => true, mask_local_memory => true);
                            Hash Cond: e.item_id = item.item_id
                            ->  Table Scan on event e
                                  Access Method: iceberg
-                                 Actual Input Batches: 33
-                                 Actual Input Rows: 33
+                                 Actual Input Batches: 25
+                                 Actual Input Rows: 25
                                  Scan Tasks: 33
                                  Data Files Selected: 33
                                  Data Files Pruned: 0

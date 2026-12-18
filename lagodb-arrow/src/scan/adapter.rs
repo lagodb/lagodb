@@ -233,7 +233,7 @@ impl<P: TableScanProvider> TableScanAdapter<P> {
         context: *mut c_void,
         bound: *mut c_void,
         planned: *mut c_void,
-        request: *const TableScanStreamRequest,
+        request: *const TableScanStreamRequest<'_>,
         output: *mut c_void,
         error: *mut CallbackErrorReport,
     ) -> u32 {

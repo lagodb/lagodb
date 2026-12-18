@@ -37,6 +37,7 @@ mod storage_volume;
 mod table_copy;
 mod table_scan;
 mod table_scan_predicate;
+mod table_scan_row_filter;
 mod table_scan_worker;
 mod version;
 
@@ -94,6 +95,9 @@ pub use table_scan_predicate::{
     PredicateSupport, RuntimeComparisonOperator, RuntimeIntegerWidening,
     RuntimePredicateCodecError, RuntimePredicateScalar, RuntimePredicateUpdateAction,
     RuntimePredicateValue, RuntimePruningPredicate, TableScanRuntimePredicate,
+};
+pub use table_scan_row_filter::{
+    EvaluateTableScanRowFilter, ROW_FILTER_KEEP_POST_FILTER, TableScanRowFilter,
 };
 pub use table_scan_worker::{
     DecodeTableScanWorkerSource, OpenTableScanWorkerStream,

@@ -6,7 +6,8 @@
 //!   them into statement-level [`ExecutionMetrics`] (`Table Scan` in `EXPLAIN
 //!   ANALYZE`), matching serial `ExternalTableScanStream`.
 //! - Operator dynamic-filter counters (`dynamic_filter_input_rows`,
-//!   `dynamic_filter_output_rows`) stay unlabelled DataFusion node metrics,
+//!   `dynamic_filter_output_rows`, `row_filter_rows_evaluated`,
+//!   `row_filter_rows_pruned`) stay unlabelled DataFusion node metrics,
 //!   aggregated across tasks onto `DistributedLeafExec` in `Engine Plan`
 //!   (`EXPLAIN (ANALYZE, VERBOSE)`), matching serial `ScanExecMetrics`.
 
@@ -18,6 +19,7 @@ use datafusion::physical_plan::metrics::{
 use lagodb_core::query_contract::ScanId;
 
 use crate::datafusion::metrics::ExecutionMetrics;
+use crate::datafusion::table_scan::RowFilterCounters;
 
 const SCAN_LABEL: &str = "lagodb_scan";
 
@@ -29,6 +31,8 @@ pub(super) struct ParallelScanMetrics {
     bytes: Count,
     dynamic_filter_input_rows: Count,
     dynamic_filter_output_rows: Count,
+    row_filter_rows_evaluated: Count,
+    row_filter_rows_pruned: Count,
 }
 
 impl ParallelScanMetrics {
@@ -48,6 +52,10 @@ impl ParallelScanMetrics {
             MetricBuilder::new(&set).counter("dynamic_filter_input_rows", 0);
         let dynamic_filter_output_rows =
             MetricBuilder::new(&set).counter("dynamic_filter_output_rows", 0);
+        let row_filter_rows_evaluated =
+            MetricBuilder::new(&set).counter("row_filter_rows_evaluated", 0);
+        let row_filter_rows_pruned =
+            MetricBuilder::new(&set).counter("row_filter_rows_pruned", 0);
         Self {
             set,
             batches,
@@ -55,6 +63,8 @@ impl ParallelScanMetrics {
             bytes,
             dynamic_filter_input_rows,
             dynamic_filter_output_rows,
+            row_filter_rows_evaluated,
+            row_filter_rows_pruned,
         }
     }
 
@@ -71,6 +81,13 @@ impl ParallelScanMetrics {
     ) {
         self.dynamic_filter_input_rows.add(input_rows);
         self.dynamic_filter_output_rows.add(output_rows);
+    }
+
+    pub(super) fn row_filter_counters(&self) -> RowFilterCounters {
+        RowFilterCounters::new(
+            self.row_filter_rows_evaluated.clone(),
+            self.row_filter_rows_pruned.clone(),
+        )
     }
 
     pub(super) fn snapshot(&self) -> MetricsSet {

@@ -2,6 +2,7 @@
 
 mod stream;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -171,6 +172,19 @@ impl ParallelTableScanExec {
 
     pub(super) const fn runtime_filters(&self) -> &RuntimeFilterSet {
         &self.runtime_filters
+    }
+
+    pub(in crate::datafusion) fn has_runtime_filter_id(&self, expr_id: u64) -> bool {
+        self.runtime_filters.has_expression_id(expr_id)
+    }
+
+    pub(in crate::datafusion) fn with_direct_probe_filters(
+        &self,
+        direct_ids: &HashSet<u64>,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
+        self.runtime_filters
+            .with_direct_probe_filters(direct_ids)
+            .map(|updated| Arc::new(self.clone().with_runtime_filters(updated)) as _)
     }
 
     pub(super) fn with_runtime_filters(

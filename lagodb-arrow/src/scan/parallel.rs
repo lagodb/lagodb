@@ -2,20 +2,24 @@
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::mem;
 use std::ptr;
 
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use lagodb_core::diag::PgReportError;
 use lagodb_core::hooks::register_table_scan_worker;
 use lagodb_core::runtime_api::{
-    CALLBACK_OK, CallbackErrorReport, PreparedWorkerSourceResult, SourceWorkId,
-    TableScanTaskMetrics, TableScanWorkerDescriptor, TableScanWorkerSourceRequest,
+    CALLBACK_OK, CallbackErrorReport, PreparedWorkerSourceResult,
+    RuntimePredicateCodecError, RuntimePredicateUpdateAction,
+    RuntimePruningPredicate, SourceWorkId, TableScanTaskMetrics,
+    TableScanWorkerDescriptor, TableScanWorkerSourceRequest,
     TableScanWorkerStreamRequest, WORKER_SOURCE_FAILED, WORKER_SOURCE_READY,
     WORKER_SOURCE_UNSUPPORTED, WorkerTableScanSourceResult,
 };
 
 use super::export;
 use super::provider::{ScanSupport, TableScanProvider, TableScanStream};
+use super::row_filter::ScanRowFilter;
 
 /// Immutable provider payload copied into the parallel query protocol.
 pub struct WorkerSourcePayload {
@@ -60,22 +64,69 @@ impl WorkerSourcePayload {
     }
 }
 
-/// Worker-local stream limits. Parallel execution intentionally has no
-/// evolving provider predicate slot: worker payloads are immutable for one
-/// isolated run.
-#[derive(Clone, Copy)]
+/// Worker-local stream options carrying batch limits plus any eagerly decoded
+/// worker-local dynamic pruning predicate and imported vectorized row filters.
 pub struct WorkerStreamOptions {
     maximum_batch_rows: u64,
+    runtime_predicate: Option<RuntimePruningPredicate<'static>>,
+    row_filters: Vec<ScanRowFilter>,
 }
 
 impl WorkerStreamOptions {
-    pub(super) const fn new(maximum_batch_rows: u64) -> Self {
-        Self { maximum_batch_rows }
+    fn try_from_request(
+        request: &TableScanWorkerStreamRequest<'_>,
+        map_codec_error: impl Fn(RuntimePredicateCodecError) -> PgReportError,
+    ) -> Result<Self, PgReportError> {
+        let runtime_predicate = match unsafe { request.runtime_predicate.as_ref() } {
+            Some(&slot) => {
+                let action = slot
+                    .action()
+                    .ok_or(RuntimePredicateCodecError::UnknownUpdateAction)
+                    .map_err(&map_codec_error)?;
+                match action {
+                    RuntimePredicateUpdateAction::Replace => Some(
+                        unsafe { slot.decode_replacement() }
+                            .map_err(&map_codec_error)?,
+                    ),
+                    RuntimePredicateUpdateAction::Clear => {
+                        if !slot.data.is_null() || slot.data_len != 0 {
+                            return Err(map_codec_error(
+                                RuntimePredicateCodecError::InvalidClearPayload,
+                            ));
+                        }
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        // SAFETY: `request.row_filters` is borrowed for this synchronous
+        // `open_stream` call; each entry's `context` stays live until the
+        // returned stream's Arrow release callback returns.
+        let row_filters =
+            unsafe { ScanRowFilter::import_all(request.row_filters.as_slice()) }?;
+        Ok(Self {
+            maximum_batch_rows: request.maximum_batch_rows,
+            runtime_predicate,
+            row_filters,
+        })
     }
 
     #[inline]
-    pub const fn maximum_batch_rows(self) -> u64 {
+    pub const fn maximum_batch_rows(&self) -> u64 {
         self.maximum_batch_rows
+    }
+
+    #[inline]
+    pub fn take_runtime_predicate(
+        &mut self,
+    ) -> Option<RuntimePruningPredicate<'static>> {
+        self.runtime_predicate.take()
+    }
+
+    #[inline]
+    pub fn take_row_filters(&mut self) -> Vec<ScanRowFilter> {
+        mem::take(&mut self.row_filters)
     }
 }
 
@@ -220,12 +271,11 @@ impl<P: TableScanWorkerProvider> TableScanWorkerAdapter<P> {
             let work_ids = request.work_ids.as_slice();
             let provider = unsafe { Self::provider(context) };
             let source = unsafe { &*source.cast::<P::WorkerSource>() };
+            let options = WorkerStreamOptions::try_from_request(request, |err| {
+                PgReportError::from_domain_error(P::Error::from(err))
+            })?;
             let stream = provider
-                .open_worker_stream(
-                    source,
-                    work_ids,
-                    WorkerStreamOptions::new(request.maximum_batch_rows),
-                )
+                .open_worker_stream(source, work_ids, options)
                 .map_err(PgReportError::from_domain_error)?;
             unsafe {
                 output

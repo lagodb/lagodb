@@ -18,6 +18,40 @@ use crate::format::FormatKind;
 use super::lower::{FileNode, FileSchema};
 use super::operator::ComparisonOperator;
 
+/// Compiled pre-conversion batch filter targeting one row-group run's sorted
+/// root columns.
+pub(crate) struct BatchRowFilter {
+    executable: ExecutableNode,
+}
+
+impl BatchRowFilter {
+    pub(super) fn compile(
+        filters: &[&FileNode],
+        schema: FileSchema<'_>,
+        batch_roots: &[usize],
+    ) -> Result<Self, ConnectorError> {
+        let mut compiled = filters
+            .iter()
+            .map(|filter| ExecutableNode::compile(filter, schema, batch_roots))
+            .collect::<Result<Vec<_>, _>>()?;
+        let executable = if compiled.len() == 1 {
+            compiled
+                .pop()
+                .expect("one Parquet batch filter was compiled")
+        } else {
+            ExecutableNode::And(compiled.into_boxed_slice())
+        };
+        Ok(Self { executable })
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        batch: &RecordBatch,
+    ) -> Result<BooleanArray, ArrowError> {
+        self.executable.evaluate(batch)
+    }
+}
+
 pub(super) enum ExecutableNode {
     AlwaysTrue,
     NeverTrue,
@@ -164,17 +198,14 @@ impl ExecutableNode {
             Self::StartsWith { column, prefix } => {
                 starts_with(batch.column(*column), prefix)
             }
-            Self::And(children) => {
-                Self::evaluate_children(children, batch, and_kleene)
-            }
-            Self::Or(children) => Self::evaluate_children(children, batch, or_kleene),
+            Self::And(children) => Self::evaluate_and(children, batch),
+            Self::Or(children) => Self::evaluate_or(children, batch),
         }
     }
 
-    fn evaluate_children(
+    fn evaluate_and(
         children: &[Self],
         batch: &RecordBatch,
-        combine: fn(&BooleanArray, &BooleanArray) -> Result<BooleanArray, ArrowError>,
     ) -> Result<BooleanArray, ArrowError> {
         let mut children = children.iter();
         let mut result = children
@@ -182,7 +213,28 @@ impl ExecutableNode {
             .expect("bound logical Parquet filters are non-empty")
             .evaluate(batch)?;
         for child in children {
-            result = combine(&result, &child.evaluate(batch)?)?;
+            if result.null_count() == 0 && result.true_count() == 0 {
+                return Ok(result);
+            }
+            result = and_kleene(&result, &child.evaluate(batch)?)?;
+        }
+        Ok(result)
+    }
+
+    fn evaluate_or(
+        children: &[Self],
+        batch: &RecordBatch,
+    ) -> Result<BooleanArray, ArrowError> {
+        let mut children = children.iter();
+        let mut result = children
+            .next()
+            .expect("bound logical Parquet filters are non-empty")
+            .evaluate(batch)?;
+        for child in children {
+            if result.null_count() == 0 && result.true_count() == result.len() {
+                return Ok(result);
+            }
+            result = or_kleene(&result, &child.evaluate(batch)?)?;
         }
         Ok(result)
     }
@@ -248,7 +300,7 @@ impl ExecutableNode {
 }
 
 impl FileNode {
-    fn collect_roots(
+    pub(super) fn collect_roots(
         &self,
         schema: FileSchema<'_>,
         roots: &mut Vec<usize>,

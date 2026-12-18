@@ -3,7 +3,10 @@
 use std::ffi::{c_char, c_void};
 use std::ptr::{self, NonNull};
 
-use super::{AbiSlice, CallbackErrorReport, TableScanRoutes, TableScanTaskMetrics};
+use super::{
+    AbiSlice, CallbackErrorReport, TableScanRoutes, TableScanRowFilter,
+    TableScanRuntimePredicate, TableScanTaskMetrics,
+};
 
 pub const WORKER_SOURCE_READY: u32 = 0;
 pub const WORKER_SOURCE_UNSUPPORTED: u32 = 1;
@@ -85,6 +88,13 @@ pub struct TableScanWorkerStreamRequest<'a> {
     pub maximum_batch_rows: u64,
     /// Engine-owned error slot that remains live until stream release.
     pub stream_error: NonNull<CallbackErrorReport>,
+    /// Optional worker-local dynamic pruning predicate (e.g. join min/max
+    /// bounds) decoded synchronously during `open_stream` for row-group pruning.
+    pub runtime_predicate: *const TableScanRuntimePredicate,
+    /// Optional stream-lifetime vectorized row filters (e.g. worker-local
+    /// `HashTableLookupExpr` or `InListExpr`). The descriptor slice is borrowed
+    /// for `open_stream`; each entry's `context` stays live until stream release.
+    pub row_filters: AbiSlice<'a, TableScanRowFilter<'a>>,
 }
 
 impl<'a> TableScanWorkerStreamRequest<'a> {
@@ -93,11 +103,15 @@ impl<'a> TableScanWorkerStreamRequest<'a> {
         work_ids: &'a [SourceWorkId],
         maximum_batch_rows: u64,
         stream_error: NonNull<CallbackErrorReport>,
+        runtime_predicate: *const TableScanRuntimePredicate,
+        row_filters: &'a [TableScanRowFilter<'a>],
     ) -> Self {
         Self {
             work_ids: AbiSlice::new(work_ids),
             maximum_batch_rows,
             stream_error,
+            runtime_predicate,
+            row_filters: AbiSlice::new(row_filters),
         }
     }
 }

@@ -57,12 +57,16 @@ impl TaskInventory {
         Ok(Self { inner })
     }
 
-    pub(super) fn schema(&self) -> &IcebergSchemaRef {
+    pub(crate) fn schema(&self) -> &IcebergSchemaRef {
         self.inner.schema()
     }
 
-    pub(super) fn project_field_ids(&self) -> &[i32] {
+    pub(crate) fn project_field_ids(&self) -> &[i32] {
         self.inner.project_field_ids()
+    }
+
+    pub(crate) const fn case_sensitive(&self) -> bool {
+        self.inner.case_sensitive()
     }
 
     pub(crate) fn group_tasks(

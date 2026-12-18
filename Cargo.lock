@@ -3361,7 +3361,7 @@ dependencies = [
 [[package]]
 name = "iceberg-lite"
 version = "0.1.0"
-source = "git+https://github.com/lagodb/iceberg-lite.git?rev=c0c7116823b0450d4cfb776f15069df6258d0e40#c0c7116823b0450d4cfb776f15069df6258d0e40"
+source = "git+https://github.com/lagodb/iceberg-lite.git?rev=a59524aae3932fe4b2ce88e2c1066b6d67bccbc5#a59524aae3932fe4b2ce88e2c1066b6d67bccbc5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3819,6 +3819,7 @@ dependencies = [
  "arrow-cast",
  "arrow-ord",
  "arrow-schema",
+ "arrow-select",
  "arrow-string",
  "bincode",
  "bytes",

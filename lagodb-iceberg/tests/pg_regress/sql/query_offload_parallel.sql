@@ -279,8 +279,10 @@ GROUP BY key;
 
 -- ============================================================================
 -- Hash-join dynamic filters: the build side prunes probe files in serial
--- execution, filters probe batches in parallel execution, and skips opening
--- probe data files altogether when the runtime build input is empty.
+-- execution, pushes scalar bounds and late-materialization membership row
+-- filters into the provider in both serial and parallel execution, bypasses
+-- narrow key-only probes directly beneath the join, and skips opening probe
+-- data files altogether when the runtime build input is empty.
 -- ============================================================================
 
 ANALYZE many_files;
@@ -293,7 +295,7 @@ SELECT count(*), sum(l.id)
 FROM many_files AS l
 JOIN one_row AS s USING (key)
 $$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
-WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ExternalTableScanExec:';
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ExternalTableScanExec:|(dynamic_filter_(input|output)_rows|row_filter_rows_(evaluated|pruned)):';
 
 SET max_parallel_workers_per_gather = 2;
 SELECT btrim(ln) AS plan_line
@@ -302,11 +304,79 @@ SELECT count(*), sum(l.id)
 FROM many_files AS l
 JOIN one_row AS s USING (key)
 $$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
-WHERE ln ~ 'Execution Mode:|ParallelTableScanExec:|dynamic_filter_(input|output)_rows:';
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|ParallelTableScanExec:|(dynamic_filter_(input|output)_rows|row_filter_rows_(evaluated|pruned)):';
 
 SELECT count(*) AS rows, sum(l.id) AS id_sum
 FROM many_files AS l
 JOIN one_row AS s USING (key);
+
+-- A build side with a key gap ({0, 2}) bounds probe files to [0, 2] and leaves
+-- key = 1 rows for the provider's membership row filter. Projecting l.id and
+-- l.amount runs that row filter inside the provider (pruning 9 of 25 rows with
+-- zero outer residual filtering and returning Decimal payload values);
+-- projecting only l.key directly beneath HashJoinExec bypasses redundant
+-- provider probing without fabricating row-filter counts.
+CREATE TABLE two_keys (key integer) USING iceberg;
+INSERT INTO two_keys VALUES (0), (2);
+ANALYZE two_keys;
+
+SET max_parallel_workers_per_gather = 0;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(l.id), sum(l.amount)
+FROM many_files AS l
+JOIN two_keys AS s USING (key)
+$$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ExternalTableScanExec:|(dynamic_filter_(input|output)_rows|row_filter_rows_(evaluated|pruned)):';
+
+SET max_parallel_workers_per_gather = 2;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(l.id), sum(l.amount)
+FROM many_files AS l
+JOIN two_keys AS s USING (key)
+$$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|ParallelTableScanExec:|(dynamic_filter_(input|output)_rows|row_filter_rows_(evaluated|pruned)):';
+
+SELECT count(*) AS rows, sum(l.id) AS id_sum, sum(l.amount) AS amount_sum
+FROM many_files AS l
+JOIN two_keys AS s USING (key);
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT l.key, count(*)
+FROM many_files AS l
+JOIN two_keys AS s USING (key)
+GROUP BY l.key
+ORDER BY l.key
+$$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|ParallelTableScanExec:|(dynamic_filter_(input|output)_rows|row_filter_rows_(evaluated|pruned)):';
+
+SELECT l.key, count(*) AS rows
+FROM many_files AS l
+JOIN two_keys AS s USING (key)
+GROUP BY l.key
+ORDER BY l.key;
+
+DROP TABLE two_keys;
+
+-- Single-file multi-row table with a partial static filter and non-filter
+-- numeric payloads exercises compact Decimal32/Decimal64 decoding and
+-- Decimal128 widening after pre-transform filtering.
+CREATE TABLE compact_decimals (
+    id integer,
+    d32 numeric(9, 2),
+    d64 numeric(15, 2)
+) USING iceberg;
+INSERT INTO compact_decimals
+SELECT g,
+       (CASE WHEN g = 8 THEN NULL ELSE g + 0.25 END)::numeric(9, 2),
+       (CASE WHEN g = 8 THEN NULL ELSE g * 1000000000::bigint + 0.50 END)::numeric(15, 2)
+FROM generate_series(1, 10) AS g;
+SELECT count(*) AS rows, sum(d32) AS sum_d32, sum(d64) AS sum_d64
+FROM compact_decimals
+WHERE id > 5;
+DROP TABLE compact_decimals;
 
 SELECT btrim(ln) AS plan_line
 FROM pg_temp.explain_text($$

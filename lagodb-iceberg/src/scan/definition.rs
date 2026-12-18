@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use iceberg_lite::arrow::StaticFilterExecutionMode;
 use iceberg_lite::expr::Predicate;
 use iceberg_lite::overlay::SnapshotDelta;
-use iceberg_lite::scan::TableScan;
+use iceberg_lite::scan::{TableScan, TableScanBuilder};
 use iceberg_lite::spec::Schema as IcebergSchema;
 use iceberg_lite::table::Table;
 
@@ -114,6 +115,30 @@ impl ScanDefinition {
         field_ids: impl IntoIterator<Item = i32>,
         filter: Option<&Predicate>,
     ) -> IcebergResult<TableScan> {
+        Ok(self.scan_builder(field_ids, filter).build()?)
+    }
+
+    /// Builds a query-offload reader `TableScan` that decouples static
+    /// metadata pruning from Parquet `RowFilter` (`PostDecode`, keeping `Exact`
+    /// semantics via pre-transform vectorized post-filtering and tri-state RG
+    /// `FullyMatched` elision) and enables compact `Decimal32`/`Decimal64`
+    /// decoding before widening surviving rows.
+    pub(crate) fn build_offload_reader_scan(
+        &self,
+        field_ids: impl IntoIterator<Item = i32>,
+    ) -> IcebergResult<TableScan> {
+        Ok(self
+            .scan_builder(field_ids, None)
+            .with_static_filter_execution_mode(StaticFilterExecutionMode::PostDecode)
+            .with_compact_decimal_enabled(true)
+            .build()?)
+    }
+
+    fn scan_builder(
+        &self,
+        field_ids: impl IntoIterator<Item = i32>,
+        filter: Option<&Predicate>,
+    ) -> TableScanBuilder<'_> {
         let mut builder = self
             .table
             .scan()
@@ -164,6 +189,6 @@ impl ScanDefinition {
         if let Some(delta) = self.delta.as_ref() {
             builder = builder.with_delta(Arc::clone(delta));
         }
-        Ok(builder.build()?)
+        builder
     }
 }

@@ -7,12 +7,13 @@ use std::vec::IntoIter;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use lagodb_arrow::scan::{
-    RuntimePredicateUpdate, ScanStreamOptions, TableScanStream,
+    RuntimePredicateUpdate, ScanRowFilter, ScanStreamOptions, TableScanStream,
 };
 
 use crate::format::parquet::{
     ParquetBatchSource, ParquetBoundPredicate, ParquetColumnarBinding,
-    ParquetRuntimePredicateTranslator, ParquetSplit, ParquetSplits,
+    ParquetRuntimePredicateTranslator, ParquetScanFilterOptions, ParquetSplit,
+    ParquetSplits,
 };
 use crate::storage::StorageInput;
 
@@ -119,14 +120,20 @@ impl Stream {
         columns: &ScanColumns,
         splits: TaskSplits,
         filters: Box<[ParquetBoundPredicate]>,
+        row_filters: Vec<ScanRowFilter>,
         batch_rows: u64,
     ) -> Result<Self, Error> {
         let batch_size = usize::try_from(batch_rows)
             .map_err(|_| Error::BatchRowLimit { value: batch_rows })?;
-        let source = ParquetBatchSource::open_with_batch_size(
+        let filter_options = ParquetScanFilterOptions::offload(
+            Arc::clone(columns.schema()),
+            row_filters,
+        );
+        let source = ParquetBatchSource::open_with_options(
             splits,
             filters,
             batch_size,
+            filter_options,
             |file| columns.bind(file),
         )?;
         Ok(Self {

@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use bincode::Options;
+use lagodb_arrow::scan::WorkerStreamOptions;
 use lagodb_core::handles::RelationGuard;
 use lagodb_core::runtime_api::SourceWorkId;
 use pgrx::pg_sys;
@@ -15,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::fdw::{PlannedFormat, ResolvedForeignRelation};
 use crate::format::FormatKind;
-use crate::format::parquet::ParquetBoundPredicate;
+use crate::format::parquet::{
+    ParquetBoundPredicate, ParquetRuntimePredicateTranslator,
+};
 use crate::storage::{InputInventory, StorageInput};
 
 use super::BackendLocal;
@@ -100,7 +103,7 @@ impl WorkerSource {
     pub(super) fn open(
         &self,
         work_ids: &[SourceWorkId],
-        batch_rows: u64,
+        mut options: WorkerStreamOptions,
     ) -> Result<Stream, Error> {
         let mut splits = Vec::new();
         {
@@ -120,11 +123,23 @@ impl WorkerSource {
                 splits.extend(group.into_vec());
             }
         }
+        let filters = match options.take_runtime_predicate() {
+            Some(runtime_predicate) => {
+                let translated =
+                    ParquetRuntimePredicateTranslator::new(self.columns.schema())
+                        .translate(&runtime_predicate)?
+                        .into_predicate();
+                self.filters.iter().cloned().chain(translated).collect()
+            }
+            None => self.filters.clone(),
+        };
+        let maximum_batch_rows = options.maximum_batch_rows();
         Stream::open(
             &self.columns,
             TaskSplits::new(Rc::clone(self.input.get()), splits, None),
-            self.filters.clone(),
-            batch_rows,
+            filters,
+            options.take_row_filters(),
+            maximum_batch_rows,
         )
     }
 }

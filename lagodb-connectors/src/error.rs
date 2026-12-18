@@ -1,5 +1,6 @@
 //! Connector-domain errors and conversion at core execution boundaries.
 
+use std::collections::TryReserveError;
 use std::error::Error as StdError;
 
 use lagodb_arrow::ArrowConversionError;
@@ -163,6 +164,14 @@ pub(crate) enum ConnectorError {
 
     #[error(transparent)]
     StorageAcquire(Box<StorageAcquireError<StorageProfileError>>),
+
+    #[error("failed to reserve {bytes} bytes for {context}")]
+    OutOfMemory {
+        bytes: usize,
+        context: &'static str,
+        #[source]
+        source: TryReserveError,
+    },
 
     #[error(transparent)]
     Postgres(#[from] PgReportError),
@@ -358,6 +367,19 @@ impl ConnectorError {
         }
     }
 
+    #[inline]
+    pub(crate) const fn out_of_memory(
+        bytes: usize,
+        context: &'static str,
+        source: TryReserveError,
+    ) -> Self {
+        Self::OutOfMemory {
+            bytes,
+            context,
+            source,
+        }
+    }
+
     fn source_io_sql_error_code(
         error: &(dyn StdError + 'static),
     ) -> Option<PgSqlErrorCode> {
@@ -483,6 +505,7 @@ impl SqlStateError for ConnectorError {
             Self::TruncateNotImplemented => {
                 PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED
             }
+            Self::OutOfMemory { .. } => PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
             Self::Postgres(error) => error.sql_error_code(),
         }
     }
