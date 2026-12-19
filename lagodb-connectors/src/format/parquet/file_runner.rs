@@ -191,32 +191,35 @@ impl ParquetFileRunner {
             return Ok(None);
         }
 
-        // Conjuncts still `Partial` in some surviving row group: the only
-        // static conjuncts any run of this file evaluates row by row.
-        let mut partial_conjuncts: Vec<usize> = surviving
-            .iter()
-            .flat_map(|(_, partial)| partial.iter().copied())
-            .collect();
-        partial_conjuncts.sort_unstable();
-        partial_conjuncts.dedup();
-
-        let may_pre_filter = !physical_external.is_empty()
-            || (!options.row_filter_enabled && !partial_conjuncts.is_empty());
-        let compact = if options.compact_decimal_enabled && may_pre_filter {
-            Self::compact_decimal_plan(
-                &logical_metadata,
-                predicate.as_ref(),
-                &partial_conjuncts,
-                &physical_external,
-                binding_roots,
-            )?
+        let runs = Self::group_runs(surviving);
+        let compact = if options.compact_decimal_enabled {
+            // Conjuncts still `Partial` in some run: the only static
+            // conjuncts any run of this file evaluates row by row.
+            let mut partial_conjuncts: Vec<usize> = runs
+                .iter()
+                .flat_map(|run| run.partial_indices.iter().copied())
+                .collect();
+            partial_conjuncts.sort_unstable();
+            partial_conjuncts.dedup();
+            let may_pre_filter = !physical_external.is_empty()
+                || (!options.row_filter_enabled && !partial_conjuncts.is_empty());
+            if may_pre_filter {
+                Self::compact_decimal_plan(
+                    &logical_metadata,
+                    predicate.as_ref(),
+                    &partial_conjuncts,
+                    &physical_external,
+                    binding_roots,
+                )?
+            } else {
+                None
+            }
         } else {
             None
         };
 
         let has_non_external_payload = !physical_external.is_empty()
             && Self::has_non_external_payload(binding_roots, &physical_external);
-        let runs = Self::group_runs(surviving);
         let external_placements = vec![None; physical_external.len()];
         Ok(Some(Self {
             object,

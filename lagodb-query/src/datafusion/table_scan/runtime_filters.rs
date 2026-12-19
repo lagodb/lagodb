@@ -297,8 +297,10 @@ enum ConjunctRoute {
     /// A column-literal bound the pruning IR cannot hold (for example a
     /// floating-point literal): a cheap engine-side batch comparison.
     EngineBound,
-    /// A membership test or a mixed `OR` that only Arrow evaluation applies;
-    /// it may cross the provider row-filter callback.
+    /// Any other conjunct the provider cannot express, which only Arrow
+    /// evaluation applies (a membership test, a mixed `OR`, or a comparison
+    /// over an expression such as a cast); it may cross the provider
+    /// row-filter callback.
     RowFilter,
 }
 
@@ -431,9 +433,9 @@ fn compile_residual_slots(
     let mut unpushed_fixed = Vec::new();
     for entry in entries {
         for conjunct in entry.conjuncts {
-            // Scalar bounds stay cheap engine-side comparisons; only
-            // membership tests and mixed `OR`s cross the provider row-filter
-            // callback.
+            // Column-literal bounds stay cheap engine-side comparisons; only
+            // other conjuncts the provider cannot express cross the provider
+            // row-filter callback.
             match conjunct.route {
                 ConjunctRoute::ProviderBound => {
                     if !absorbs_bounds {
