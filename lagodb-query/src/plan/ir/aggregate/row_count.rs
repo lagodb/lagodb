@@ -35,6 +35,7 @@ impl QueryFragment {
         let QueryNode::Scan(scan) = aggregate.input() else {
             return None;
         };
-        (scan.filter().is_none() && scan.columns().is_empty()).then_some(scan.scan())
+        (scan.filters().next().is_none() && scan.columns().is_empty())
+            .then_some(scan.scan())
     }
 }

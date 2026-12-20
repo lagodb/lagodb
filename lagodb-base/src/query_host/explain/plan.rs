@@ -2,7 +2,6 @@
 
 use std::ffi::{CStr, CString};
 
-use lagodb_core::expr::ColumnRef;
 use lagodb_core::expr::explain::{FILTER, PUSHED_FILTER};
 use lagodb_core::query_contract::{ScanCost, ScanId, TableScanRouteKind};
 use lagodb_query::datafusion::{
@@ -10,7 +9,8 @@ use lagodb_query::datafusion::{
 };
 use lagodb_query::plan::{
     JoinType, PlanExplainNode, PlanExplainProperty, PlanExplainRelation,
-    PlannedTableScan, QueryFragment, QueryNode, SortComparison, SortDirection,
+    PlannedTableScan, QueryFragment, QueryNode, ScanNode, SortComparison,
+    SortDirection,
 };
 use pgrx::pg_sys;
 
@@ -149,7 +149,7 @@ impl<'a> QueryExplainPlan<'a> {
 
     fn node(&self, node: &QueryNode) -> PlanExplainNode {
         match node {
-            QueryNode::Scan(scan) => self.scan(scan.scan(), scan.columns()),
+            QueryNode::Scan(scan) => self.scan(scan, node),
             QueryNode::Join(join) => {
                 let join_type = match join.join_type() {
                     JoinType::Inner => "Inner",
@@ -451,7 +451,8 @@ impl<'a> QueryExplainPlan<'a> {
         }
     }
 
-    fn scan(&self, scan: ScanId, columns: &[ColumnRef]) -> PlanExplainNode {
+    fn scan(&self, scan_node: &ScanNode, node: &QueryNode) -> PlanExplainNode {
+        let (scan, columns) = (scan_node.scan(), scan_node.columns());
         let metadata = &self.scans[scan.index()];
         let route_label = match metadata.route_kind {
             TableScanRouteKind::AccessMethod => "Access Method",
@@ -516,6 +517,14 @@ impl<'a> QueryExplainPlan<'a> {
                     pushed.to_string_lossy(),
                 ));
             }
+        }
+        // A shared CTE's derived condition has no PostgreSQL expression; it
+        // is rendered from the plan's own.
+        if let Some(derived) = scan_node.derived_filter() {
+            properties.push(PlanExplainNode::property(
+                "Derived Filter",
+                self.expressions.expression_from(derived, node).to_string(),
+            ));
         }
         if self.options.analyze
             && let Some(metrics) = self.metrics

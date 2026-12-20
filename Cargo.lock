@@ -3923,6 +3923,7 @@ dependencies = [
  "bytes",
  "datafusion",
  "datafusion-distributed",
+ "datafusion-functions-aggregate-common",
  "datafusion-proto",
  "futures",
  "hyper-util",

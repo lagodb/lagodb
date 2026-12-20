@@ -33,8 +33,9 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_expr::NullState;
 use datafusion::physical_expr::aggregate::utils::DecimalAverager;
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::filtered_null_mask;
 
-use super::decimal_sum::{add_values, numeric_overflow, state_nulls};
+use super::decimal_sum::{add_values, numeric_overflow};
 
 pub(super) const NAME: &str = "lagodb_decimal_average";
 
@@ -391,7 +392,7 @@ impl GroupsAccumulator for CheckedGroupAverages {
         opt_filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
         let values = values[0].as_primitive::<Decimal256Type>();
-        let nulls = state_nulls(values.nulls(), opt_filter);
+        let nulls = filtered_null_mask(opt_filter, values);
         Ok(self.state_arrays(
             vec![1; values.len()].into(),
             values.values().clone(),

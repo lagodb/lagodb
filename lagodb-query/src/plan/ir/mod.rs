@@ -18,8 +18,8 @@ mod topology;
 mod window;
 
 pub use aggregate::{
-    AggCall, AggregateArguments, AggregateKind, AggregateNode, AggregateOrderExpr,
-    GroupExpr, GroupingCall, GroupingSets,
+    AggCall, AggregateArguments, AggregateDecomposition, AggregateKind,
+    AggregateNode, AggregateOrderExpr, GroupExpr, GroupingCall, GroupingSets,
 };
 pub use cte::{CteDefinition, CteNode, CteScanNode};
 pub use decimal::{DecimalOperator, DecimalRounding, FixedDecimalType};
@@ -111,6 +111,7 @@ pub struct ScanNode {
     scan: ScanId,
     columns: Box<[ColumnRef]>,
     filter: Option<ExecutionExpr>,
+    derived_filter: Option<ExecutionExpr>,
     estimated_rows: RowEstimate,
     estimated_width: i32,
 }
@@ -120,6 +121,7 @@ impl ScanNode {
         scan: ScanId,
         columns: Box<[ColumnRef]>,
         filter: Option<ExecutionExpr>,
+        derived_filter: Option<ExecutionExpr>,
         estimated_rows: f64,
         estimated_width: i32,
     ) -> Result<Self, QueryPlanError> {
@@ -127,6 +129,7 @@ impl ScanNode {
             scan,
             columns,
             filter,
+            derived_filter,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
             estimated_width,
         })
@@ -145,6 +148,20 @@ impl ScanNode {
     #[inline]
     pub const fn filter(&self) -> Option<&ExecutionExpr> {
         self.filter.as_ref()
+    }
+
+    /// The condition a shared CTE's references imply on the rows they read,
+    /// which the scan filters by with [`Self::filter`]. PostgreSQL's plan has
+    /// no such filter, so its estimates exclude it.
+    #[inline]
+    pub const fn derived_filter(&self) -> Option<&ExecutionExpr> {
+        self.derived_filter.as_ref()
+    }
+
+    /// Every condition the scan filters by: its own, then the derived one.
+    /// Only the plan codec and EXPLAIN tell the two apart.
+    pub fn filters(&self) -> impl Iterator<Item = &ExecutionExpr> {
+        self.filter.iter().chain(&self.derived_filter)
     }
 
     /// PostgreSQL's estimate of rows leaving this scan's restrictions.
@@ -304,6 +321,12 @@ impl QueryFragment {
     /// The relation tree the output projection reads.
     pub(crate) fn relation_root(&self) -> Option<&QueryNode> {
         Some(self.output_project()?.input())
+    }
+
+    /// Whether the fragment defines CTEs: one Cte node over its whole
+    /// relation tree, directly below the output projection (`topology`).
+    pub(crate) fn has_ctes(&self) -> bool {
+        matches!(self.relation_root(), Some(QueryNode::Cte(_)))
     }
 
     /// Whether the validated operator tree contains a HAVING: the query's,

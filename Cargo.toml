@@ -39,6 +39,7 @@ datafusion-distributed = {
     features = ["grpc"],
 }
 datafusion-proto = { version = "=56.0.0", default-features = false }
+datafusion-functions-aggregate-common = { version = "=56.0.0", default-features = false }
 pgrx = { version = "=0.20.1" }
 pgrx-pg-config = { version = "=0.20.1" }
 pgrx-pg-sys = { version = "=0.20.1" }

@@ -33,7 +33,9 @@ use pgrx::pg_sys;
 use super::node::HavingScalar;
 use super::subquery::{DerivedEstimate, DerivedExit};
 use super::{PlannedRelationTree, RelationNode, RelationTreePlanner};
-use crate::query_host::planning::aggregate_stage::AggregateStageBuilder;
+use crate::query_host::planning::aggregate_stage::{
+    AggregateParts, AggregateStageBuilder,
+};
 use crate::query_host::planning::expression::{
     ExpressionScope, OutputValue, PredicateDomain, QueryExpressionPlanner,
 };
@@ -343,7 +345,10 @@ impl RelationTreePlanner {
                 continue;
             };
             let value_type = direct.value_type();
-            let forward = ExecutionExpr::Output(direct.output());
+            // The output as its consumers read it, in its fixed decimal type
+            // if it has one, so a predicate moved through the projection
+            // reads the same value ([`OutputValue::value`]).
+            let forward = direct.value().clone();
             if exit == DerivedExit::Always {
                 let output = self.allocate_output();
                 computed.push(ProjectExpr::new(forward, value_type, output, true));
@@ -441,17 +446,14 @@ impl RelationTreePlanner {
         reads: &[*mut pg_sys::Expr],
     ) -> Option<UpperRelation> {
         let having_qual = unsafe { (*(*root).parse).havingQual };
-        let groups = unsafe {
-            AggregateStageBuilder::estimate_query_groups(
-                root,
-                input.node.estimated_rows(),
-            )
-        };
+        let rows = input.node.estimated_rows();
         let init_plans = unsafe { self.build_having_init_plans(root) }?;
         let first_output = self.next_output;
         let mut stage =
             AggregateStageBuilder::new(root, &mut self.expressions, first_output);
         unsafe { stage.add_query_groups() }?;
+        let groups = unsafe { stage.estimate_query_groups(rows) };
+        let finest_groups = unsafe { stage.estimate_finest_groups(rows) };
         let mut scalars = Vec::with_capacity(init_plans.len());
         for plan in init_plans {
             scalars.push((plan.plan_id, plan.node, plan.value.output()));
@@ -486,7 +488,21 @@ impl RelationTreePlanner {
         }
         let non_null = parts.non_null_outputs().collect();
         let float_keys = parts.groups_floats();
-        let mut node = RelationNode::aggregate(input.node, parts, groups);
+        let split = finest_groups.and_then(|finest_groups| {
+            self.split_grouping_sets(&parts, rows, finest_groups)
+        });
+        let mut node = match split {
+            Some((finest, sets, finest_groups)) => RelationNode::aggregate(
+                RelationNode::aggregate(input.node, finest, finest_groups),
+                sets,
+                groups,
+            ),
+            None => {
+                let (input, parts) =
+                    unsafe { self.eager_aggregate(root, input.node, parts) };
+                RelationNode::aggregate(input, parts, groups)
+            }
+        };
         if let Some(predicate) = having {
             let estimated_rows = unsafe { UpperStage::GroupAgg.rows(root) }?;
             // A scalar's position among the InitPlans the tree computes
@@ -512,6 +528,28 @@ impl RelationTreePlanner {
             non_null,
             float_keys,
         })
+    }
+
+    /// The level's grouping-set aggregate `parts` over `rows` input rows in
+    /// two stages ([`AggregateParts::split_grouping_sets`]), with the first
+    /// stage's `finest_groups` estimated groups, when they hash fewer rows.
+    /// The engine's grouping-set aggregate hashes each input row once per
+    /// set, `K * N` for `K` sets; the two stages hash each input row once
+    /// into the finest groups, and each of their `G` groups once per set,
+    /// `N + K * G`.
+    fn split_grouping_sets(
+        &mut self,
+        parts: &AggregateParts,
+        rows: f64,
+        finest_groups: f64,
+    ) -> Option<(AggregateParts, AggregateParts, f64)> {
+        let sets = parts.grouping_set_count()? as f64;
+        if rows + sets * finest_groups >= sets * rows {
+            return None;
+        }
+        let (finest, grouped) =
+            self.with_outputs(|allocate| parts.split_grouping_sets(allocate))?;
+        Some((finest, grouped, finest_groups))
     }
 
     /// The Window over `input` computing the WindowFuncs `reads` and the run

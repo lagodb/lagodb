@@ -1,8 +1,8 @@
 //! CTEs of a parallel run, each computed once for all its readers.
 //!
-//! The serial engine runs a CTE's body once in DataFusion's
-//! `MaterializedCteExec`, which buffers it in the leader's memory for every
-//! scan. Parallel tasks run in other processes, so a parallel plan computes
+//! The serial engine runs a CTE's body once in `SerialCteExec`, which
+//! buffers it in the leader's memory for every scan. Parallel tasks run in
+//! other processes, so a parallel plan computes
 //! each definition in a pre-stage of its own instead: a distributed plan
 //! whose tasks write the body's rows to the run's [`SharedFiles`]
 //! ([`CteWriteExec`]), one bucketed run per non-empty partition, and report

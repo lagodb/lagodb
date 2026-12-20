@@ -776,7 +776,7 @@ RESET lagodb.query_offload_parallel_min_scan_rows;
 -- A materialized CTE read more than once buffers its body past work_mem into
 -- PostgreSQL temporary files and replays those runs for each consumer scan.
 SELECT jsonb_path_exists(plan,
-           '$.** ? (@."Node Type" == "MaterializedCteExec"
+           '$.** ? (@."Node Type" == "SerialCteExec"
                    && @."Metric: spill_count" > 0)')
            AS cte_spilled
 FROM pg_temp.explain_json($$

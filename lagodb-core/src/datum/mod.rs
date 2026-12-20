@@ -38,7 +38,8 @@ pub use numeric::{
     Decimal128ComparisonValue, Decimal128NumericCodec, Decimal128NumericDecoder,
     Decimal256NumericCodec, DecimalCodecError, NumericCoefficientWidth,
     NumericRounding, NumericScaledDomain, NumericScaledValue, NumericTypmod,
-    numeric_from_float, numeric_precision_scale, numeric_typmod,
+    numeric_from_float, numeric_is_nonzero_finite, numeric_precision_scale,
+    numeric_typmod,
 };
 pub use pg_type::{PgCompositeField, PgType};
 pub use temporal::{

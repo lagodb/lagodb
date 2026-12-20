@@ -17,19 +17,33 @@ impl AggregateKind {
         matches!(self, Self::ArrayAgg | Self::StringAgg)
     }
 
+    /// The kind of the call `function_oid` over `arguments`: its function's
+    /// kind ([`Self::for_function`]), given the arguments its PostgreSQL
+    /// signature takes.
     pub(super) fn classify(
         function_oid: pg_sys::Oid,
         arguments: &AggregateArguments,
-    ) -> Result<AggregateKind, QueryPlanError> {
-        match u32::from(function_oid) {
-            pg_sys::F_COUNT_ if matches!(arguments, AggregateArguments::None) => {
-                Ok(AggregateKind::Count)
+    ) -> Result<Self, QueryPlanError> {
+        let kind = Self::for_function(function_oid)
+            .ok_or(QueryPlanError::UnsupportedAggregate)?;
+        let accepted = match u32::from(function_oid) {
+            pg_sys::F_COUNT_ => matches!(arguments, AggregateArguments::None),
+            pg_sys::F_STRING_AGG_TEXT_TEXT => {
+                matches!(arguments, AggregateArguments::StringAgg { .. })
             }
-            pg_sys::F_COUNT_ANY
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::Count)
-            }
+            _ => matches!(arguments, AggregateArguments::Unary(_)),
+        };
+        if !accepted {
+            return Err(QueryPlanError::UnsupportedAggregate);
+        }
+        Ok(kind)
+    }
+
+    /// The kind of the aggregate function `function_oid`, `None` for one the
+    /// engine does not compute.
+    pub(super) const fn for_function(function_oid: pg_sys::Oid) -> Option<Self> {
+        Some(match function_oid.to_u32() {
+            pg_sys::F_COUNT_ | pg_sys::F_COUNT_ANY => Self::Count,
             pg_sys::F_MIN_INT2
             | pg_sys::F_MIN_INT4
             | pg_sys::F_MIN_INT8
@@ -39,11 +53,7 @@ impl AggregateKind {
             | pg_sys::F_MIN_DATE
             | pg_sys::F_MIN_TIME
             | pg_sys::F_MIN_TIMESTAMP
-            | pg_sys::F_MIN_TIMESTAMPTZ
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::Min)
-            }
+            | pg_sys::F_MIN_TIMESTAMPTZ => Self::Min,
             pg_sys::F_MAX_INT2
             | pg_sys::F_MAX_INT4
             | pg_sys::F_MAX_INT8
@@ -53,39 +63,19 @@ impl AggregateKind {
             | pg_sys::F_MAX_DATE
             | pg_sys::F_MAX_TIME
             | pg_sys::F_MAX_TIMESTAMP
-            | pg_sys::F_MAX_TIMESTAMPTZ
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::Max)
-            }
+            | pg_sys::F_MAX_TIMESTAMPTZ => Self::Max,
             pg_sys::F_SUM_INT2
             | pg_sys::F_SUM_INT4
             | pg_sys::F_SUM_INT8
             | pg_sys::F_SUM_FLOAT4
-            | pg_sys::F_SUM_FLOAT8
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::Sum)
-            }
+            | pg_sys::F_SUM_FLOAT8 => Self::Sum,
             pg_sys::F_AVG_INT2
             | pg_sys::F_AVG_INT4
             | pg_sys::F_AVG_INT8
             | pg_sys::F_AVG_FLOAT4
-            | pg_sys::F_AVG_FLOAT8
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::Average)
-            }
-            pg_sys::F_SUM_NUMERIC
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::NumericSum)
-            }
-            pg_sys::F_AVG_NUMERIC
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::NumericAverage)
-            }
+            | pg_sys::F_AVG_FLOAT8 => Self::Average,
+            pg_sys::F_SUM_NUMERIC => Self::NumericSum,
+            pg_sys::F_AVG_NUMERIC => Self::NumericAverage,
             pg_sys::F_VARIANCE_INT2
             | pg_sys::F_VARIANCE_INT4
             | pg_sys::F_VARIANCE_INT8
@@ -95,20 +85,12 @@ impl AggregateKind {
             | pg_sys::F_VAR_SAMP_INT4
             | pg_sys::F_VAR_SAMP_INT8
             | pg_sys::F_VAR_SAMP_FLOAT4
-            | pg_sys::F_VAR_SAMP_FLOAT8
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::VarianceSample)
-            }
+            | pg_sys::F_VAR_SAMP_FLOAT8 => Self::VarianceSample,
             pg_sys::F_VAR_POP_INT2
             | pg_sys::F_VAR_POP_INT4
             | pg_sys::F_VAR_POP_INT8
             | pg_sys::F_VAR_POP_FLOAT4
-            | pg_sys::F_VAR_POP_FLOAT8
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::VariancePopulation)
-            }
+            | pg_sys::F_VAR_POP_FLOAT8 => Self::VariancePopulation,
             pg_sys::F_STDDEV_INT2
             | pg_sys::F_STDDEV_INT4
             | pg_sys::F_STDDEV_INT8
@@ -118,42 +100,18 @@ impl AggregateKind {
             | pg_sys::F_STDDEV_SAMP_INT4
             | pg_sys::F_STDDEV_SAMP_INT8
             | pg_sys::F_STDDEV_SAMP_FLOAT4
-            | pg_sys::F_STDDEV_SAMP_FLOAT8
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::StddevSample)
-            }
+            | pg_sys::F_STDDEV_SAMP_FLOAT8 => Self::StddevSample,
             pg_sys::F_STDDEV_POP_INT2
             | pg_sys::F_STDDEV_POP_INT4
             | pg_sys::F_STDDEV_POP_INT8
             | pg_sys::F_STDDEV_POP_FLOAT4
-            | pg_sys::F_STDDEV_POP_FLOAT8
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::StddevPopulation)
-            }
-            pg_sys::F_BOOL_AND | pg_sys::F_EVERY
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::BoolAnd)
-            }
-            pg_sys::F_BOOL_OR
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::BoolOr)
-            }
-            pg_sys::F_ARRAY_AGG_ANYNONARRAY
-                if matches!(arguments, AggregateArguments::Unary(_)) =>
-            {
-                Ok(AggregateKind::ArrayAgg)
-            }
-            pg_sys::F_STRING_AGG_TEXT_TEXT
-                if matches!(arguments, AggregateArguments::StringAgg { .. }) =>
-            {
-                Ok(AggregateKind::StringAgg)
-            }
-            _ => Err(QueryPlanError::UnsupportedAggregate),
-        }
+            | pg_sys::F_STDDEV_POP_FLOAT8 => Self::StddevPopulation,
+            pg_sys::F_BOOL_AND | pg_sys::F_EVERY => Self::BoolAnd,
+            pg_sys::F_BOOL_OR => Self::BoolOr,
+            pg_sys::F_ARRAY_AGG_ANYNONARRAY => Self::ArrayAgg,
+            pg_sys::F_STRING_AGG_TEXT_TEXT => Self::StringAgg,
+            _ => return None,
+        })
     }
 }
 

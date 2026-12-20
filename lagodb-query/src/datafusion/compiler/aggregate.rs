@@ -1,9 +1,8 @@
 //! Shared aggregate expression lowering for admission and execution.
 
-use std::sync::Arc;
-
 use arrow_schema::DataType;
 use datafusion::common::{Column, DFSchema, DataFusionError};
+use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::expr_fn::{
     array_agg, avg, bool_and, bool_or, count, max, min, stddev, stddev_pop, sum,
     var_pop, var_sample,
@@ -11,11 +10,11 @@ use datafusion::functions_aggregate::expr_fn::{
 use datafusion::functions_aggregate::grouping::grouping_udaf;
 use datafusion::logical_expr::expr::{AggregateFunction, GroupingSet, Sort};
 use datafusion::logical_expr::expr_fn::cast;
-use datafusion::logical_expr::{Expr, ScalarUDF, lit};
+use datafusion::logical_expr::{Expr, lit};
 use pgrx::pg_sys;
 
 use crate::datafusion::{
-    decimal_average, decimal_sum, postgres_string_agg, real_sum,
+    average_combine, decimal_average, decimal_sum, postgres_string_agg, real_sum,
 };
 use crate::plan::{
     AggCall, AggregateKind, AggregateNode, ExecutionExpr, FixedDecimalType,
@@ -70,15 +69,32 @@ impl DataFusionLogicalPlanCompiler<'_> {
             .collect()
     }
 
-    /// Adapt a native aggregate result before parent expressions consume it.
-    /// Planning applies the same UDF to infer the adapted type; execution calls
-    /// it after aggregation, without changing partial or final aggregate state.
+    /// `value`, the aggregate's native result, adapted before parent
+    /// expressions consume it, or `None` when it is consumed as it is.
+    /// Execution adapts it after aggregation, without changing partial or
+    /// final aggregate state: SUM(real) rounds to `float4`, a combined
+    /// COUNT is 0 over no partial count, and a combined NUMERIC SUM returns
+    /// to its partial sums' type, which holds every sum of the original
+    /// input ([`AggCall::decompose`]), from the checked SUM's widest one.
     pub(in crate::datafusion) fn aggregate_result_adapter(
         aggregate: &AggCall,
-    ) -> Option<Arc<ScalarUDF>> {
-        (aggregate.kind() == AggregateKind::Sum
-            && aggregate.result_type().type_oid == pg_sys::FLOAT4OID)
-            .then(real_sum::result)
+        value: Expr,
+    ) -> Option<Expr> {
+        if aggregate.kind() == AggregateKind::Sum
+            && aggregate.result_type().type_oid == pg_sys::FLOAT4OID
+        {
+            return Some(real_sum::result().call(vec![value]));
+        }
+        if !aggregate.is_combine() {
+            return None;
+        }
+        match aggregate.kind() {
+            AggregateKind::Count => Some(coalesce(vec![value, lit(0_i64)])),
+            AggregateKind::NumericSum => aggregate
+                .numeric_sum_type()
+                .map(|decimal| cast(value, decimal.data_type())),
+            _ => None,
+        }
     }
 
     pub(in crate::datafusion) fn aggregate(
@@ -103,6 +119,9 @@ impl DataFusionLogicalPlanCompiler<'_> {
             .argument()
             .map(|argument| expressions.compile(argument))
             .transpose()?;
+        if aggregate.is_combine() {
+            return Self::combine_function(aggregate, argument, expressions);
+        }
         let expression = match (aggregate.kind(), argument) {
             (AggregateKind::Count, None) => count(lit(1_i64)),
             (AggregateKind::Count, Some(argument)) => count(argument),
@@ -175,6 +194,41 @@ impl DataFusionLogicalPlanCompiler<'_> {
             }
         };
         Ok(expression)
+    }
+
+    /// The aggregate combining `partial`, the partial results of a finer
+    /// grouping ([`AggCall::decompose`]), in the same accumulators as the
+    /// original call: a COUNT sums its partial counts, a SUM its partial
+    /// sums (`sum(real)` its `float8` ones, rounded once by the result
+    /// adapter), MIN and MAX their partial extremes, and AVG divides the sum
+    /// of its `float8` partial sums by the sum of its partial counts.
+    fn combine_function(
+        aggregate: &AggCall,
+        partial: Option<Expr>,
+        expressions: &DataFusionExpressionCompiler<'_>,
+    ) -> Result<Expr, DataFusionPlanError> {
+        let invalid = || {
+            DataFusionPlanError::from(DataFusionError::Plan(
+                "invalid combined aggregate".to_owned(),
+            ))
+        };
+        let partial = partial.ok_or_else(invalid)?;
+        Ok(match aggregate.kind() {
+            AggregateKind::Count => sum(partial),
+            AggregateKind::Min => min(partial),
+            AggregateKind::Max => max(partial),
+            AggregateKind::Sum if aggregate.int8_sum_decimal().is_some() => {
+                decimal_sum::sum(partial)
+            }
+            AggregateKind::Sum => sum(partial),
+            AggregateKind::NumericSum => decimal_sum::sum(partial),
+            AggregateKind::Average => {
+                let count =
+                    aggregate.arguments().combined_count().ok_or_else(invalid)?;
+                average_combine::average(partial, expressions.compile(count)?)
+            }
+            _ => return Err(invalid()),
+        })
     }
 
     /// A decimal aggregate result must have the fixed type planning gave it

@@ -89,6 +89,7 @@ impl RelationTreePlanner {
             scan: binding.scan,
             relation: binding.relation,
             filter,
+            derived_filter: Vec::new(),
             estimated_rows: unsafe { Self::leaf_rows(root, relation, &restrictions) },
         });
         unsafe { self.wrap_leaf_restrictions(root, relation, scan, restrictions) }

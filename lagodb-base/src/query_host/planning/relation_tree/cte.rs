@@ -31,6 +31,7 @@ use pgrx::pg_sys;
 
 use super::node::{PlannedCte, RelationNode};
 use super::set_operation::DerivedRows;
+use super::shared_cte::ReferenceFilters;
 use super::subquery::DerivedEstimate;
 use super::{RelationBinding, RelationTreePlanner};
 use crate::query_host::planning::candidate::CteRelation;
@@ -47,6 +48,39 @@ pub(super) struct CteCatalog {
 }
 
 impl CteCatalog {
+    /// Filter the body of each shared CTE by the condition its references'
+    /// filters imply (`shared_cte.rs`). Runs once every reference is in
+    /// `root`'s tree.
+    pub(super) unsafe fn restrict_shared(&mut self, root: &RelationNode) {
+        // A CTE's body reads only CTEs before it: restricting the later ones
+        // first adds their conditions to the filters of the references they
+        // read.
+        for index in (0..self.definitions.len()).rev() {
+            // `MATERIALIZED` keeps PostgreSQL's evaluation boundary.
+            // SAFETY: the definition is a node of the query PostgreSQL is
+            // planning, alive for the whole planning call.
+            if unsafe { (*self.relations[index].definition).ctematerialized }
+                == pg_sys::CTEMaterialize::CTEMaterializeAlways
+            {
+                continue;
+            }
+            let columns = self.definitions[index]
+                .columns
+                .iter()
+                .map(|column| column.value().clone())
+                .collect();
+            let mut filters =
+                ReferenceFilters::new(CteId::from_index(index), columns);
+            let mut complete = filters.collect(root);
+            for other in &self.definitions {
+                complete &= filters.collect(&other.body);
+            }
+            if complete {
+                filters.restrict(&mut self.definitions[index].body);
+            }
+        }
+    }
+
     fn find(&self, plan_id: i32) -> Option<CteId> {
         self.relations
             .iter()

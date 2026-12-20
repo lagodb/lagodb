@@ -90,10 +90,16 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                         index: scan.scan().index(),
                     },
                 )?;
-                let predicate = scan
-                    .filter()
-                    .map(|predicate| expressions.compile(predicate))
-                    .transpose()?;
+                // A shared CTE's derived condition filters with the scan's
+                // own, so the provider prunes by both.
+                let mut predicate = None;
+                for filter in scan.filters() {
+                    let filter = expressions.compile(filter)?;
+                    predicate = Some(match predicate {
+                        Some(predicate) => Expr::and(predicate, filter),
+                        None => filter,
+                    });
+                }
                 binding.plan(predicate).map_err(Into::into)
             }
             QueryNode::Aggregate(aggregate) => {
@@ -127,17 +133,15 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                     }
                     None => input.aggregate(groups, aggregates)?,
                 };
+                // Adapt results after native partial/final aggregation and
+                // before any parent HAVING or expression.
                 for call in aggregate.aggregates() {
-                    Self::check_decimal_result(call, output.schema())?;
-                }
-                // Finalize only SUM(real), after native partial/final
-                // aggregation and before any parent HAVING or expression.
-                for call in aggregate.aggregates() {
-                    if let Some(adapter) = Self::aggregate_result_adapter(call) {
-                        let name =
-                            DataFusionExpressionCompiler::output_name(call.output());
-                        let value = Expr::Column(Column::from_name(&name));
-                        let replacement = adapter.call(vec![value]).alias(&name);
+                    let name =
+                        DataFusionExpressionCompiler::output_name(call.output());
+                    let value = Expr::Column(Column::from_name(&name));
+                    if let Some(adapted) = Self::aggregate_result_adapter(call, value)
+                    {
+                        let replacement = adapted.alias(&name);
                         let projection = output
                             .schema()
                             .columns()
@@ -152,6 +156,9 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                             .collect::<Vec<_>>();
                         output = output.project(projection)?;
                     }
+                }
+                for call in aggregate.aggregates() {
+                    Self::check_decimal_result(call, output.schema())?;
                 }
                 output
                     .alias(DataFusionExpressionCompiler::output_relation())

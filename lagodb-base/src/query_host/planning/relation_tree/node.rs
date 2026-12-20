@@ -1,6 +1,6 @@
 //! Planner relation-tree nodes and late scan materialization.
 
-use lagodb_core::expr::ColumnRef;
+use lagodb_core::expr::{ColumnRef, ExprType};
 use lagodb_core::query_contract::{
     CteId, OutputId, RelationInstanceId, ScalarId, ScanId,
 };
@@ -149,11 +149,13 @@ pub(super) enum RelationNode {
     },
     /// A set operation over derived relations: exit projections of their
     /// own planner scopes, or nested set operations. Ancestors read only its
-    /// outputs, one per column.
+    /// outputs, one per column, each in the engine type of its
+    /// `execution_types` entry, which every input's column has.
     SetOperation {
         kind: SetOperationKind,
         inputs: Vec<Self>,
         outputs: Box<[OutputId]>,
+        execution_types: Box<[ExprType]>,
         estimated_rows: f64,
         estimated_width: i32,
     },
@@ -191,6 +193,10 @@ pub(super) struct RelationScan {
     pub(super) scan: ScanId,
     pub(super) relation: ScannableRelation,
     pub(super) filter: Option<RelationScanFilter>,
+    /// Conjuncts a shared CTE's references imply (`shared_cte`), which hold
+    /// on every row a reference keeps; the scan filters by them with its own
+    /// filter.
+    pub(super) derived_filter: Vec<ExecutionExpr>,
     pub(super) estimated_rows: f64,
 }
 
@@ -221,6 +227,71 @@ impl RelationNode {
             }
             Self::SetOperation { estimated_rows, .. }
             | Self::CteScan { estimated_rows, .. } => *estimated_rows,
+        }
+    }
+
+    /// Replace this node by `wrap` of it, such as a new parent over it.
+    pub(super) fn wrap(&mut self, wrap: impl FnOnce(Self) -> Self) {
+        let node = std::mem::replace(self, Self::placeholder());
+        *self = wrap(node);
+    }
+
+    /// A node with no input and no output, which holds this node's place
+    /// while [`Self::wrap`] builds its replacement.
+    fn placeholder() -> Self {
+        Self::SetOperation {
+            kind: SetOperationKind::UnionAll,
+            inputs: Vec::new(),
+            outputs: Box::new([]),
+            execution_types: Box::new([]),
+            estimated_rows: 0.0,
+            estimated_width: 0,
+        }
+    }
+
+    /// Call `visit` with each input of this node, including the relations of
+    /// the scalar subqueries a HAVING reads.
+    pub(super) fn for_each_child(&self, visit: &mut dyn FnMut(&Self)) {
+        match self {
+            Self::Scan(_) | Self::CteScan { .. } => {}
+            Self::Join { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Self::Having { input, scalars, .. } => {
+                visit(input);
+                for scalar in scalars {
+                    visit(&scalar.node);
+                }
+            }
+            Self::Filter { input, .. }
+            | Self::Aggregate { input, .. }
+            | Self::Window { input, .. }
+            | Self::Project { input, .. }
+            | Self::Subquery { input, .. } => visit(input),
+            Self::SetOperation { inputs, .. } => {
+                for input in inputs {
+                    visit(input);
+                }
+            }
+        }
+    }
+
+    /// The scan `scan` among the scans this subtree emits.
+    pub(super) fn find_scan(&self, scan: ScanId) -> Option<&RelationScan> {
+        match self {
+            Self::Scan(node) => (node.scan == scan).then_some(node),
+            Self::Join { left, right, .. } => {
+                left.find_scan(scan).or_else(|| right.find_scan(scan))
+            }
+            Self::Filter { input, .. } => input.find_scan(scan),
+            Self::Having { .. }
+            | Self::Aggregate { .. }
+            | Self::Window { .. }
+            | Self::Project { .. }
+            | Self::SetOperation { .. }
+            | Self::CteScan { .. }
+            | Self::Subquery { .. } => None,
         }
     }
 
@@ -421,11 +492,13 @@ impl RelationNode {
                 if destination.replace(planned).is_some() {
                     return None;
                 }
+                let derived_filter = Self::and(scan.derived_filter);
                 Some(QueryNode::Scan(
                     ScanNode::new(
                         scan.scan,
                         columns.into_boxed_slice(),
                         exact_filter,
+                        derived_filter,
                         scan.estimated_rows,
                         estimated_width,
                     )
@@ -575,6 +648,7 @@ impl RelationNode {
                 outputs,
                 estimated_rows,
                 estimated_width,
+                ..
             } => {
                 let inputs = inputs
                     .into_iter()

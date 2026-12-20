@@ -41,6 +41,7 @@ use datafusion::logical_expr::{
     ReversedUDAF, Signature, Volatility,
 };
 use datafusion::physical_expr::NullState;
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::filtered_null_mask;
 
 use super::error::QueryExecutionError;
 
@@ -300,21 +301,6 @@ pub(super) fn add_values<A: SumInput<S>, S: SumType>(
     }
 }
 
-/// The validity of a state built row by row from `values`: NULL where the
-/// value is NULL or `opt_filter` drops the row.
-pub(super) fn state_nulls(
-    values: Option<&NullBuffer>,
-    opt_filter: Option<&BooleanArray>,
-) -> Option<NullBuffer> {
-    let filter = opt_filter.map(|filter| {
-        NullBuffer::new(match filter.nulls() {
-            Some(valid) => valid.inner() & filter.values(),
-            None => filter.values().clone(),
-        })
-    });
-    NullBuffer::union(values, filter.as_ref())
-}
-
 /// The SUM of an aggregate without groups.
 #[derive(Debug)]
 struct CheckedSum<T, S: ArrowPrimitiveType> {
@@ -470,7 +456,7 @@ impl<T: SumInput<S>, S: SumType> GroupsAccumulator for CheckedGroupSums<T, S> {
         opt_filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
         let values = values[0].as_primitive::<T>();
-        let nulls = state_nulls(values.nulls(), opt_filter);
+        let nulls = filtered_null_mask(opt_filter, values);
         Ok(vec![self.sum_array(T::state_values(values), nulls)])
     }
 

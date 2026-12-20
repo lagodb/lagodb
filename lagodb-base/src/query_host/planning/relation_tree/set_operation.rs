@@ -23,7 +23,7 @@
 
 use lagodb_core::expr::ExprType;
 use lagodb_core::query_contract::OutputId;
-use lagodb_query::plan::{BpcharWidth, ExecutionExpr, ProjectExpr, SetOperationKind};
+use lagodb_query::plan::{BpcharWidth, ProjectExpr, SetOperationKind};
 use pgrx::pg_sys;
 
 use super::subquery::{DerivedEstimate, DerivedExit};
@@ -404,7 +404,7 @@ impl RelationTreePlanner {
                 .get(usize::try_from(attno).ok()?.checked_sub(1)?)?;
             let output = self.allocate_output();
             expressions.push(ProjectExpr::new(
-                ExecutionExpr::Output(column.output()),
+                column.value().clone(),
                 column.value_type(),
                 output,
                 true,
@@ -457,6 +457,10 @@ impl RelationTreePlanner {
                 kind,
                 inputs: inputs.into_iter().map(|input| input.node).collect(),
                 outputs: columns.iter().map(OutputValue::output).collect(),
+                execution_types: columns
+                    .iter()
+                    .map(OutputValue::execution_type)
+                    .collect(),
                 estimated_rows: estimate.rows,
                 estimated_width: estimate.width,
             },
@@ -510,6 +514,26 @@ impl RelationTreePlanner {
         let output = OutputId::from_index(self.next_output);
         self.next_output += 1;
         output
+    }
+
+    /// `build` with an allocator of the tree's next outputs, which keeps the
+    /// outputs it allocated only when `build` returns `Some`: a candidate
+    /// given up leaves them to the next one. `build` makes every check the
+    /// candidate needs before it returns.
+    pub(super) fn with_outputs<T>(
+        &mut self,
+        build: impl FnOnce(&mut dyn FnMut() -> OutputId) -> Option<T>,
+    ) -> Option<T> {
+        let mut next_output = self.next_output;
+        let built = build(&mut || {
+            let output = OutputId::from_index(next_output);
+            next_output += 1;
+            output
+        });
+        if built.is_some() {
+            self.next_output = next_output;
+        }
+        built
     }
 
     fn set_operation_kind(

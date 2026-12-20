@@ -92,7 +92,8 @@ impl QueryPlanData {
             output,
         )?;
         // Only join decisions read scan estimates, and this shape has no join.
-        let scan = QueryNode::Scan(ScanNode::new(scan, Box::new([]), None, 0.0, 0)?);
+        let scan =
+            QueryNode::Scan(ScanNode::new(scan, Box::new([]), None, None, 0.0, 0)?);
         let aggregate = QueryNode::Aggregate(AggregateNode::new(
             scan,
             Box::new([]),

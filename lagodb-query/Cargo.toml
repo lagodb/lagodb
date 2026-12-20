@@ -22,6 +22,7 @@ pg18 = ["pgrx/pg18", "lagodb-core/pg18", "lagodb-arrow/pg18"]
 [dependencies]
 datafusion = { workspace = true }
 datafusion-distributed = { workspace = true }
+datafusion-functions-aggregate-common = { workspace = true }
 datafusion-proto = { workspace = true }
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-buffer = { workspace = true }

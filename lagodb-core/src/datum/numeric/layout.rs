@@ -386,6 +386,13 @@ impl NumericValue<'_> {
 }
 
 impl<'a> FiniteNumeric<'a> {
+    /// Whether every digit is zero; `numeric.c` stores zero with none.
+    pub(super) fn is_zero(&self) -> bool {
+        self.digits
+            .iter()
+            .all(|digit| u16::from_ne_bytes(*digit) == 0)
+    }
+
     #[inline]
     pub(super) fn negative(&self) -> bool {
         self.negative

@@ -266,11 +266,7 @@ impl ProjectNode {
     fn forwarded(&self) -> impl Iterator<Item = Option<OutputId>> + '_ {
         self.expressions
             .iter()
-            .map(|expression| match expression.expression() {
-                ExecutionExpr::Output(input)
-                | ExecutionExpr::DecimalOutput { output: input, .. } => Some(*input),
-                _ => None,
-            })
+            .map(|expression| expression.expression().output_id())
     }
 
     /// The node whose row `node` emits: a filter emits its input's, as the

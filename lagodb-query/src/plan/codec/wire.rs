@@ -44,11 +44,13 @@ impl QueryPlanData {
                         ExecutionExprCodec::encode_column(*column, record)
                     });
                 }
-                writer.append_bool(scan.filter().is_some());
-                if let Some(filter) = scan.filter() {
-                    writer.append_nested(|record| {
-                        ExecutionExprCodec::encode(filter, record)
-                    });
+                for filter in [scan.filter(), scan.derived_filter()] {
+                    writer.append_bool(filter.is_some());
+                    if let Some(filter) = filter {
+                        writer.append_nested(|record| {
+                            ExecutionExprCodec::encode(filter, record)
+                        });
+                    }
                 }
             }
             QueryNode::Aggregate(aggregate) => {
@@ -224,17 +226,21 @@ impl QueryPlanData {
                     columns
                         .push(reader.read_nested(ExecutionExprCodec::decode_column)?);
                 }
-                let filter = if reader.read_bool()? {
-                    Some(reader.read_nested(|record| {
-                        ExecutionExprCodec::decode(record, runtime_value_count)
-                    })?)
-                } else {
-                    None
-                };
+                // The scan's own filter, then its derived filter.
+                let mut filters = [None, None];
+                for filter in &mut filters {
+                    if reader.read_bool()? {
+                        *filter = Some(reader.read_nested(|record| {
+                            ExecutionExprCodec::decode(record, runtime_value_count)
+                        })?);
+                    }
+                }
+                let [filter, derived_filter] = filters;
                 Ok(QueryNode::Scan(ScanNode::new(
                     scan,
                     columns.into_boxed_slice(),
                     filter,
+                    derived_filter,
                     estimated_rows,
                     estimated_width,
                 )?))

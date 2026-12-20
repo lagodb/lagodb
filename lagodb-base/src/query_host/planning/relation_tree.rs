@@ -4,6 +4,7 @@ mod class_admission;
 mod consumed_plans;
 mod costing;
 mod cte;
+mod eager_aggregate;
 mod equivalence;
 mod init_plan;
 mod join_path;
@@ -11,6 +12,7 @@ mod node;
 mod restriction;
 mod selected_path;
 mod set_operation;
+mod shared_cte;
 mod subplan;
 mod subquery;
 mod upper;
@@ -363,6 +365,7 @@ impl RelationTreePlanner {
         if !self.absorbs_every_cte() {
             return None;
         }
+        unsafe { self.ctes.restrict_shared(&root) };
         let consumed_plans = self.take_consumed_plans();
         let postgres_init_plans =
             unsafe { self.postgres_init_plans(&consumed_plans) }?;

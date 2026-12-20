@@ -12,7 +12,7 @@ use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use lagodb_core::query_contract::{RelationInstanceId, ScanId};
 
 use crate::datafusion::parallel::ParallelTableScanExec;
-use crate::datafusion::physical_plan::CteScanInstanceExec;
+use crate::datafusion::physical_plan::{CteScanInstanceExec, SerialCteExec};
 use crate::datafusion::table_scan::ExternalTableScanExec;
 use crate::plan::{AggCall, QueryFragment, QueryNode, SetOperationKind};
 
@@ -271,7 +271,7 @@ impl PlanEstimates {
             // Each child borrows from `node`, not from the returned Vec.
             let child = match *node.children().as_slice() {
                 [child] => child,
-                [_, continuation] if node.is::<MaterializedCteExec>() => continuation,
+                [_, continuation] if Self::is_cte(node) => continuation,
                 _ => break,
             };
             node = child.as_ref();
@@ -283,6 +283,13 @@ impl PlanEstimates {
         } else {
             EstimateStage::Relation
         }
+    }
+
+    /// Whether `plan` computes a CTE body for its continuation: DataFusion's
+    /// node while the optimizer runs, the serial node once `SerialCteRule`
+    /// replaced it.
+    fn is_cte(plan: &dyn ExecutionPlan) -> bool {
+        plan.is::<MaterializedCteExec>() || plan.is::<SerialCteExec>()
     }
 
     /// The leaves `plan` reads. A MaterializedCteExec's body is computed for
@@ -297,7 +304,7 @@ impl PlanEstimates {
             return;
         }
         let children = plan.children();
-        let children = if plan.is::<MaterializedCteExec>() {
+        let children = if Self::is_cte(plan) {
             &children[1..]
         } else {
             &children[..]

@@ -6,6 +6,7 @@ use lagodb_core::expr::ExprType;
 use lagodb_core::query_contract::OutputId;
 use pgrx::pg_sys;
 
+mod combine;
 mod grouping_sets;
 mod row_count;
 mod semantics;
@@ -46,6 +47,13 @@ pub enum AggregateArguments {
         value: ExecutionExpr,
         delimiter: CString,
     },
+    /// The partial results of the call over groups of a finer grouping
+    /// ([`AggCall::decompose`]): `partial` its own partial result, and for
+    /// AVG `count` the partial count of its non-NULL arguments.
+    Combine {
+        partial: ExecutionExpr,
+        count: Option<ExecutionExpr>,
+    },
 }
 
 impl AggregateArguments {
@@ -56,7 +64,19 @@ impl AggregateArguments {
             Self::Unary(argument)
             | Self::StringAgg {
                 value: argument, ..
+            }
+            | Self::Combine {
+                partial: argument, ..
             } => Some(argument),
+        }
+    }
+
+    /// The partial count a combined AVG reads beside its partial sum.
+    #[inline]
+    pub const fn combined_count(&self) -> Option<&ExecutionExpr> {
+        match self {
+            Self::Combine { count, .. } => count.as_ref(),
+            Self::None | Self::Unary(_) | Self::StringAgg { .. } => None,
         }
     }
 
@@ -64,7 +84,7 @@ impl AggregateArguments {
     pub const fn delimiter(&self) -> Option<&CString> {
         match self {
             Self::StringAgg { delimiter, .. } => Some(delimiter),
-            Self::None | Self::Unary(_) => None,
+            Self::None | Self::Unary(_) | Self::Combine { .. } => None,
         }
     }
 
@@ -74,8 +94,18 @@ impl AggregateArguments {
             Self::None => 0,
             Self::Unary(_) => 1,
             Self::StringAgg { .. } => 2,
+            Self::Combine { count, .. } => 1 + count.is_some() as usize,
         }
     }
+}
+
+/// A call split by [`AggCall::decompose`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateDecomposition {
+    /// The calls over the finer grouping, each a partial result.
+    pub partials: Vec<AggCall>,
+    /// The call over the coarser grouping reading the partial results.
+    pub combine: AggCall,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,17 +203,24 @@ impl AggCall {
         // grouped DataFusion aggregate may evaluate argument expressions
         // first, so accepting an arbitrary expression here could expose an
         // error or volatile side effect on a row PostgreSQL would filter out.
-        // Direct columns have no such evaluation behavior to reorder.
+        // An argument that cannot fail, such as a direct column or its cast
+        // to `float8`, has no such evaluation behavior to reorder.
         if aggregate.filter.is_some()
             && aggregate
                 .arguments
                 .primary()
-                .is_some_and(|argument| !matches!(argument, ExecutionExpr::Column(_)))
+                .is_some_and(|argument| !argument.cannot_fail(&|_| false))
         {
             return Err(QueryPlanError::UnsupportedAggregate);
         }
         aggregate.validate_argument_type(argument_type)?;
         Ok(aggregate)
+    }
+
+    /// Whether the call combines partial results ([`Self::try_combine`]).
+    #[inline]
+    pub const fn is_combine(&self) -> bool {
+        matches!(self.arguments, AggregateArguments::Combine { .. })
     }
 
     /// Attach validated aggregate ordering to an implementation that honors it.
@@ -306,12 +343,19 @@ impl AggCall {
 
     /// Result type of SUM(numeric) ([`FixedDecimalType::sum`]): the exact
     /// type of a native SUM whose wrapping accumulator holds every sum, or
-    /// `(38, s)` or `(76, s)` from the checked SUM.
+    /// `(38, s)` or `(76, s)` from the checked SUM; a combined SUM's partial
+    /// sums' type.
     pub fn numeric_sum_type(&self) -> Option<FixedDecimalType> {
         if self.kind != AggregateKind::NumericSum {
             return None;
         }
-        self.argument()?.decimal_type().map(FixedDecimalType::sum)
+        let argument = self.argument()?.decimal_type()?;
+        // A combined SUM keeps its partial sums' type, which holds every sum
+        // of the original input ([`Self::decompose`]).
+        if self.is_combine() {
+            return Some(argument);
+        }
+        Some(FixedDecimalType::sum(argument))
     }
 
     /// Result type of AVG(numeric): DataFusion's AVG result for its input

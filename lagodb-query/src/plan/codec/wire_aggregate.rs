@@ -15,6 +15,7 @@ use crate::plan::ir::{
 const AGG_ARGUMENTS_NONE: i32 = 0;
 const AGG_ARGUMENTS_UNARY: i32 = 1;
 const AGG_ARGUMENTS_STRING_AGG: i32 = 2;
+const AGG_ARGUMENTS_COMBINE: i32 = 3;
 
 impl QueryPlanData {
     pub(super) fn encode_aggregate(aggregate: &AggCall, writer: &mut PlanDataWriter) {
@@ -35,6 +36,19 @@ impl QueryPlanData {
                     .append_i32(AGG_ARGUMENTS_STRING_AGG)
                     .append_nested(|record| ExecutionExprCodec::encode(value, record))
                     .append_cstr(delimiter);
+            }
+            AggregateArguments::Combine { partial, count } => {
+                writer
+                    .append_i32(AGG_ARGUMENTS_COMBINE)
+                    .append_nested(|record| {
+                        ExecutionExprCodec::encode(partial, record)
+                    })
+                    .append_bool(count.is_some());
+                if let Some(count) = count {
+                    writer.append_nested(|record| {
+                        ExecutionExprCodec::encode(count, record)
+                    });
+                }
             }
         }
         if let Some(argument_type) = aggregate.argument_type() {
@@ -79,6 +93,19 @@ impl QueryPlanData {
                 })?,
                 delimiter: reader.read_cstr()?.to_owned(),
             },
+            AGG_ARGUMENTS_COMBINE => {
+                let partial = reader.read_nested(|record| {
+                    ExecutionExprCodec::decode(record, runtime_value_count)
+                })?;
+                let count = if reader.read_bool()? {
+                    Some(reader.read_nested(|record| {
+                        ExecutionExprCodec::decode(record, runtime_value_count)
+                    })?)
+                } else {
+                    None
+                };
+                AggregateArguments::Combine { partial, count }
+            }
             _ => return Err(QueryPlanError::UnsupportedAggregate.into()),
         };
         // A primary argument's type follows the arguments.
@@ -113,14 +140,32 @@ impl QueryPlanData {
         } else {
             None
         };
+        let result_type = ExprType::decode_plan_data(reader, ())?;
+        let output = OutputId::from_index(reader.read_count()?);
+        // A combining call has no DISTINCT, ordering or FILTER of its own.
+        if let AggregateArguments::Combine { partial, count } = arguments {
+            if distinct || !order_by.is_empty() || filter.is_some() {
+                return Err(QueryPlanError::UnsupportedAggregate.into());
+            }
+            let argument_type =
+                argument_type.ok_or(QueryPlanError::UnsupportedAggregate)?;
+            return Ok(AggCall::try_combine(
+                function_oid,
+                partial,
+                count,
+                argument_type,
+                result_type,
+                output,
+            )?);
+        }
         let aggregate = AggCall::try_new(
             function_oid,
             arguments,
             argument_type,
             distinct,
             filter,
-            ExprType::decode_plan_data(reader, ())?,
-            OutputId::from_index(reader.read_count()?),
+            result_type,
+            output,
         )?;
         Ok(aggregate.try_with_order_by(order_by.into_boxed_slice())?)
     }

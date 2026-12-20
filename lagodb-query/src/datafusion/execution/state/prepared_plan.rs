@@ -13,7 +13,6 @@ use lagodb_core::expr::RuntimeValueState;
 use lagodb_core::query_contract::ScanId;
 
 use crate::datafusion::compiler::{DataFusionPlanCompiler, DataFusionPlanError};
-use crate::datafusion::join_planning::QuerySessionRules;
 use crate::datafusion::memory::QueryExecutionLimits;
 use crate::datafusion::metrics::ExecutionMetrics;
 use crate::datafusion::parallel::{
@@ -24,6 +23,7 @@ use crate::datafusion::physical_plan::{
     CompiledPhysicalPlan, PhysicalPlanMetricsAccumulator,
 };
 use crate::datafusion::postgres_eval::PgExprRuntime;
+use crate::datafusion::session_rules::QuerySessionRules;
 use crate::datafusion::table_scan::ExternalTableProvider;
 use crate::plan::QueryFragment;
 

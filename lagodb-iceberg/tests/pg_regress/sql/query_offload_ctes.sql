@@ -2,10 +2,11 @@
 -- QUERY_OFFLOAD_CTES
 --
 -- Materialized and inlined CTE absorption, multi-reference CTE boundaries,
--- boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/count(*) > 0),
--- unabsorbed InitPlan handoff from omitted query levels, HAVING scalar
--- subqueries over CTEs that the engine computes, and distributed parallel
--- CTE and scalar pre-stages for managed Iceberg query offload.
+-- derived conditions that filter a shared CTE's body by its references'
+-- filters, boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/
+-- count(*) > 0), unabsorbed InitPlan handoff from omitted query levels,
+-- HAVING scalar subqueries over CTEs that the engine computes, and distributed
+-- parallel CTE and scalar pre-stages for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_ctes.sql covers CTEs, InitPlans, mark joins, and
@@ -304,6 +305,193 @@ FROM item AS i
 WHERE i.item_id > (SELECT count(*)
                    FROM stocked AS s
                    WHERE s.item_id = i.item_id AND s.quantity > 20)
+ORDER BY 1;
+
+-- ============================================================================
+-- Derived conditions of shared CTEs.
+-- ============================================================================
+
+-- The references' filters imply a condition every row they read satisfies;
+-- it filters the CTE's body as deep as its column passes unchanged.
+
+-- A grouped CTE read twice, each reference filtering the warehouse key: every
+-- row a reference reads has warehouse 'east' or 'west', a condition that
+-- passes the grouping key and filters the inventory scan inside the CTE, while
+-- each reference keeps its own filter.
+EXPLAIN (COSTS OFF)
+WITH item_stock AS (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+
+WITH item_stock AS (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+
+-- The same CTE written MATERIALIZED keeps PostgreSQL's evaluation boundary:
+-- its query reads every inventory row.
+EXPLAIN (COSTS OFF)
+WITH item_stock AS MATERIALIZED (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+
+-- A HAVING turns DataFusion's filter pushdown off for the fragment; the
+-- derived condition still filters the inventory scan, with its own filter.
+EXPLAIN (COSTS OFF)
+WITH item_stock AS (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+    HAVING count(*) > 1
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+
+WITH item_stock AS (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+    HAVING count(*) > 1
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+
+-- The projection that HAVING's aggregate exits through passes the NUMERIC
+-- group key on in its fixed decimal type, so the derived condition on the
+-- price filters the item scan.
+EXPLAIN (COSTS OFF)
+WITH prices AS (
+    SELECT price, count(*) AS n
+    FROM item
+    GROUP BY price
+    HAVING count(*) > 0
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+
+WITH prices AS (
+    SELECT price, count(*) AS n
+    FROM item
+    GROUP BY price
+    HAVING count(*) > 0
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+
+-- A UNION's NUMERIC column carries its fixed decimal type through the
+-- set operation: the condition filters both branches' scans.
+EXPLAIN (COSTS OFF)
+WITH prices AS (
+    SELECT u.price
+    FROM (SELECT item_id, price FROM item
+          UNION
+          SELECT item_id, price FROM item) AS u
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+
+WITH prices AS (
+    SELECT u.price
+    FROM (SELECT item_id, price FROM item
+          UNION
+          SELECT item_id, price FROM item) AS u
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+
+-- The ORDER BY keeps the inner UNION a subquery that PostgreSQL leaves as a
+-- member of the outer UNION ALL. The member reads only the price of the
+-- UNION's columns, through a projection that keeps its fixed decimal type,
+-- so the condition filters all three scans.
+EXPLAIN (COSTS OFF)
+WITH prices AS (
+    SELECT s.price
+    FROM (SELECT item_id, price FROM item
+          UNION ALL
+          (SELECT item_id, price FROM item
+           UNION
+           SELECT item_id, price FROM item
+           ORDER BY 1)) AS s
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+
+WITH prices AS (
+    SELECT s.price
+    FROM (SELECT item_id, price FROM item
+          UNION ALL
+          (SELECT item_id, price FROM item
+           UNION
+           SELECT item_id, price FROM item
+           ORDER BY 1)) AS s
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00
+ORDER BY 1, 2;
+
+-- A UNION deduplicates whole rows; over the text warehouse column the
+-- derived condition filters every branch's scan.
+EXPLAIN (COSTS OFF)
+WITH stock AS (
+    SELECT item_id, warehouse FROM inventory WHERE quantity > 5
+    UNION
+    SELECT item_id, warehouse FROM inventory
+    WHERE stock_date >= DATE '2000-03-01'
+)
+SELECT e.item_id
+FROM stock AS e
+JOIN stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+
+WITH stock AS (
+    SELECT item_id, warehouse FROM inventory WHERE quantity > 5
+    UNION
+    SELECT item_id, warehouse FROM inventory
+    WHERE stock_date >= DATE '2000-03-01'
+)
+SELECT e.item_id
+FROM stock AS e
+JOIN stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
 ORDER BY 1;
 
 -- ============================================================================

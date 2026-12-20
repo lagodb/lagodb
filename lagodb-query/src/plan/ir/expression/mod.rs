@@ -216,6 +216,55 @@ impl ExecutionExpr {
         }
     }
 
+    /// The reference to output `output` of execution type `execution_type`:
+    /// a `DecimalOutput` in a fixed decimal type, or else an `Output`, the
+    /// one representation of each output every producer builds.
+    pub fn output_in(output: OutputId, execution_type: ExprType) -> Self {
+        match FixedDecimalType::for_type(execution_type) {
+            Some(decimal_type) => Self::DecimalOutput {
+                output,
+                decimal_type,
+            },
+            None => Self::Output(output),
+        }
+    }
+
+    /// The output this expression references, in either representation.
+    #[inline]
+    pub const fn output_id(&self) -> Option<OutputId> {
+        match self {
+            Self::Output(output) | Self::DecimalOutput { output, .. } => {
+                Some(*output)
+            }
+            _ => None,
+        }
+    }
+
+    /// This output reference reading `output` instead, in the same
+    /// representation; `None` for an expression that is not one.
+    #[inline]
+    pub const fn with_output(&self, output: OutputId) -> Option<Self> {
+        match self {
+            Self::Output(_) => Some(Self::Output(output)),
+            Self::DecimalOutput { decimal_type, .. } => Some(Self::DecimalOutput {
+                output,
+                decimal_type: *decimal_type,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether two simple references read the same value: the same column,
+    /// or the same output in either of its representations.
+    pub fn same_reference(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Column(left), Self::Column(right)) => left == right,
+            _ => self
+                .output_id()
+                .is_some_and(|output| other.output_id() == Some(output)),
+        }
+    }
+
     /// Fixed decimal execution type carried by this expression's structure.
     /// Storage columns are Decimal128; a DecimalOutput's type is checked
     /// against its plan-node fact by validation. CASE and COALESCE take
@@ -465,6 +514,176 @@ impl ExecutionExpr {
     /// without input output or runtime-value facts.
     pub fn execution_type_hint(&self) -> Option<ExprType> {
         self.execution_type_with(&|_| None, &|_| None, &|_| None)
+    }
+
+    /// Call `visit` with each column and output reference this expression
+    /// reads, including the inputs of a PostgreSQL-evaluated expression.
+    pub fn for_each_reference(&self, visit: &mut dyn FnMut(&Self)) {
+        self.for_each_subexpression(&mut |expression| {
+            if expression.is_simple_reference() {
+                visit(expression);
+            }
+        });
+    }
+
+    /// Whether the expression calls a volatile function, which PostgreSQL
+    /// evaluates once per row it reaches (`contain_volatile_functions`, kept
+    /// by a PostgreSQL-evaluated expression).
+    pub fn is_volatile(&self) -> bool {
+        let mut volatile = false;
+        self.for_each_subexpression(&mut |expression| {
+            volatile |= matches!(
+                expression,
+                Self::Postgres(postgres)
+                    if postgres.volatility() == PostgresExprVolatility::Volatile
+            );
+        });
+        volatile
+    }
+
+    /// Whether evaluating the expression on any row raises no error and
+    /// calls no volatile function, so the engine may evaluate it on rows
+    /// PostgreSQL never evaluates it on: references and constants,
+    /// comparisons, IN lists, NULL, NaN and Boolean tests of them, Boolean
+    /// connectives, casts that keep the value or round it to a float
+    /// (relabel, integer widening, integer or `real` to a float), and fixed
+    /// decimal `+ - * /` whose result needs no precision cap
+    /// ([`FixedDecimalType::arithmetic_fits`]), dividing only by a constant
+    /// `nonzero` proves non-zero. A PostgreSQL-evaluated expression, which
+    /// may raise or be volatile, never qualifies.
+    pub fn cannot_fail(&self, nonzero: &dyn Fn(RuntimeValueId) -> bool) -> bool {
+        match self {
+            Self::Column(_)
+            | Self::Output(_)
+            | Self::DecimalOutput { .. }
+            | Self::Value(_)
+            | Self::Null(_)
+            | Self::DecimalValue { .. }
+            | Self::BpcharValue { .. } => true,
+            Self::Comparison { left, right, .. } => {
+                left.cannot_fail(nonzero) && right.cannot_fail(nonzero)
+            }
+            Self::DecimalBoundComparison { operand: value, .. }
+            | Self::IsNull(value)
+            | Self::IsNotNull(value)
+            | Self::IsNan(value)
+            | Self::IsNotNan(value)
+            | Self::StrictTrue(value)
+            | Self::StrictFalse(value)
+            | Self::Not(value)
+            | Self::BooleanTest { value, .. }
+            | Self::Relabel { value, .. }
+            | Self::WidenInteger { value, .. } => value.cannot_fail(nonzero),
+            Self::And(items) | Self::Or(items) => {
+                items.iter().all(|item| item.cannot_fail(nonzero))
+            }
+            Self::InList { value, list, .. } => {
+                value.cannot_fail(nonzero)
+                    && list.iter().all(|item| item.cannot_fail(nonzero))
+            }
+            Self::Function {
+                kind: ScalarFunctionKind::FloatCast,
+                arguments,
+                ..
+            } => arguments
+                .iter()
+                .all(|argument| argument.cannot_fail(nonzero)),
+            Self::DecimalArithmetic {
+                operator,
+                left,
+                right,
+                ..
+            } => {
+                let fits = match (left.decimal_type(), right.decimal_type()) {
+                    (Some(left), Some(right)) => {
+                        left.arithmetic_fits(*operator, right)
+                    }
+                    _ => false,
+                };
+                let divisor = !matches!(operator, DecimalOperator::Divide)
+                    || matches!(
+                        right.as_ref(),
+                        Self::DecimalValue { value, .. } if nonzero(*value)
+                    );
+                fits && divisor
+                    && left.cannot_fail(nonzero)
+                    && right.cannot_fail(nonzero)
+            }
+            Self::IntegerToDecimal { .. }
+            | Self::DecimalRound { .. }
+            | Self::DecimalToInteger { .. }
+            | Self::Case { .. }
+            | Self::Function { .. }
+            | Self::Postgres(_) => false,
+        }
+    }
+
+    /// Call `visit` with this expression and each expression inside it,
+    /// the inputs of a PostgreSQL-evaluated expression included.
+    fn for_each_subexpression(&self, visit: &mut dyn FnMut(&Self)) {
+        visit(self);
+        match self {
+            Self::Column(_)
+            | Self::Output(_)
+            | Self::DecimalOutput { .. }
+            | Self::Value(_)
+            | Self::Null(_)
+            | Self::DecimalValue { .. }
+            | Self::BpcharValue { .. } => {}
+            Self::Comparison { left, right, .. }
+            | Self::DecimalArithmetic { left, right, .. } => {
+                left.for_each_subexpression(visit);
+                right.for_each_subexpression(visit);
+            }
+            Self::IntegerToDecimal { value, .. }
+            | Self::DecimalRound { value, .. }
+            | Self::DecimalToInteger { value, .. }
+            | Self::DecimalBoundComparison { operand: value, .. }
+            | Self::IsNull(value)
+            | Self::IsNotNull(value)
+            | Self::IsNan(value)
+            | Self::IsNotNan(value)
+            | Self::StrictTrue(value)
+            | Self::StrictFalse(value)
+            | Self::Not(value)
+            | Self::BooleanTest { value, .. }
+            | Self::Relabel { value, .. }
+            | Self::WidenInteger { value, .. } => value.for_each_subexpression(visit),
+            Self::And(children) | Self::Or(children) => {
+                for child in children {
+                    child.for_each_subexpression(visit);
+                }
+            }
+            Self::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                for branch in when_then {
+                    branch.when().for_each_subexpression(visit);
+                    branch.then().for_each_subexpression(visit);
+                }
+                if let Some(else_expr) = else_expr {
+                    else_expr.for_each_subexpression(visit);
+                }
+            }
+            Self::InList { value, list, .. } => {
+                value.for_each_subexpression(visit);
+                for item in list {
+                    item.for_each_subexpression(visit);
+                }
+            }
+            Self::Function { arguments, .. } => {
+                for argument in arguments {
+                    argument.for_each_subexpression(visit);
+                }
+            }
+            Self::Postgres(expression) => {
+                for input in expression.inputs() {
+                    input.expression().for_each_subexpression(visit);
+                }
+            }
+        }
     }
 
     /// PostgreSQL-style per-tuple operator units used by the central query

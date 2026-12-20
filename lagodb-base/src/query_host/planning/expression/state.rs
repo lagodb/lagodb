@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::{mem, ptr};
 
+use lagodb_core::datum::numeric_is_nonzero_finite;
 use lagodb_core::expr::{
     ColumnRef, ExprType, RuntimeValueExpr, RuntimeValueId, RuntimeValueSource,
     RuntimeValueSpec,
@@ -413,6 +414,35 @@ impl QueryExpressionPlanner {
         &mut self,
     ) -> Box<[RuntimeValueSpec]> {
         mem::take(&mut self.runtime_specs).into_boxed_slice()
+    }
+
+    /// Whether runtime value `value` is a NUMERIC Const, possibly under a
+    /// domain relabel, holding a finite value other than zero: a fixed
+    /// decimal division by it never raises.
+    pub(in crate::query_host::planning) fn is_nonzero_numeric_constant(
+        &self,
+        value: RuntimeValueId,
+    ) -> bool {
+        // Every runtime value has both its binding and its spec: the two
+        // grow together and are taken together.
+        if self.runtime_specs[value.index()].source_kind
+            != RuntimeValueSource::Constant
+        {
+            return false;
+        }
+        let expression =
+            unsafe { Self::unwrap_relabel(self.runtime_exprs[value.index()].expr()) };
+        if unsafe { (*expression).type_ } != pg_sys::NodeTag::T_Const {
+            return false;
+        }
+        let constant = expression.cast::<pg_sys::Const>();
+        // SAFETY: a non-NULL planner Const owns a live datum for the
+        // planning call.
+        unsafe {
+            (*constant).consttype == pg_sys::NUMERICOID
+                && !(*constant).constisnull
+                && numeric_is_nonzero_finite((*constant).constvalue)
+        }
     }
 
     pub(in crate::query_host::planning) fn take_runtime_exprs(

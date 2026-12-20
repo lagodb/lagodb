@@ -49,6 +49,23 @@ pub fn numeric_precision_scale(typmod: i32) -> Option<NumericTypmod> {
     Some(NumericTypmod { precision, scale })
 }
 
+/// Whether the NUMERIC `datum` is a finite value other than zero, which a
+/// division by it never rejects.
+///
+/// # Safety
+///
+/// Must run on a PostgreSQL backend thread with a valid, non-NULL NUMERIC
+/// datum that remains live for this call.
+pub unsafe fn numeric_is_nonzero_finite(datum: pg_sys::Datum) -> bool {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        layout::NumericValue::read(datum, |value| match value {
+            layout::NumericValue::Finite(value) => !value.is_zero(),
+            _ => false,
+        })
+    }
+}
+
 /// `numeric.c` packs four decimal digits per base-10000 digit.
 const DEC_DIGITS: u16 = 4;
 const NBASE: u16 = 10_000;

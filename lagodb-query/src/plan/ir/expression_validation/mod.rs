@@ -120,7 +120,7 @@ impl<'a> PlanExpressionValidator<'a> {
                     columns: scan.columns().to_vec(),
                     outputs: vec![None; self.output_count],
                 };
-                if let Some(filter) = scan.filter() {
+                for filter in scan.filters() {
                     self.validate_boolean(filter, &facts, ScalarSemantics::Exact)?;
                 }
                 Ok(facts)
@@ -155,6 +155,17 @@ impl<'a> PlanExpressionValidator<'a> {
                         .transpose()?;
                     // The call validated the type it carries.
                     if argument_type != aggregate.argument_type() {
+                        return Err(QueryPlanError::TupleLayoutTypeMismatch);
+                    }
+                    // A combined AVG's partial count is a COUNT's result.
+                    if let Some(count) = aggregate.arguments().combined_count()
+                        && self.aggregate_argument_type(count, &input)?
+                            != (ExprType {
+                                type_oid: pg_sys::INT8OID,
+                                typmod: -1,
+                                collation: pg_sys::InvalidOid,
+                            })
+                    {
                         return Err(QueryPlanError::TupleLayoutTypeMismatch);
                     }
                     for order in aggregate.order_by() {

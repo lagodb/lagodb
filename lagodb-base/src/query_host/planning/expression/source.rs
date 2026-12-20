@@ -7,7 +7,7 @@ use std::ptr;
 
 use lagodb_core::expr::ExprType;
 use lagodb_core::query_contract::{OutputId, ScanId};
-use lagodb_query::plan::{BpcharWidth, ExecutionExpr, FixedDecimalType};
+use lagodb_query::plan::{BpcharWidth, ExecutionExpr};
 use pgrx::pg_sys;
 
 /// An aggregate or derived output and the engine expression reading it: the
@@ -59,13 +59,7 @@ impl OutputValue {
         execution_type: ExprType,
         bpchar_null_only: bool,
     ) -> Self {
-        let value = match FixedDecimalType::for_type(execution_type) {
-            Some(decimal_type) => ExecutionExpr::DecimalOutput {
-                output,
-                decimal_type,
-            },
-            None => ExecutionExpr::Output(output),
-        };
+        let value = ExecutionExpr::output_in(output, execution_type);
         Self {
             output,
             value_type,

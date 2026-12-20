@@ -8,6 +8,7 @@
 //! in one relation tree start from disjoint first outputs.
 
 mod aggref;
+mod split;
 
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -56,6 +57,36 @@ impl AggregateParts {
                 pg_sys::FLOAT4OID | pg_sys::FLOAT8OID
             )
         })
+    }
+
+    /// The expression of group key `output` when filtering the input by a
+    /// predicate on the key keeps exactly the groups whose key passes it:
+    /// no grouping sets, where a set without the key aggregates rows of
+    /// every key value, and no float key, whose hash grouping tells apart
+    /// values its comparison finds equal.
+    pub(super) fn pass_through_group(
+        &self,
+        output: OutputId,
+    ) -> Option<&ExecutionExpr> {
+        if self.grouping_sets.is_some() || self.groups_floats() {
+            return None;
+        }
+        self.groups
+            .iter()
+            .find(|group| group.output() == output)
+            .map(GroupExpr::expression)
+    }
+
+    /// The number of grouping sets, when the node has them.
+    pub(super) fn grouping_set_count(&self) -> Option<usize> {
+        self.grouping_sets
+            .as_ref()
+            .map(|grouping_sets| grouping_sets.sets().len())
+    }
+
+    /// The node's grouping keys.
+    pub(super) fn groups(&self) -> &[GroupExpr] {
+        &self.groups
     }
 
     /// The PostgreSQL types of the node's outputs.
@@ -260,33 +291,79 @@ impl<'a> AggregateStageBuilder<'a> {
         Some(output)
     }
 
-    /// PostgreSQL's estimate of the groups of `root`'s query over `rows`
-    /// input rows, from the keys left once redundant ones are removed
-    /// (`get_number_of_groups`, planner.c).
-    ///
-    /// # Safety
-    ///
-    /// `root` must be a live PlannerInfo of the current planning callback.
-    pub(super) unsafe fn estimate_query_groups(
-        root: *mut pg_sys::PlannerInfo,
-        rows: f64,
-    ) -> f64 {
-        let clauses = unsafe { (*root).processed_group_clause() };
+    /// PostgreSQL's estimate of the rows the level's grouping step emits
+    /// over `rows` input rows (`get_number_of_groups`, planner.c), once
+    /// [`Self::add_query_groups`] added its keys: the groups of the keys left
+    /// once redundant ones are removed, or with grouping sets the sum of
+    /// every set's groups ([`Self::estimate_set_groups`]).
+    pub(super) unsafe fn estimate_query_groups(&self, rows: f64) -> f64 {
+        if let Some(sets) = &self.grouping_sets {
+            // Every key once, as `get_number_of_groups` lists them before
+            // estimating each set from its positions.
+            let mut groups = ptr::null_mut();
+            for (expression, _) in &self.groups {
+                groups = unsafe { pg_sys::lappend(groups, expression.cast()) };
+            }
+            return sets
+                .iter()
+                .map(|set| unsafe { self.estimate_set_groups(groups, set, rows) })
+                .sum();
+        }
+        let clauses = unsafe { (*self.root).processed_group_clause() };
         if clauses.is_null() {
             return 1.0;
         }
         let groups = unsafe {
-            pg_sys::get_sortgrouplist_exprs(clauses, (*(*root).parse).targetList)
+            pg_sys::get_sortgrouplist_exprs(clauses, (*(*self.root).parse).targetList)
         };
         unsafe {
             pg_sys::estimate_num_groups(
-                root,
+                self.root,
                 groups,
                 rows,
                 ptr::null_mut(),
                 ptr::null_mut(),
             )
         }
+    }
+
+    /// PostgreSQL's estimate of the groups of the grouping set `set`, group
+    /// indexes, over `rows` input rows: `estimate_num_groups` over `groups`,
+    /// every GROUP BY key, with the set's positions among them, as
+    /// `get_number_of_groups` estimates each set of a rollup from its keys.
+    /// The rollups PostgreSQL splits the sets into estimate the same sets,
+    /// so the keys in `groupClause` order give the same sum. An empty set
+    /// yields one row.
+    unsafe fn estimate_set_groups(
+        &self,
+        groups: *mut pg_sys::List,
+        set: &[u16],
+        rows: f64,
+    ) -> f64 {
+        if set.is_empty() {
+            return 1.0;
+        }
+        let mut positions: *mut pg_sys::List = ptr::null_mut();
+        for &index in set {
+            positions = unsafe { pg_sys::lappend_int(positions, c_int::from(index)) };
+        }
+        unsafe {
+            pg_sys::estimate_num_groups(
+                self.root,
+                groups,
+                rows,
+                &raw mut positions,
+                ptr::null_mut(),
+            )
+        }
+    }
+
+    /// PostgreSQL's estimate of the groups of every key over `rows` input
+    /// rows, the finest grouping, when the stage has grouping sets.
+    pub(super) unsafe fn estimate_finest_groups(&self, rows: f64) -> Option<f64> {
+        self.grouping_sets
+            .is_some()
+            .then(|| unsafe { self.estimate_groups(rows) })
     }
 
     /// PostgreSQL's estimate of the groups of the keys added so far over

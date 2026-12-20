@@ -3,7 +3,9 @@
 --
 -- GROUPING SETS / ROLLUP / GROUPING(...) bitmasks, derived grouped subqueries,
 -- keyless joins with NUMERIC rounding and ASCII upper/lower under C collation,
--- and DISTINCT composed with grouping for managed Iceberg query offload.
+-- DISTINCT composed with grouping, and grouping sets aggregated in two stages
+-- (partial results by every key, combined per set) for managed Iceberg query
+-- offload.
 --
 -- PostgreSQL 18 wraps pulled-up Vars under GROUPING SETS in PlaceHolderVars
 -- (REPLACE_WRAP_ALL), keeping Left Semi in the region_sale IN subquery and
@@ -12,7 +14,8 @@
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, derived grouped
---     subqueries, and DISTINCT-over-grouping on managed Iceberg tables.
+--     subqueries, DISTINCT-over-grouping, and two-stage grouping sets on
+--     managed Iceberg tables.
 --   * query_offload_windows.sql covers window aggregates, frames, and run
 --     conditions.
 --   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
@@ -389,6 +392,89 @@ GROUP BY ROLLUP (r.state, s.tag)
 ORDER BY r.state NULLS LAST, s.tag NULLS LAST;
 
 DROP TABLE region_sale;
+
+-- ============================================================================
+-- Grouping sets in two stages over many rows per finest group.
+-- ============================================================================
+
+-- 400 rows in 8 (store, day) groups: ROLLUP's three sets hash 1200 rows in one
+-- stage, and 400 + 3 * 8 in two, so the engine first groups by both keys and
+-- then combines the partial results per set. Store 2 has no ratio on day 4,
+-- so that group's count(ratio) is 0 and its avg(ratio) NULL.
+CREATE TABLE daily_sale (
+    store_id integer,
+    day integer,
+    units integer,
+    amount numeric(7, 2),
+    ratio double precision
+) USING iceberg;
+
+INSERT INTO daily_sale
+SELECT g % 2 + 1, (g / 2) % 4 + 1, g % 7, (g % 11) * 1.25,
+       CASE WHEN g % 2 + 1 = 2 AND (g / 2) % 4 + 1 = 4 THEN NULL
+            ELSE (g % 5) * 0.5 END
+FROM generate_series(1, 400) AS g;
+
+ANALYZE daily_sale;
+
+EXPLAIN (COSTS OFF)
+SELECT store_id, day, GROUPING(store_id, day) AS g, count(*) AS n,
+       count(ratio) AS rated, sum(units) AS units, sum(amount) AS amount,
+       min(amount) AS low, max(day) AS last_day, avg(units) AS avg_units,
+       avg(ratio) AS avg_ratio
+FROM daily_sale
+GROUP BY ROLLUP (store_id, day)
+ORDER BY store_id NULLS LAST, day NULLS LAST;
+
+SELECT store_id, day, GROUPING(store_id, day) AS g, count(*) AS n,
+       count(ratio) AS rated, sum(units) AS units, sum(amount) AS amount,
+       min(amount) AS low, max(day) AS last_day, avg(units) AS avg_units,
+       avg(ratio) AS avg_ratio
+FROM daily_sale
+GROUP BY ROLLUP (store_id, day)
+ORDER BY store_id NULLS LAST, day NULLS LAST;
+
+-- Each partial call of a split AVG evaluates its FILTER, so a volatile FILTER
+-- keeps the single grouping-set aggregate.
+EXPLAIN (COSTS OFF)
+SELECT store_id, day, avg(units) FILTER (WHERE random() >= 0) AS avg_units
+FROM daily_sale
+GROUP BY ROLLUP (store_id, day)
+ORDER BY store_id NULLS LAST, day NULLS LAST;
+
+DROP TABLE daily_sale;
+
+-- sum(real) adds in float8 and rounds to real once (query offload
+-- semantics), also across the two stages: the partial sums stay float8. Every
+-- input and partial sum here is exact in float8, so any order of addition
+-- gives the grand total 0.75, while a partial sum rounded to real would lose
+-- the 0.75 to 16777216 and give 0. PostgreSQL adds in float4, so its result
+-- depends on the order of the rows.
+CREATE TABLE real_sale (
+    store_id integer,
+    units real
+) USING iceberg;
+
+INSERT INTO real_sale
+SELECT g % 2 + 1,
+       CASE g WHEN 1 THEN -16777216 WHEN 2 THEN 16777216 WHEN 4 THEN 0.75
+              ELSE 0 END
+FROM generate_series(1, 400) AS g;
+
+ANALYZE real_sale;
+
+EXPLAIN (COSTS OFF)
+SELECT store_id, sum(units) AS units
+FROM real_sale
+GROUP BY ROLLUP (store_id)
+ORDER BY store_id NULLS LAST;
+
+SELECT store_id, sum(units) AS units
+FROM real_sale
+GROUP BY ROLLUP (store_id)
+ORDER BY store_id NULLS LAST;
+
+DROP TABLE real_sale;
 
 -- ============================================================================
 -- Cleanup

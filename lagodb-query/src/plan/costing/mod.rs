@@ -387,7 +387,7 @@ impl<'a> QueryCostEstimator<'a> {
         // of charging every source at least one rounded-up page.
         let pages = scan_cost.bytes_read() / self.context.block_size as f64;
         let io_cost = pages * self.context.sequential_page_cost;
-        let filter_units = scan.filter().map_or(0, |filter| filter.cost_units());
+        let filter_units = scan.filters().map(|filter| filter.cost_units()).sum();
         let total = io_cost
             + source_rows * self.context.cpu_tuple_cost
             + self.context.expression_cost(source_rows, filter_units);

@@ -291,9 +291,35 @@ impl FixedDecimalType {
     /// whose dividend scaling factor has no value in the width's integer.
     #[must_use]
     pub fn arithmetic(self, operator: DecimalOperator, right: Self) -> Option<Self> {
+        let (precision, scale, max_precision) =
+            self.arithmetic_digits(operator, right)?;
+        Self::new(precision.min(max_precision), scale)
+    }
+
+    /// Whether `self <operator> right` computes the result of every pair of
+    /// operand values without overflow: the Hive rules' precision needs no
+    /// cap, so every result, and a division's dividend scaled to the
+    /// result's scale, fits the width's integer. A division by zero still
+    /// raises.
+    #[must_use]
+    pub fn arithmetic_fits(self, operator: DecimalOperator, right: Self) -> bool {
+        self.arithmetic_digits(operator, right).is_some_and(
+            |(precision, scale, max_precision)| {
+                precision <= max_precision && Self::new(precision, scale).is_some()
+            },
+        )
+    }
+
+    /// The uncapped precision, the scale and the width's maximum precision
+    /// of [`Self::arithmetic`]'s result.
+    fn arithmetic_digits(
+        self,
+        operator: DecimalOperator,
+        right: Self,
+    ) -> Option<(u8, u8, u8)> {
         if self.is_decimal256() != right.is_decimal256() {
             let common = self.common(right)?;
-            return common.arithmetic(operator, common);
+            return common.arithmetic_digits(operator, common);
         }
         let max_precision = self.max_precision();
         let (precision, scale) = match operator {
@@ -322,7 +348,7 @@ impl FixedDecimalType {
                 (self.precision() + factor_digits, scale)
             }
         };
-        Self::new(precision.min(max_precision), scale)
+        Some((precision, scale, max_precision))
     }
 
     /// The lossless common type of values of both types, used by CASE,

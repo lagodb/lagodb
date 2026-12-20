@@ -18,8 +18,8 @@ use super::scan_exec::ParallelTableScanExec;
 use super::transport::{
     ParallelChannelResolver, ParallelWorkerResolver, StreamContext,
 };
-use crate::datafusion::join_planning::QuerySessionRules;
 use crate::datafusion::memory::QueryExecutionLimits;
+use crate::datafusion::session_rules::QuerySessionRules;
 use crate::plan::QueryFragment;
 
 pub(in crate::datafusion) struct ParallelSession;

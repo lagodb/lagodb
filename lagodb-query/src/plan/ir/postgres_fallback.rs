@@ -25,8 +25,9 @@ impl QueryFragment {
     fn node_postgres_fallback_count(node: &QueryNode) -> usize {
         match node {
             QueryNode::Scan(scan) => scan
-                .filter()
-                .map_or(0, |expression| expression.postgres_fallback_count()),
+                .filters()
+                .map(ExecutionExpr::postgres_fallback_count)
+                .sum(),
             QueryNode::Join(join) => {
                 join.on_filter()
                     .map_or(0, |expression| expression.postgres_fallback_count())

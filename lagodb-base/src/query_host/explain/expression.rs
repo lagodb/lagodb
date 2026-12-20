@@ -77,6 +77,28 @@ impl<'a> ExpressionFormatter<'a> {
     }
 
     pub(super) fn aggregate(&self, aggregate: &AggCall, input: &QueryNode) -> String {
+        let arguments = match aggregate.arguments() {
+            AggregateArguments::None => "*".to_owned(),
+            AggregateArguments::Unary(value) => {
+                self.expression_from(value, input).to_string()
+            }
+            AggregateArguments::StringAgg { value, delimiter } => {
+                // SAFETY: `delimiter` is a live C string. PostgreSQL returns a
+                // current-context SQL literal which is copied into this value.
+                let quoted =
+                    unsafe { pg_sys::quote_literal_cstr(delimiter.as_ptr()) };
+                let quoted = unsafe { CStr::from_ptr(quoted) }.to_string_lossy();
+                format!("{}, {quoted}", self.expression_from(value, input))
+            }
+            AggregateArguments::Combine { partial, count } => {
+                return self.combined_aggregate(
+                    aggregate.kind(),
+                    partial,
+                    count.as_ref(),
+                    input,
+                );
+            }
+        };
         let name = match aggregate.kind() {
             AggregateKind::Count => "COUNT",
             AggregateKind::Min => "MIN",
@@ -91,20 +113,6 @@ impl<'a> ExpressionFormatter<'a> {
             AggregateKind::BoolOr => "BOOL_OR",
             AggregateKind::ArrayAgg => "ARRAY_AGG",
             AggregateKind::StringAgg => "STRING_AGG",
-        };
-        let arguments = match aggregate.arguments() {
-            AggregateArguments::None => "*".to_owned(),
-            AggregateArguments::Unary(value) => {
-                self.expression_from(value, input).to_string()
-            }
-            AggregateArguments::StringAgg { value, delimiter } => {
-                // SAFETY: `delimiter` is a live C string. PostgreSQL returns a
-                // current-context SQL literal which is copied into this value.
-                let quoted =
-                    unsafe { pg_sys::quote_literal_cstr(delimiter.as_ptr()) };
-                let quoted = unsafe { CStr::from_ptr(quoted) }.to_string_lossy();
-                format!("{}, {quoted}", self.expression_from(value, input))
-            }
         };
         let distinct = if aggregate.is_distinct() {
             "DISTINCT "
@@ -133,6 +141,28 @@ impl<'a> ExpressionFormatter<'a> {
             format!(" FILTER (WHERE {})", self.expression_from(predicate, input))
         });
         format!("{name}({distinct}{arguments}{order_by}){filter}")
+    }
+
+    /// A call combining the partial results of a finer grouping, as the
+    /// accumulation it executes: a COUNT or SUM sums them, MIN and MAX take
+    /// their extreme, and AVG divides their sums.
+    fn combined_aggregate(
+        &self,
+        kind: AggregateKind,
+        partial: &ExecutionExpr,
+        count: Option<&ExecutionExpr>,
+        input: &QueryNode,
+    ) -> String {
+        let partial = self.expression_from(partial, input);
+        match (kind, count) {
+            (AggregateKind::Min, _) => format!("MIN({partial})"),
+            (AggregateKind::Max, _) => format!("MAX({partial})"),
+            (AggregateKind::Average, Some(count)) => format!(
+                "SUM({partial}) / SUM({})",
+                self.expression_from(count, input)
+            ),
+            _ => format!("SUM({partial})"),
+        }
     }
 
     fn order_key(

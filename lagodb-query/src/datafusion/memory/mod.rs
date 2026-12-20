@@ -14,7 +14,6 @@ use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec,
 };
-use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -23,6 +22,7 @@ use crate::{ExecutionProfile, HashJoinFallback};
 
 use super::error::QueryExecutionError;
 use super::join_planning::{AdaptiveHashJoinExec, JoinMemoryPolicy};
+use super::physical_plan::SerialCteExec;
 use super::spill::PgTempFileFactory;
 use admission_pool::SpillAdmissionPool;
 
@@ -230,7 +230,7 @@ impl QueryExecutionLimits {
             } else {
                 (self.hash_memory_bytes, partitions)
             }
-        } else if let Some(cte) = node.downcast_ref::<MaterializedCteExec>() {
+        } else if let Some(cte) = node.downcast_ref::<SerialCteExec>() {
             // Each partition of the body buffers its rows for every scan,
             // spilling past its share, as PostgreSQL's CTE tuplestore does
             // past `work_mem`.
