@@ -581,18 +581,11 @@ DROP TABLE spill_result;
 -- charging every slice for the whole buffers, at least 4.5MB, would spill.
 -- The slice count and the sizes follow from the default 8192-row batches.
 SET work_mem = '1792kB';
-SELECT jsonb_path_exists(plan,
-           '$.** ? (@."Node Type" == "SerialCteExec"
-                   && @."Metric: buffered_rows" == 39600
-                   && @."Metric: spill_count" == 0)')
-           AS cte_in_memory,
-       jsonb_path_exists(plan,
-           '$.** ? (@."Node Type" == "SerialCteExec")
-                 .Plans[0].** ? (@."Node Type" == "AggregateExec"
-                                 && @."Metric: output_rows" == 39600
-                                 && @."Metric: output_batches" == 5
-                                 && @."Metric: spill_count" == 0)')
-           AS sliced_aggregate
+SELECT cte -> 'Metric: buffered_rows' AS buffered_rows,
+       cte -> 'Metric: spill_count' AS cte_spills,
+       aggregate -> 'Metric: output_rows' AS aggregate_rows,
+       aggregate -> 'Metric: output_batches' AS aggregate_batches,
+       aggregate -> 'Metric: spill_count' AS aggregate_spills
 FROM pg_temp.explain_json($$
 WITH totals AS (
     SELECT id, count(*) AS n, sum(key) AS total
@@ -603,7 +596,11 @@ SELECT count(*) AS groups, sum(n) AS n, sum(total) AS total
 FROM (SELECT n, total FROM totals
       UNION ALL
       SELECT n, total FROM totals WHERE id % 2 = 0) AS t
-$$) AS document(plan);
+$$) AS document(plan),
+     jsonb_path_query_first(plan,
+         '$.** ? (@."Node Type" == "SerialCteExec")') AS cte,
+     jsonb_path_query_first(cte,
+         '$.Plans[0].** ? (@."Node Type" == "AggregateExec")') AS aggregate;
 
 WITH totals AS (
     SELECT id, count(*) AS n, sum(key) AS total

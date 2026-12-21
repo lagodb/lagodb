@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -211,15 +211,23 @@ impl WorkerTableScanSource {
         self: &Arc<Self>,
         work_ids: &[SourceWorkId],
         maximum_batch_rows: u64,
-        runtime_predicate: *const TableScanRuntimePredicate,
+        runtime_predicate: Option<&[u8]>,
+        evolving_predicate: *const TableScanRuntimePredicate,
         row_filters: &[TableScanRowFilter<'_>],
     ) -> Result<WorkerProviderStreamReader, PgReportError> {
         let error_slot = Arc::new(StreamErrorSlot::new());
+        // The provider decodes the encoded predicate of the filters complete
+        // at open during this synchronous call.
+        let runtime_predicate = runtime_predicate
+            .map(|encoded| TableScanRuntimePredicate::replacement(0, encoded));
         let request = TableScanWorkerStreamRequest::new(
             work_ids,
             maximum_batch_rows,
             error_slot.as_non_null(),
-            runtime_predicate,
+            runtime_predicate
+                .as_ref()
+                .map_or(ptr::null(), ptr::from_ref),
+            evolving_predicate,
             row_filters,
         );
         let mut stream = FFI_ArrowArrayStream::empty();

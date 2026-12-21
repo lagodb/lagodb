@@ -88,9 +88,15 @@ pub struct TableScanWorkerStreamRequest<'a> {
     pub maximum_batch_rows: u64,
     /// Engine-owned error slot that remains live until stream release.
     pub stream_error: NonNull<CallbackErrorReport>,
-    /// Optional worker-local dynamic pruning predicate (e.g. join min/max
-    /// bounds) decoded synchronously during `open_stream` for row-group pruning.
+    /// Optional worker-local dynamic pruning predicate built from filters
+    /// already complete at open (e.g. join min/max bounds), decoded
+    /// synchronously during `open_stream` for file and row-group pruning.
     pub runtime_predicate: *const TableScanRuntimePredicate,
+    /// Optional evolving predicate slot for filters still incomplete at open,
+    /// with the contract of `TableScanStreamRequest::evolving_predicate`: read
+    /// from this synchronous `open_stream` call until stream release, payload
+    /// valid only for the read that observed it, used only to skip data.
+    pub evolving_predicate: *const TableScanRuntimePredicate,
     /// Optional stream-lifetime vectorized row filters (e.g. worker-local
     /// `HashTableLookupExpr` or `InListExpr`). The descriptor slice is borrowed
     /// for `open_stream`; each entry's `context` stays live until stream release.
@@ -104,6 +110,7 @@ impl<'a> TableScanWorkerStreamRequest<'a> {
         maximum_batch_rows: u64,
         stream_error: NonNull<CallbackErrorReport>,
         runtime_predicate: *const TableScanRuntimePredicate,
+        evolving_predicate: *const TableScanRuntimePredicate,
         row_filters: &'a [TableScanRowFilter<'a>],
     ) -> Self {
         Self {
@@ -111,6 +118,7 @@ impl<'a> TableScanWorkerStreamRequest<'a> {
             maximum_batch_rows,
             stream_error,
             runtime_predicate,
+            evolving_predicate,
             row_filters: AbiSlice::new(row_filters),
         }
     }

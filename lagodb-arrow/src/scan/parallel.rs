@@ -18,7 +18,9 @@ use lagodb_core::runtime_api::{
 };
 
 use super::export;
-use super::provider::{ScanSupport, TableScanProvider, TableScanStream};
+use super::provider::{
+    EvolvingPredicate, ScanSupport, TableScanProvider, TableScanStream,
+};
 use super::row_filter::ScanRowFilter;
 
 /// Immutable provider payload copied into the parallel query protocol.
@@ -64,11 +66,13 @@ impl WorkerSourcePayload {
     }
 }
 
-/// Worker-local stream options carrying batch limits plus any eagerly decoded
-/// worker-local dynamic pruning predicate and imported vectorized row filters.
+/// Worker-local stream options carrying batch limits, the eagerly decoded
+/// pruning predicate of filters complete at open, the evolving predicate slot
+/// of filters still incomplete, and imported vectorized row filters.
 pub struct WorkerStreamOptions {
     maximum_batch_rows: u64,
     runtime_predicate: Option<RuntimePruningPredicate<'static>>,
+    evolving_predicate: Option<EvolvingPredicate>,
     row_filters: Vec<ScanRowFilter>,
 }
 
@@ -108,6 +112,11 @@ impl WorkerStreamOptions {
         Ok(Self {
             maximum_batch_rows: request.maximum_batch_rows,
             runtime_predicate,
+            // SAFETY: the request's evolving slot follows the stream-lifetime
+            // contract of `TableScanWorkerStreamRequest::evolving_predicate`.
+            evolving_predicate: unsafe {
+                EvolvingPredicate::from_request(request.evolving_predicate)
+            },
             row_filters,
         })
     }
@@ -122,6 +131,13 @@ impl WorkerStreamOptions {
         &mut self,
     ) -> Option<RuntimePruningPredicate<'static>> {
         self.runtime_predicate.take()
+    }
+
+    /// Take the engine's evolving predicate slot once during stream
+    /// initialization; `None` when every runtime filter was complete at open.
+    #[inline]
+    pub fn take_evolving_predicate(&mut self) -> Option<EvolvingPredicate> {
+        self.evolving_predicate.take()
     }
 
     #[inline]

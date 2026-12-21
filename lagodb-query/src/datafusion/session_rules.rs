@@ -3,10 +3,15 @@
 
 use std::sync::Arc;
 
+use datafusion::common::Result;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFinalAggregate;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 
 use super::join_planning::JoinSessionRules;
 use super::memory::QueryExecutionLimits;
@@ -34,7 +39,25 @@ impl<'a> QuerySessionRules<'a> {
         JoinSessionRules::query_planner()
     }
 
-    pub(in crate::datafusion) fn apply(self, state: SessionState) -> SessionState {
+    pub(in crate::datafusion) fn apply(
+        self,
+        mut state: SessionState,
+    ) -> SessionState {
+        // A dynamic filter drops rows below the operator that produces it,
+        // before the expressions between them run: a TopK, join or ungrouped
+        // MIN/MAX filter reaches the scan through a FilterExec, a join's
+        // probe side or an aggregate's FILTER. PostgreSQL evaluates a volatile
+        // function there once per row it reaches, so with a filter the engine
+        // calls it fewer times (`nextval` advances less, and a later FILTER
+        // decision shifts). The producers decide whether to publish a filter
+        // while the plan is optimized, so turning them off here covers serial
+        // and parallel runs.
+        if self.fragment.has_volatile_expression() {
+            let optimizer = &mut state.config_mut().options_mut().optimizer;
+            optimizer.enable_topk_dynamic_filter_pushdown = false;
+            optimizer.enable_join_dynamic_filter_pushdown = false;
+            optimizer.enable_aggregate_dynamic_filter_pushdown = false;
+        }
         let joins = JoinSessionRules::for_fragment(self.fragment, self.limits);
         let has_join = joins.is_some();
         let has_having = self.fragment.has_having_filter();
@@ -120,17 +143,83 @@ impl<'a> QuerySessionRules<'a> {
     /// EnsureRequirements coalesces its input instead. The rule keeps its own
     /// conditions: grouping sets, which only a raw-input stage expands, and
     /// a filter or limit that differ between the stages keep both stages.
-    /// The default rule, after EnsureRequirements, moves before it: once the
-    /// stages are merged a second run finds nothing to merge.
+    /// [`CombineSerialAggregates`] also keeps a partial stage that produces a
+    /// dynamic filter. It replaces the default rule, which ran after
+    /// EnsureRequirements: once the stages are merged, a second run finds
+    /// nothing to merge.
     fn combine_serial_aggregates(
         rules: &mut Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
     ) {
-        let combine = CombinePartialFinalAggregate::new();
-        rules.retain(|rule| rule.name() != combine.name());
+        let default_rule = CombinePartialFinalAggregate::new();
+        rules.retain(|rule| rule.name() != default_rule.name());
         let ensure_requirements = rules
             .iter()
             .position(|rule| rule.name() == "EnsureRequirements")
             .expect("the default physical optimizer includes EnsureRequirements");
-        rules.insert(ensure_requirements, Arc::new(combine));
+        rules.insert(ensure_requirements, Arc::new(CombineSerialAggregates));
+    }
+}
+
+/// `CombinePartialFinalAggregate`, except for a partial stage that produces a
+/// dynamic filter.
+///
+/// DataFusion builds the MIN/MAX dynamic filter of an ungrouped aggregate
+/// only on its `Partial` stage, deciding once when the node is built
+/// (`AggregateExec::init_dynamic_filter`). A merged `Single` stage is a new
+/// node without one, so a serial `min(x)` would read every row where the
+/// filter lets the scan skip the files that cannot lower the minimum, as it
+/// does in a parallel run. The kept final stage reads one row per partition.
+#[derive(Debug)]
+struct CombineSerialAggregates;
+
+impl CombineSerialAggregates {
+    /// A final stage directly over a partial stage that produces a dynamic
+    /// filter, DataFusion's own decision as `dynamic_expressions_produced`
+    /// reports it.
+    fn keeps_partial_stage(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        let Some(final_stage) = plan.downcast_ref::<AggregateExec>() else {
+            return false;
+        };
+        if !matches!(
+            final_stage.mode(),
+            AggregateMode::Final | AggregateMode::FinalPartitioned
+        ) {
+            return false;
+        }
+        final_stage
+            .input()
+            .downcast_ref::<AggregateExec>()
+            .is_some_and(|partial| {
+                *partial.mode() == AggregateMode::Partial
+                    && !partial.dynamic_expressions_produced().is_empty()
+            })
+    }
+}
+
+impl PhysicalOptimizerRule for CombineSerialAggregates {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        // The same switch under which the partial stage hands its filter to
+        // its input (`AggregateExec::gather_filters_for_pushdown`).
+        let keep_filters = config.optimizer.enable_aggregate_dynamic_filter_pushdown;
+        plan.transform_down(|plan| {
+            if keep_filters && Self::keeps_partial_stage(&plan) {
+                return Ok(Transformed::no(plan));
+            }
+            // The function `CombinePartialFinalAggregate` applies to each node.
+            AggregateExec::try_combine_partial_final(plan)
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "CombineSerialAggregates"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
     }
 }

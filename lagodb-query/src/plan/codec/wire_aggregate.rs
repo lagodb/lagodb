@@ -98,9 +98,9 @@ impl QueryPlanData {
                     ExecutionExprCodec::decode(record, runtime_value_count)
                 })?;
                 let count = if reader.read_bool()? {
-                    Some(reader.read_nested(|record| {
+                    Some(Box::new(reader.read_nested(|record| {
                         ExecutionExprCodec::decode(record, runtime_value_count)
-                    })?)
+                    })?))
                 } else {
                     None
                 };

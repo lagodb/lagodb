@@ -10,7 +10,7 @@ mod stream;
 mod watch;
 
 pub(in crate::datafusion) use reactor::{
-    ParallelRuntime, ReactorAttachment, WakerSet,
+    ParallelRuntime, ReactorAttachment, ReactorService, WakerSet,
 };
 pub(in crate::datafusion) use region::{TransportLayout, TransportRegion};
 pub(in crate::datafusion) use resolver::{

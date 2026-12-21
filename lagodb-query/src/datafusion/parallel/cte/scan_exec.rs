@@ -9,7 +9,9 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, EmissionType, SchedulingType,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, EmptyRecordBatchStream,
@@ -22,6 +24,7 @@ use datafusion_distributed::{
 use futures::stream;
 use lagodb_core::query_contract::CteId;
 
+use super::super::source_context::ParallelSourceContext;
 use super::{CteSegment, CteStore};
 use crate::datafusion::spill::{
     BucketChunks, BucketRun, BucketRunFormat, SharedFiles,
@@ -81,12 +84,17 @@ impl CteScanExec {
         runs: ScanRuns,
         store: Arc<CteStore>,
     ) -> Self {
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
+        // The stream gives the thread back after every batch
+        // (`ParallelSourceContext::schedule`).
+        let properties = Arc::new(
+            PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )
+            .with_scheduling_type(SchedulingType::Cooperative),
+        );
         Self {
             cte,
             runs,
@@ -221,7 +229,7 @@ impl ExecutionPlan for CteScanExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         if partition != 0 {
             return Err(DataFusionError::Internal(format!(
@@ -244,10 +252,8 @@ impl ExecutionPlan for CteScanExec {
             next: 0,
             chunks: None,
         };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stream::iter(reader),
-        )))
+        Ok(ParallelSourceContext::of(&context)?
+            .schedule(RecordBatchStreamAdapter::new(schema, stream::iter(reader))))
     }
 }
 

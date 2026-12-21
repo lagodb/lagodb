@@ -13,6 +13,7 @@ mod scalar;
 mod scan_exec;
 mod scan_metrics;
 mod session;
+mod source_context;
 mod source_inventory;
 mod stages;
 mod transport;

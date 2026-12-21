@@ -81,15 +81,17 @@ impl IcebergBoundPredicate {
     /// Conjoin the predicates the Arrow reader evaluates. A set stays with file
     /// pruning; `PredicateCapabilities` records why.
     ///
-    /// iceberg-lite, like iceberg-rust, evaluates this filter on each file's
-    /// own column types, before type promotion, and casts the literal down to
-    /// the file's type (`try_cast_literal`). On a file written before an
-    /// `int` -> `long`, `float` -> `double`, decimal precision or `date` ->
-    /// `timestamp` promotion, an out-of-range literal becomes NULL and a double
-    /// literal is rounded to real, so the filter can drop rows PostgreSQL
-    /// keeps. Only foreign tables are exposed: managed tables reject
-    /// `ALTER COLUMN TYPE`. The defect is upstream's; merge the fix into
-    /// iceberg-lite once it lands rather than gating promoted columns here.
+    /// iceberg-lite, like iceberg-rust before #3540, evaluates this filter on
+    /// each file's own column types, before type promotion, and casts the
+    /// literal down to the file's type (`try_cast_literal`). On a file written
+    /// before an `int` -> `long`, `float` -> `double`, decimal precision or
+    /// `date` -> `timestamp` promotion, an out-of-range literal becomes NULL
+    /// and a double literal is rounded to real, so the filter can drop rows
+    /// PostgreSQL keeps. Only foreign tables are exposed: managed tables
+    /// reject `ALTER COLUMN TYPE`. Upstream fixed it in #3540, which promotes
+    /// the filter columns to the table types first; iceberg-lite takes it at
+    /// its next upstream sync, applying it to its own PostDecode filter path
+    /// as well, rather than gating promoted columns here.
     ///
     /// https://github.com/apache/iceberg-rust/issues/3122
     /// https://github.com/apache/iceberg-rust/pull/3540

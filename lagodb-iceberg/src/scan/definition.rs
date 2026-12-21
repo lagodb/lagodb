@@ -149,18 +149,15 @@ impl ScanDefinition {
             None => builder.without_snapshot(),
         };
         if let Some(predicate) = filter {
-            // This limitation is also present in upstream iceberg-rust. The
-            // predicate and inclusive partition projection use the scan schema,
-            // but partition tuples use each manifest's embedded schema. After
-            // identity-source promotion int -> long, StructAccessor pairs the
-            // historical Int literal with the scan's Long type without converting
-            // it. ExpressionEvaluator compares that Datum with the predicate's
-            // Long literal: equality is false and PartialOrd returns None, so
-            // equality/range visitors can discard a live data file.
-            // Upstream and iceberg-lite default scans use the current table
-            // schema, exposing this after schema-only evolution. Explicit
-            // snapshot scans also expose it when the snapshot uses the promoted
-            // schema and retains old manifests. Neither coerces values here.
+            // Partition tuples and column bounds are decoded under each
+            // manifest's own schema, while the predicate binds to the scan
+            // schema. iceberg-lite 032d4e7a ported upstream #3483 and #3516,
+            // which widen int -> long and float -> double partition values
+            // while fetching manifest entries and column bounds in the
+            // inclusive metrics evaluator, so pruning compares like types
+            // after those promotions. Date -> timestamp bounds
+            // (upstream #3522, fe8a8886) await the next upstream sync; the
+            // spec rules that promotion out for identity partitions.
             //
             // A separate upstream fallback checks whether any source id in a
             // spec is absent from the current schema before projection. On the
@@ -170,20 +167,12 @@ impl ScanDefinition {
             // remain active, so this is conservative but can scan extra files.
             // PR #2845 introduced the fallback; PR #2869 moved it into the
             // per-spec cache and made the whole-spec behavior persistent.
-            // Related issue #3122 covers Arrow reader/page-index promotion, not
-            // this manifest partition/metrics pruning boundary: PR #3540 fixes
-            // the row filter and PRs #3507/#3521 the page index (all open;
-            // PR #3123 was closed unmerged). Those reader changes do not fix
-            // manifest partition pruning.
-            // Do not add a LagoDB-only coercion here. Wait for iceberg-rust to
-            // make these evaluators promotion-aware, then merge that upstream
-            // change into iceberg-lite and remove this limitation.
+            // Do not add a LagoDB-only coercion here; take the upstream fixes
+            // through iceberg-lite's upstream syncs.
             // https://github.com/apache/iceberg-rust/pull/2845
             // https://github.com/apache/iceberg-rust/pull/2869
-            // https://github.com/apache/iceberg-rust/issues/3122
-            // https://github.com/apache/iceberg-rust/pull/3540
-            // https://github.com/apache/iceberg-rust/pull/3507
-            // https://github.com/apache/iceberg-rust/pull/3521
+            // https://github.com/apache/iceberg-rust/pull/3483
+            // https://github.com/apache/iceberg-rust/pull/3522
             builder = builder.with_filter(predicate.clone());
         }
         if let Some(delta) = self.delta.as_ref() {

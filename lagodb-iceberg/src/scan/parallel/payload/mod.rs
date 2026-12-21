@@ -291,7 +291,7 @@ impl TaskFileRecord {
             partition_spec_id: self.partition_spec_id,
             schema: Arc::clone(&metadata.schema),
             project_field_ids: metadata.project_field_ids.clone(),
-            predicate: metadata.predicate.clone(),
+            predicate: None,
             deletes: self.deletes,
             partition: self.partition.map(|values| {
                 values

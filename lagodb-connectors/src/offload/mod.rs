@@ -23,7 +23,8 @@ struct BackendLocal<T>(T);
 // engine's plan traits; the engine creates, polls and drops bound scans, task
 // plans, worker sources and streams on the owning backend's thread alone.
 // The wrapped connector storage handles and read-progress counters use `Rc`
-// and `Cell` and are never reached from another thread.
+// and `Cell`, and a stream's evolving predicate handle points into the
+// engine; none is reached from another thread.
 unsafe impl<T> Send for BackendLocal<T> {}
 unsafe impl<T> Sync for BackendLocal<T> {}
 

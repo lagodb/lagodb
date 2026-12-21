@@ -2,10 +2,11 @@
 -- QUERY_OFFLOAD_CTES
 --
 -- Materialized and inlined CTE absorption, multi-reference CTE boundaries,
--- boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/count(*) > 0),
--- unabsorbed InitPlan handoff from omitted query levels, HAVING scalar
--- subqueries over CTEs that the engine computes, and distributed parallel
--- CTE and scalar pre-stages for managed Iceberg query offload.
+-- derived conditions that filter a shared CTE's body by its references'
+-- filters, boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/
+-- count(*) > 0), unabsorbed InitPlan handoff from omitted query levels,
+-- HAVING scalar subqueries over CTEs that the engine computes, and distributed
+-- parallel CTE and scalar pre-stages for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_ctes.sql covers CTEs, InitPlans, mark joins, and
@@ -195,8 +196,8 @@ JOIN monthly AS mar
   ON mar.warehouse = feb.warehouse AND mar.item_id = feb.item_id
 WHERE feb.month = 2 AND mar.month = 3
 ORDER BY 1, 2;
-                                                                   QUERY PLAN                                                                    
--------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                     QUERY PLAN                                                                                                                     
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Sort
@@ -205,11 +206,13 @@ ORDER BY 1, 2;
                ->  Materialize CTEs
                      ->  CTE
                            CTE Name: cte1
-                           ->  Aggregate
-                                 Group Key: warehouse, item_id, CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END
-                                 Aggregates: SUM(quantity)
-                                 ->  Table Scan on inventory
-                                       Access Method: iceberg
+                           ->  Filter
+                                 Filter: ((CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END = runtime value) OR (CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END = runtime value))
+                                 ->  Aggregate
+                                       Group Key: warehouse, item_id, CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END
+                                       Aggregates: SUM(quantity)
+                                       ->  Table Scan on inventory
+                                             Access Method: iceberg
                      ->  Hash Join
                            Join Type: Inner
                            Hash Cond: warehouse = warehouse AND item_id = item_id
@@ -221,7 +224,7 @@ ORDER BY 1, 2;
                                  Filter: (CASE WHEN (stock_date < runtime value) THEN runtime value ELSE runtime value END = runtime value)
                                  ->  CTE Scan
                                        CTE Name: cte1
-(24 rows)
+(26 rows)
 
 WITH monthly AS (
     SELECT warehouse, item_id,
@@ -632,6 +635,487 @@ ORDER BY 1;
        3 | 30.00
        4 | 40.00
 (3 rows)
+
+-- A UNION ALL of two references to a grouped CTE: the leaf without a WHERE
+-- clause is pulled up into the outer query's appendrel as the reference
+-- itself, the other stays a leaf subquery, and the engine computes the CTE
+-- once for both.
+EXPLAIN (COSTS OFF)
+WITH item_stock AS (
+    SELECT item_id, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id
+)
+SELECT item_id, total FROM item_stock
+UNION ALL
+SELECT item_id, total * 2 FROM item_stock WHERE item_id > 2
+ORDER BY 1, 2;
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: UNION ALL.column1 ASC NULLS LAST, UNION ALL.column2 ASC NULLS LAST
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Aggregate
+                           Group Key: item_id
+                           Aggregates: SUM(quantity)
+                           ->  Table Scan on inventory
+                                 Access Method: iceberg
+               ->  UNION ALL
+                     ->  CTE Scan
+                           CTE Name: cte1
+                     ->  Projection
+                           ->  Filter
+                                 Filter: (item_id > runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(20 rows)
+
+WITH item_stock AS (
+    SELECT item_id, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id
+)
+SELECT item_id, total FROM item_stock
+UNION ALL
+SELECT item_id, total * 2 FROM item_stock WHERE item_id > 2
+ORDER BY 1, 2;
+ item_id | total 
+---------+-------
+       1 |    46
+       2 |    27
+       3 |      
+       3 |      
+(4 rows)
+
+-- ============================================================================
+-- Derived conditions of shared CTEs.
+-- ============================================================================
+-- The references' filters imply a condition every row they read satisfies;
+-- it filters the CTE's body as deep as its column passes unchanged.
+-- A grouped CTE read twice, each reference filtering the warehouse key: every
+-- row a reference reads has warehouse 'east' or 'west', a condition that
+-- passes the grouping key and filters the inventory scan inside the CTE, while
+-- each reference keeps its own filter.
+EXPLAIN (COSTS OFF)
+WITH item_stock AS (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+                                                     QUERY PLAN                                                     
+--------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: item_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: item_id, warehouse
+                                 Aggregates: SUM(quantity)
+                                 ->  Table Scan on inventory
+                                       Access Method: iceberg
+                                       Derived Filter: ((warehouse = runtime value) OR (warehouse = runtime value))
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: item_id = item_id
+                           ->  Filter
+                                 Filter: (warehouse = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                           ->  Filter
+                                 Filter: (warehouse = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(25 rows)
+
+WITH item_stock AS (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+ item_id | east_total | west_total 
+---------+------------+------------
+       1 |         30 |         16
+       2 |         22 |          5
+(2 rows)
+
+-- The same CTE written MATERIALIZED keeps PostgreSQL's evaluation boundary:
+-- its query reads every inventory row.
+EXPLAIN (COSTS OFF)
+WITH item_stock AS MATERIALIZED (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: item_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: item_id, warehouse
+                                 Aggregates: SUM(quantity)
+                                 ->  Table Scan on inventory
+                                       Access Method: iceberg
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: item_id = item_id
+                           ->  Filter
+                                 Filter: (warehouse = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                           ->  Filter
+                                 Filter: (warehouse = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(24 rows)
+
+-- A HAVING turns DataFusion's filter pushdown off for the fragment; the
+-- derived condition still filters the inventory scan, with its own filter.
+EXPLAIN (COSTS OFF)
+WITH item_stock AS (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+    HAVING count(*) > 1
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+                                                           QUERY PLAN                                                           
+--------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: item_id ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Projection
+                                 ->  Filter
+                                       Filter: ((COUNT(*) > runtime value))
+                                       ->  Aggregate
+                                             Group Key: item_id, warehouse
+                                             Aggregates: SUM(quantity), COUNT(*)
+                                             ->  Table Scan on inventory
+                                                   Access Method: iceberg
+                                                   Derived Filter: ((warehouse = runtime value) OR (warehouse = runtime value))
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: item_id = item_id
+                           ->  Filter
+                                 Filter: (warehouse = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                           ->  Filter
+                                 Filter: (warehouse = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(28 rows)
+
+WITH item_stock AS (
+    SELECT item_id, warehouse, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id, warehouse
+    HAVING count(*) > 1
+)
+SELECT e.item_id, e.total AS east_total, w.total AS west_total
+FROM item_stock AS e
+JOIN item_stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+ item_id | east_total | west_total 
+---------+------------+------------
+       1 |         30 |         16
+       2 |         22 |          5
+(2 rows)
+
+-- The projection that HAVING's aggregate exits through passes the NUMERIC
+-- group key on in its fixed decimal type, so the derived condition on the
+-- price filters the item scan.
+EXPLAIN (COSTS OFF)
+WITH prices AS (
+    SELECT price, count(*) AS n
+    FROM item
+    GROUP BY price
+    HAVING count(*) > 0
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+                                                                QUERY PLAN                                                                
+------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Projection
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Filter
+                           Filter: ((COUNT(*) > runtime value))
+                           ->  Aggregate
+                                 Group Key: price
+                                 Aggregates: COUNT(*)
+                                 ->  Table Scan on item
+                                       Access Method: iceberg
+                                       Derived Filter: ((price = runtime value::decimal(7, 2)) OR (price = runtime value::decimal(7, 2)))
+               ->  Nested Loop
+                     Join Type: Inner
+                     ->  Filter
+                           Filter: (price = runtime value::decimal(7, 2))
+                           ->  CTE Scan
+                                 CTE Name: cte1
+                     ->  Filter
+                           Filter: (price = runtime value::decimal(7, 2))
+                           ->  CTE Scan
+                                 CTE Name: cte1
+(24 rows)
+
+WITH prices AS (
+    SELECT price, count(*) AS n
+    FROM item
+    GROUP BY price
+    HAVING count(*) > 0
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+  low  | high  
+-------+-------
+ 10.00 | 20.00
+(1 row)
+
+-- A UNION's NUMERIC column carries its fixed decimal type through the
+-- set operation: the condition filters both branches' scans.
+EXPLAIN (COSTS OFF)
+WITH prices AS (
+    SELECT u.price
+    FROM (SELECT item_id, price FROM item
+          UNION
+          SELECT item_id, price FROM item) AS u
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+                                                                        QUERY PLAN                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Projection
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  Projection
+                           ->  UNION
+                                 ->  Projection
+                                       ->  Table Scan on item
+                                             Access Method: iceberg
+                                             Derived Filter: ((item.price = runtime value::decimal(7, 2)) OR (item.price = runtime value::decimal(7, 2)))
+                                 ->  Projection
+                                       ->  Table Scan on item
+                                             Access Method: iceberg
+                                             Derived Filter: ((item.price = runtime value::decimal(7, 2)) OR (item.price = runtime value::decimal(7, 2)))
+               ->  Nested Loop
+                     Join Type: Inner
+                     ->  Filter
+                           Filter: (UNION.column2 = runtime value::decimal(7, 2))
+                           ->  CTE Scan
+                                 CTE Name: cte1
+                     ->  Filter
+                           Filter: (UNION.column2 = runtime value::decimal(7, 2))
+                           ->  CTE Scan
+                                 CTE Name: cte1
+(26 rows)
+
+WITH prices AS (
+    SELECT u.price
+    FROM (SELECT item_id, price FROM item
+          UNION
+          SELECT item_id, price FROM item) AS u
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+  low  | high  
+-------+-------
+ 10.00 | 20.00
+(1 row)
+
+-- The ORDER BY keeps the inner UNION a subquery that PostgreSQL leaves as a
+-- member of the outer UNION ALL. The member reads only the price of the
+-- UNION's columns, through a projection that keeps its fixed decimal type,
+-- so the condition filters all three scans.
+EXPLAIN (COSTS OFF)
+WITH prices AS (
+    SELECT s.price
+    FROM (SELECT item_id, price FROM item
+          UNION ALL
+          (SELECT item_id, price FROM item
+           UNION
+           SELECT item_id, price FROM item
+           ORDER BY 1)) AS s
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00;
+                                                                           QUERY PLAN                                                                           
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Projection
+         ->  Materialize CTEs
+               ->  CTE
+                     CTE Name: cte1
+                     ->  UNION ALL
+                           ->  Projection
+                                 ->  Table Scan on item
+                                       Access Method: iceberg
+                                       Derived Filter: ((item.price = runtime value::decimal(7, 2)) OR (item.price = runtime value::decimal(7, 2)))
+                           ->  Projection
+                                 ->  UNION
+                                       ->  Projection
+                                             ->  Table Scan on item
+                                                   Access Method: iceberg
+                                                   Derived Filter: ((item.price = runtime value::decimal(7, 2)) OR (item.price = runtime value::decimal(7, 2)))
+                                       ->  Projection
+                                             ->  Table Scan on item
+                                                   Access Method: iceberg
+                                                   Derived Filter: ((item.price = runtime value::decimal(7, 2)) OR (item.price = runtime value::decimal(7, 2)))
+               ->  Nested Loop
+                     Join Type: Inner
+                     ->  Filter
+                           Filter: (UNION ALL.column1 = runtime value::decimal(7, 2))
+                           ->  CTE Scan
+                                 CTE Name: cte1
+                     ->  Filter
+                           Filter: (UNION ALL.column1 = runtime value::decimal(7, 2))
+                           ->  CTE Scan
+                                 CTE Name: cte1
+(31 rows)
+
+WITH prices AS (
+    SELECT s.price
+    FROM (SELECT item_id, price FROM item
+          UNION ALL
+          (SELECT item_id, price FROM item
+           UNION
+           SELECT item_id, price FROM item
+           ORDER BY 1)) AS s
+)
+SELECT a.price AS low, b.price AS high
+FROM prices AS a
+CROSS JOIN prices AS b
+WHERE a.price = 10.00 AND b.price = 20.00
+ORDER BY 1, 2;
+  low  | high  
+-------+-------
+ 10.00 | 20.00
+ 10.00 | 20.00
+ 10.00 | 20.00
+ 10.00 | 20.00
+(4 rows)
+
+-- A UNION deduplicates whole rows; over the text warehouse column the
+-- derived condition filters every branch's scan.
+EXPLAIN (COSTS OFF)
+WITH stock AS (
+    SELECT item_id, warehouse FROM inventory WHERE quantity > 5
+    UNION
+    SELECT item_id, warehouse FROM inventory
+    WHERE stock_date >= DATE '2000-03-01'
+)
+SELECT e.item_id
+FROM stock AS e
+JOIN stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+                                                                  QUERY PLAN                                                                  
+----------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: UNION.column1 ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  UNION
+                                 ->  Projection
+                                       ->  Table Scan on inventory
+                                             Access Method: iceberg
+                                             Filter: (quantity > 5)
+                                             Pushed Filter: (quantity > 5)
+                                             Derived Filter: ((inventory.warehouse = runtime value) OR (inventory.warehouse = runtime value))
+                                 ->  Projection
+                                       ->  Table Scan on inventory
+                                             Access Method: iceberg
+                                             Filter: (stock_date >= '03-01-2000'::date)
+                                             Pushed Filter: (stock_date >= '03-01-2000'::date)
+                                             Derived Filter: ((inventory.warehouse = runtime value) OR (inventory.warehouse = runtime value))
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: UNION.column1 = UNION.column1
+                           ->  Filter
+                                 Filter: (UNION.column2 = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                           ->  Filter
+                                 Filter: (UNION.column2 = runtime value)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+(32 rows)
+
+WITH stock AS (
+    SELECT item_id, warehouse FROM inventory WHERE quantity > 5
+    UNION
+    SELECT item_id, warehouse FROM inventory
+    WHERE stock_date >= DATE '2000-03-01'
+)
+SELECT e.item_id
+FROM stock AS e
+JOIN stock AS w ON w.item_id = e.item_id
+WHERE e.warehouse = 'east' AND w.warehouse = 'west'
+ORDER BY 1;
+ item_id 
+---------
+       1
+       2
+(2 rows)
 
 -- ============================================================================
 -- Boolean SubPlan LEFT MARK rewrites under OR and DISTINCT.

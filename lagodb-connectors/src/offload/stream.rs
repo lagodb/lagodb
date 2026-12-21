@@ -7,7 +7,7 @@ use std::vec::IntoIter;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use lagodb_arrow::scan::{
-    RuntimePredicateUpdate, ScanRowFilter, ScanStreamOptions, TableScanStream,
+    EvolvingPredicate, RuntimePredicateUpdate, ScanRowFilter, TableScanStream,
 };
 
 use crate::format::parquet::{
@@ -22,33 +22,41 @@ use super::columns::ScanColumns;
 use super::error::Error;
 use super::scan::TaskSplit;
 
-/// Re-plans the engine's evolving runtime predicate before each split.
+/// Re-plans the engine's evolving runtime predicate before each split, for
+/// serial and worker streams alike.
 pub(super) struct EvolvingFilters {
-    options: ScanStreamOptions,
+    predicate: EvolvingPredicate,
     generation: u64,
     /// The bound schema the runtime predicate's columns index.
     schema: SchemaRef,
+    /// The stream's filters at open: the planned ones, plus in a worker the
+    /// translated predicate of runtime filters complete at open.
     planned: Box<[ParquetBoundPredicate]>,
 }
 
 impl EvolvingFilters {
     pub(super) fn new(
-        options: ScanStreamOptions,
+        predicate: EvolvingPredicate,
         schema: SchemaRef,
         planned: Box<[ParquetBoundPredicate]>,
     ) -> Self {
         Self {
-            options,
+            predicate,
             generation: 0,
             schema,
             planned,
         }
     }
 
-    /// The planned predicates plus the newest supplemental one, when the
-    /// engine published a new generation.
+    /// The stream's filters at open plus the newest supplemental one, when
+    /// the engine published a new generation. The supplemental predicate only
+    /// prunes: the engine evaluates the evolving filters on every batch
+    /// itself, under a snapshot at least as new as this one.
     fn update(&mut self) -> Result<Option<Box<[ParquetBoundPredicate]>>, Error> {
-        let Some(update) = self.options.runtime_predicate_update(self.generation)?
+        // SAFETY: called while opening a split on the backend thread: the
+        // first during the owning stream's synchronous open, the rest inside
+        // its Arrow `get_next` callback, before its release callback returns.
+        let Some(update) = (unsafe { self.predicate.update(self.generation) })?
         else {
             return Ok(None);
         };
@@ -58,6 +66,7 @@ impl EvolvingFilters {
                 ParquetRuntimePredicateTranslator::new(&self.schema)
                     .translate(&predicate)?
                     .into_predicate()
+                    .map(ParquetBoundPredicate::into_pruning_only)
             }
             RuntimePredicateUpdate::Clear { .. } => None,
         };

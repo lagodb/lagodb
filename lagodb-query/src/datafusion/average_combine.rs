@@ -257,10 +257,6 @@ impl GroupsAccumulator for CombinedGroupAverages {
         ])
     }
 
-    fn supports_convert_to_state(&self) -> bool {
-        true
-    }
-
     fn size(&self) -> usize {
         self.sums.capacity() * size_of::<f64>()
             + self.counts.capacity() * size_of::<i64>()

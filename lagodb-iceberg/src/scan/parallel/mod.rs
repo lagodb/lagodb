@@ -4,6 +4,7 @@ mod execution;
 mod grouping;
 mod payload;
 
+use iceberg_lite::expr::BoundPredicate;
 use iceberg_lite::scan::FileScanTask;
 use iceberg_lite::spec::SchemaRef as IcebergSchemaRef;
 
@@ -69,6 +70,13 @@ impl TaskInventory {
         self.inner.case_sensitive()
     }
 
+    /// The leader's bound scan predicate, shared by every task.
+    pub(crate) fn predicate(&self) -> Option<&BoundPredicate> {
+        self.inner.predicate()
+    }
+
+    /// The group's tasks, without a predicate: each reader applies its own,
+    /// the scan's current one or [`Self::predicate`], to every task.
     pub(crate) fn group_tasks(
         &self,
         work_id: u32,

@@ -62,7 +62,8 @@ impl ParallelTableScanStream {
     }
 
     /// Opens the provider stream on the first poll unless a completed dynamic
-    /// filter already resolved to constant `false`/`null` (`Ok(false)`).
+    /// filter, or the first snapshot of an evolving one, already resolved to
+    /// constant `false`/`null` (`Ok(false)`).
     fn open_if_needed(&mut self) -> Result<bool> {
         if self.reader.is_some() {
             return Ok(true);
@@ -71,7 +72,7 @@ impl ParallelTableScanStream {
             .metrics
             .as_ref()
             .map(ParallelScanMetrics::row_filter_counters);
-        let filters = match self
+        let (filters, open_predicate) = match self
             .pending_filters
             .take()
             .expect("a lazy parallel table scan opens exactly once")
@@ -81,7 +82,10 @@ impl ParallelTableScanStream {
                 self.finished = true;
                 return Ok(false);
             }
-            WorkerFilterActivation::Active(filters) => filters,
+            WorkerFilterActivation::Active {
+                filters,
+                open_predicate,
+            } => (filters, open_predicate),
         };
         let row_filters = filters.collect_row_filter_abis();
         let mut reader = self
@@ -89,7 +93,8 @@ impl ParallelTableScanStream {
             .open_stream(
                 &self.work_ids,
                 self.maximum_batch_rows,
-                filters.runtime_predicate(),
+                open_predicate.as_deref(),
+                filters.evolving_predicate(),
                 &row_filters,
             )
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -207,7 +212,7 @@ impl Stream for ParallelTableScanStream {
                 match filters.apply(batch) {
                     Ok(filtered) => {
                         if let Some(metrics) = &self.metrics
-                            && filters.has_batch_filter()
+                            && filters.has_batch_predicate()
                         {
                             metrics.record_dynamic_filter(
                                 input_rows,

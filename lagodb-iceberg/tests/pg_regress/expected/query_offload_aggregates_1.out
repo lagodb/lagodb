@@ -2,14 +2,16 @@
 -- QUERY_OFFLOAD_AGGREGATES
 --
 -- Single-relation grouping, aggregate families, FILTER/HAVING, aggregate-local
--- ORDER BY classification, float/int8/numeric precision boundaries, and
--- PARAM_EXTERN binding for managed Iceberg query offload.
+-- ORDER BY classification, float/int8/numeric precision boundaries,
+-- aggregation below a join, and PARAM_EXTERN binding for managed Iceberg
+-- query offload.
 -- PostgreSQL 15 has no presorted aggregates, so its plans have no Sort below
 -- an ordered or DISTINCT aggregate; _1.out is the PostgreSQL 15 output.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_aggregates.sql covers single-relation GROUP BY, aggregate
---     functions, FILTER/HAVING, and GUC ownership on managed Iceberg tables.
+--     functions, FILTER/HAVING, aggregation below a join, and GUC ownership
+--     on managed Iceberg tables.
 --   * query_offload_distinct.sql covers aggregate DISTINCT and query DISTINCT.
 --   * query_offload_expressions.sql covers scalar expressions, arithmetic, and
 --     PostgreSQL fallback converter boundaries.
@@ -1838,6 +1840,7 @@ ORDER BY inv1.wh, inv1.item, inv1.mean, inv1.cov;
                                                    Aggregates: STDDEV_SAMP(qty), AVG(qty)
                                                    ->  Table Scan on inv_stats
                                                          Access Method: iceberg
+                                                         Derived Filter: ((moy = runtime value) OR (moy = runtime value))
                      ->  Hash Join
                            Join Type: Inner
                            Hash Cond: item = item AND wh = wh
@@ -1849,7 +1852,7 @@ ORDER BY inv1.wh, inv1.item, inv1.mean, inv1.cov;
                                  Filter: (moy = runtime value)
                                  ->  CTE Scan
                                        CTE Name: cte1
-(28 rows)
+(29 rows)
 
 WITH inv AS (
     SELECT wh, item, moy, stdev, mean,
@@ -2096,6 +2099,183 @@ EXECUTE numeric_param_exact(NULL, 1);
 
 DEALLOCATE numeric_param_exact;
 RESET plan_cache_mode;
+-- ============================================================================
+-- Aggregation below a join.
+-- ============================================================================
+-- Every aggregate reads only the fact rows, 400 in 4 item groups: the engine
+-- groups them by the join key below the join, which then emits one row per
+-- item, and combines the partial results per category above it.
+CREATE TABLE eager_fact (
+    item_id integer,
+    quantity integer,
+    amount numeric(7, 2)
+) USING iceberg;
+CREATE TABLE eager_item (
+    item_id integer,
+    category text COLLATE "C"
+) USING iceberg;
+INSERT INTO eager_fact
+SELECT g % 4 + 1, g % 9, (g % 13) * 0.75
+FROM generate_series(1, 400) AS g;
+INSERT INTO eager_item VALUES (1, 'books'), (2, 'books'), (3, 'music'), (4, 'toys');
+ANALYZE eager_fact;
+ANALYZE eager_item;
+EXPLAIN (COSTS OFF)
+SELECT i.category, count(*) AS n, sum(f.quantity) AS quantity,
+       sum(f.amount) AS amount, min(f.amount) AS low, avg(f.quantity) AS avg_qty
+FROM eager_fact AS f
+JOIN eager_item AS i ON i.item_id = f.item_id
+GROUP BY i.category
+ORDER BY 1;
+                                                                                QUERY PLAN                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: i.category ASC NULLS LAST
+         ->  Aggregate
+               Group Key: i.category
+               Aggregates: SUM(COUNT(*)), SUM(SUM(f.quantity)), SUM(SUM(f.amount)), MIN(MIN(f.amount)), SUM(SUM((f.quantity)::double precision)) / SUM(COUNT(f.quantity))
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: f.item_id = i.item_id
+                     ->  Aggregate
+                           Group Key: f.item_id
+                           Aggregates: COUNT(*), SUM(f.quantity), SUM(f.amount), MIN(f.amount), SUM((f.quantity)::double precision), COUNT(f.quantity)
+                           ->  Table Scan on eager_fact f
+                                 Access Method: iceberg
+                     ->  Table Scan on eager_item i
+                           Access Method: iceberg
+(17 rows)
+
+SELECT i.category, count(*) AS n, sum(f.quantity) AS quantity,
+       sum(f.amount) AS amount, min(f.amount) AS low, avg(f.quantity) AS avg_qty
+FROM eager_fact AS f
+JOIN eager_item AS i ON i.item_id = f.item_id
+GROUP BY i.category
+ORDER BY 1;
+ category |  n  | quantity | amount | low  | avg_qty 
+----------+-----+----------+--------+------+---------
+ books    | 200 |      797 | 903.00 | 0.00 |   3.985
+ music    | 100 |      398 | 443.25 | 0.00 |    3.98
+ toys     | 100 |      399 | 450.00 | 0.00 |    3.99
+(3 rows)
+
+-- The fact side is the preserved side of a LEFT JOIN: the facts of item 4,
+-- which no item row matches under the ON condition, form the NULL category
+-- with their partial results, as the join emits them unmatched.
+EXPLAIN (COSTS OFF)
+SELECT i.category, count(*) AS n, sum(f.quantity) AS quantity
+FROM eager_fact AS f
+LEFT JOIN eager_item AS i ON i.item_id = f.item_id AND i.category <> 'toys'
+GROUP BY i.category
+ORDER BY 1;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: i.category ASC NULLS LAST
+         ->  Aggregate
+               Group Key: i.category
+               Aggregates: SUM(COUNT(*)), SUM(SUM(f.quantity))
+               ->  Hash Join
+                     Join Type: Left
+                     Hash Cond: f.item_id = i.item_id
+                     ->  Aggregate
+                           Group Key: f.item_id
+                           Aggregates: COUNT(*), SUM(f.quantity)
+                           ->  Table Scan on eager_fact f
+                                 Access Method: iceberg
+                     ->  Table Scan on eager_item i
+                           Access Method: iceberg
+                           Filter: (category <> 'toys'::text)
+                           Pushed Filter: (category <> 'toys'::text)
+(19 rows)
+
+SELECT i.category, count(*) AS n, sum(f.quantity) AS quantity
+FROM eager_fact AS f
+LEFT JOIN eager_item AS i ON i.item_id = f.item_id AND i.category <> 'toys'
+GROUP BY i.category
+ORDER BY 1;
+ category |  n  | quantity 
+----------+-----+----------
+ books    | 200 |      797
+ music    | 100 |      398
+          | 100 |      399
+(3 rows)
+
+-- A volatile key is evaluated once per joined row; aggregating the fact rows
+-- below the join would evaluate it once per item group, so the aggregation
+-- stays above the join.
+EXPLAIN (COSTS OFF)
+SELECT i.category, random() >= 0 AS sampled, count(*) AS n,
+       sum(f.quantity) AS quantity
+FROM eager_fact AS f
+JOIN eager_item AS i ON i.item_id = f.item_id
+GROUP BY 1, 2
+ORDER BY 1;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   PostgreSQL Expression Fallbacks: 1
+   ->  Sort
+         Sort Key: i.category ASC NULLS LAST
+         ->  Aggregate
+               Group Key: i.category, (PostgreSQL expression >= runtime value)
+               Aggregates: COUNT(*), SUM(f.quantity)
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: f.item_id = i.item_id
+                     ->  Table Scan on eager_fact f
+                           Access Method: iceberg
+                     ->  Table Scan on eager_item i
+                           Access Method: iceberg
+(15 rows)
+
+-- No fact column is read above the join, so a first stage would group by
+-- nothing and emit a row even when the filter removes every fact row; the
+-- aggregation stays above the join, which emits no row.
+SELECT i.category, count(f.quantity) AS n
+FROM eager_fact AS f
+CROSS JOIN eager_item AS i
+WHERE f.quantity > (SELECT 100)
+GROUP BY i.category
+ORDER BY 1;
+ category | n 
+----------+---
+(0 rows)
+
+-- Fact rows of an item no join row matches sum beyond the 128-bit checked
+-- SUM; the join removes them before PostgreSQL sums, so the aggregation stays
+-- above the join and raises no overflow.
+CREATE TABLE eager_wide (
+    item_id integer,
+    amount numeric(38, 0)
+) USING iceberg;
+INSERT INTO eager_wide
+SELECT g % 4 + 1, g
+FROM generate_series(1, 400) AS g;
+INSERT INTO eager_wide
+SELECT 99, 90000000000000000000000000000000000000
+FROM generate_series(1, 3);
+ANALYZE eager_wide;
+SELECT i.category, sum(w.amount) AS amount
+FROM eager_wide AS w
+JOIN eager_item AS i ON i.item_id = w.item_id
+GROUP BY i.category
+ORDER BY 1;
+ category | amount 
+----------+--------
+ books    |  40100
+ music    |  20000
+ toys     |  20100
+(3 rows)
+
+DROP TABLE eager_wide;
+DROP TABLE eager_item;
+DROP TABLE eager_fact;
 -- ============================================================================
 -- PARAM_EXTERN is bound when each query-offload execution begins.
 -- ============================================================================

@@ -93,8 +93,9 @@ pub(super) struct RelationTreePlanner {
 }
 
 /// The relation-tree input an RTI of a scope stands for. The members of an
-/// appendrel are bound too: a pulled-up leaf as a scan and a leaf subquery as
-/// a subquery relation so both share restriction and derived-relation admission.
+/// appendrel are bound too: a pulled-up leaf as a scan, a pulled-up CTE
+/// reference as a CTE relation, and a leaf subquery as a subquery relation,
+/// so each shares the restriction and admission of its kind in FROM.
 #[derive(Clone, Copy)]
 pub(super) enum RelationBinding {
     Scan(ScanBinding),
@@ -291,26 +292,37 @@ impl RelationTreePlanner {
                         {
                             return None;
                         }
-                        let binding = if unsafe { (*member_rte).rtekind }
-                            == pg_sys::RTEKind::RTE_SUBQUERY
-                        {
-                            RelationBinding::Subquery(unsafe {
-                                SubqueryRelation::inspect_append_member(
-                                    member.relation,
-                                    member.relid,
-                                    member_rte,
-                                )
-                            }?)
-                        } else {
-                            let relation = unsafe {
-                                ScannableRelation::inspect_append_member(
-                                    member.relation,
-                                    member.relid,
-                                    member_rte,
-                                    local_relids,
-                                )
-                            }?;
-                            Self::bind_scan(relation, &mut next_scan, mappings)?
+                        let binding = match unsafe { (*member_rte).rtekind } {
+                            pg_sys::RTEKind::RTE_SUBQUERY => {
+                                RelationBinding::Subquery(unsafe {
+                                    SubqueryRelation::inspect_append_member(
+                                        member.relation,
+                                        member.relid,
+                                        member_rte,
+                                    )
+                                }?)
+                            }
+                            pg_sys::RTEKind::RTE_CTE => {
+                                RelationBinding::Cte(unsafe {
+                                    CteRelation::inspect_append_member(
+                                        root,
+                                        member.relation,
+                                        member.relid,
+                                        member_rte,
+                                    )
+                                }?)
+                            }
+                            _ => {
+                                let relation = unsafe {
+                                    ScannableRelation::inspect_append_member(
+                                        member.relation,
+                                        member.relid,
+                                        member_rte,
+                                        local_relids,
+                                    )
+                                }?;
+                                Self::bind_scan(relation, &mut next_scan, mappings)?
+                            }
                         };
                         relations_by_rti[member.relid as usize] = Some(binding);
                     }

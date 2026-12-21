@@ -209,8 +209,8 @@ impl SubqueryRelation {
 
 /// A UNION ALL subquery in FROM that PostgreSQL flattened into an appendrel
 /// (`pull_up_simple_union_all`): the relation is the Append of its member
-/// relations, each a pulled-up leaf scan or a leaf subquery planned on its
-/// own, and has no subroot.
+/// relations, each a pulled-up leaf scan, a pulled-up CTE reference or a
+/// leaf subquery planned on its own, and has no subroot.
 #[derive(Clone, Copy)]
 pub(super) struct AppendRelation {
     pub(super) input_rel: *mut pg_sys::RelOptInfo,
@@ -259,8 +259,54 @@ pub(super) struct CteRelation {
 }
 
 impl CteRelation {
-    /// Resolves the reference as `create_ctescan_plan` (createplan.c) does.
+    /// A reference in FROM of `root`'s query level, a base relation.
     pub(super) unsafe fn inspect(
+        root: *mut pg_sys::PlannerInfo,
+        input_rel: *mut pg_sys::RelOptInfo,
+        range_table_index: pg_sys::Index,
+        range_table_entry: *mut pg_sys::RangeTblEntry,
+    ) -> Option<Self> {
+        if unsafe { (*input_rel).reloptkind } != pg_sys::RelOptKind::RELOPT_BASEREL {
+            return None;
+        }
+        unsafe {
+            Self::inspect_reference(
+                root,
+                input_rel,
+                range_table_index,
+                range_table_entry,
+            )
+        }
+    }
+
+    /// A reference that is a member of a flattened UNION ALL appendrel: a
+    /// leaf whose only FROM item is the CTE and that has no WHERE clause is
+    /// pulled up (`is_safe_append_member`, prepjointree.c), leaving the
+    /// reference itself as the member, sized and scanned as one in FROM
+    /// (`set_rel_size`, allpaths.c).
+    pub(super) unsafe fn inspect_append_member(
+        root: *mut pg_sys::PlannerInfo,
+        input_rel: *mut pg_sys::RelOptInfo,
+        range_table_index: pg_sys::Index,
+        range_table_entry: *mut pg_sys::RangeTblEntry,
+    ) -> Option<Self> {
+        if unsafe { (*input_rel).reloptkind }
+            != pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL
+        {
+            return None;
+        }
+        unsafe {
+            Self::inspect_reference(
+                root,
+                input_rel,
+                range_table_index,
+                range_table_entry,
+            )
+        }
+    }
+
+    /// Resolves the reference as `create_ctescan_plan` (createplan.c) does.
+    unsafe fn inspect_reference(
         root: *mut pg_sys::PlannerInfo,
         input_rel: *mut pg_sys::RelOptInfo,
         range_table_index: pg_sys::Index,
@@ -268,8 +314,7 @@ impl CteRelation {
     ) -> Option<Self> {
         let relation = unsafe { &*input_rel };
         let range_table_entry = unsafe { &*range_table_entry };
-        if relation.reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
-            || unsafe { pg_sys::is_dummy_rel(input_rel) }
+        if unsafe { pg_sys::is_dummy_rel(input_rel) }
             || range_table_entry.rtekind != pg_sys::RTEKind::RTE_CTE
             || range_table_entry.self_reference
             || !relation.lateral_relids.is_null()

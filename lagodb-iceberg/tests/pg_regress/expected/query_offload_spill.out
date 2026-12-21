@@ -826,6 +826,56 @@ SELECT count(*) AS matched_rows FROM spill_result;
 (1 row)
 
 DROP TABLE spill_result;
+-- A grouped aggregate builds its 39600 groups once and emits them as five
+-- batch-sized slices of the same buffers, about 0.9 to 1.6MB. Serial
+-- execution sizes the pool by node: hash_mem for the aggregate and work_mem
+-- each for the CTE and the outer aggregate, 7MB at a work_mem of 1792kB. The
+-- aggregate and the CTE buffer can spill, so each may hold half of it. The
+-- aggregate's hash table, at most 2.9MB, fits, so the aggregate does not
+-- spill. The CTE buffers each shared buffer once and does not spill either;
+-- charging every slice for the whole buffers, at least 4.5MB, would spill.
+-- The slice count and the sizes follow from the default 8192-row batches.
+SET work_mem = '1792kB';
+SELECT cte -> 'Metric: buffered_rows' AS buffered_rows,
+       cte -> 'Metric: spill_count' AS cte_spills,
+       aggregate -> 'Metric: output_rows' AS aggregate_rows,
+       aggregate -> 'Metric: output_batches' AS aggregate_batches,
+       aggregate -> 'Metric: spill_count' AS aggregate_spills
+FROM pg_temp.explain_json($$
+WITH totals AS (
+    SELECT id, count(*) AS n, sum(key) AS total
+    FROM fact
+    GROUP BY id
+)
+SELECT count(*) AS groups, sum(n) AS n, sum(total) AS total
+FROM (SELECT n, total FROM totals
+      UNION ALL
+      SELECT n, total FROM totals WHERE id % 2 = 0) AS t
+$$) AS document(plan),
+     jsonb_path_query_first(plan,
+         '$.** ? (@."Node Type" == "SerialCteExec")') AS cte,
+     jsonb_path_query_first(cte,
+         '$.Plans[0].** ? (@."Node Type" == "AggregateExec")') AS aggregate;
+ buffered_rows | cte_spills | aggregate_rows | aggregate_batches | aggregate_spills 
+---------------+------------+----------------+-------------------+------------------
+ 39600         | 0          | 39600          | 5                 | 0
+(1 row)
+
+WITH totals AS (
+    SELECT id, count(*) AS n, sum(key) AS total
+    FROM fact
+    GROUP BY id
+)
+SELECT count(*) AS groups, sum(n) AS n, sum(total) AS total
+FROM (SELECT n, total FROM totals
+      UNION ALL
+      SELECT n, total FROM totals WHERE id % 2 = 0) AS t;
+ groups |   n   |   total   
+--------+-------+-----------
+  59400 | 59400 | 588119600
+(1 row)
+
+SET work_mem = '64kB';
 -- ============================================================================
 -- Aggregate spilling, overdraft, spill toggle, temp_file_limit and recovery.
 -- ============================================================================

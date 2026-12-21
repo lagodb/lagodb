@@ -94,7 +94,7 @@ impl<'a> ExpressionFormatter<'a> {
                 return self.combined_aggregate(
                     aggregate.kind(),
                     partial,
-                    count.as_ref(),
+                    count.as_deref(),
                     input,
                 );
             }

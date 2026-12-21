@@ -167,9 +167,9 @@ impl TableScanProvider for Provider {
     ) -> Result<Self::Stream, Self::Error> {
         let maximum_batch_rows = options.maximum_batch_rows();
         let row_filters = options.take_row_filters();
-        let evolving = options.has_evolving_predicate().then(|| {
+        let evolving = options.take_evolving_predicate().map(|predicate| {
             EvolvingFilters::new(
-                options,
+                predicate,
                 SchemaRef::clone(bound.schema()),
                 planned.filters().into(),
             )

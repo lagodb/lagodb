@@ -14,7 +14,9 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, EmissionType, SchedulingType,
+};
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
 };
@@ -32,6 +34,7 @@ use lagodb_core::runtime_api::SourceWorkId;
 
 use super::host::ParallelWorkerHost;
 use super::scan_metrics::ParallelScanMetrics;
+use super::source_context::ParallelSourceContext;
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
 use crate::datafusion::table_scan::RuntimeFilterSet;
 use crate::datafusion::table_scan::static_filters::StaticFilterSummary;
@@ -54,13 +57,19 @@ pub(in crate::datafusion) struct ParallelTableScanExec {
 }
 
 impl ParallelTableScanExec {
+    /// The stream gives the thread back after every batch
+    /// ([`ParallelSourceContext::schedule`]), so DataFusion adds no
+    /// cooperative wrapper of its own.
     fn properties(schema: SchemaRef, partitions: usize) -> Arc<PlanProperties> {
-        Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema),
-            Partitioning::UnknownPartitioning(partitions),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ))
+        Arc::new(
+            PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(partitions),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )
+            .with_scheduling_type(SchedulingType::Cooperative),
+        )
     }
 
     pub(super) fn leader(
@@ -389,7 +398,7 @@ impl ExecutionPlan for ParallelTableScanExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let work_ids = self.assignments.get(partition).ok_or_else(|| {
             DataFusionError::Internal(format!(
@@ -409,15 +418,17 @@ impl ExecutionPlan for ParallelTableScanExec {
                 "worker parallel table scan has no cancellation host".to_owned(),
             )
         })?;
-        Ok(Box::pin(ParallelTableScanStream::new(
-            Arc::clone(&self.schema),
-            Arc::clone(work_ids),
-            self.maximum_batch_rows,
-            Arc::clone(source),
-            Arc::clone(host),
-            self.runtime_filters.clone(),
-            self.scan_metrics.clone(),
-        )))
+        Ok(ParallelSourceContext::of(&context)?.schedule(
+            ParallelTableScanStream::new(
+                Arc::clone(&self.schema),
+                Arc::clone(work_ids),
+                self.maximum_batch_rows,
+                Arc::clone(source),
+                Arc::clone(host),
+                self.runtime_filters.clone(),
+                self.scan_metrics.clone(),
+            ),
+        ))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

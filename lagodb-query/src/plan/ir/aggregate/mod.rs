@@ -49,10 +49,11 @@ pub enum AggregateArguments {
     },
     /// The partial results of the call over groups of a finer grouping
     /// ([`AggCall::decompose`]): `partial` its own partial result, and for
-    /// AVG `count` the partial count of its non-NULL arguments.
+    /// AVG `count` the partial count of its non-NULL arguments, boxed so
+    /// this rare variant does not grow every call past `StringAgg`.
     Combine {
         partial: ExecutionExpr,
-        count: Option<ExecutionExpr>,
+        count: Option<Box<ExecutionExpr>>,
     },
 }
 
@@ -73,9 +74,9 @@ impl AggregateArguments {
 
     /// The partial count a combined AVG reads beside its partial sum.
     #[inline]
-    pub const fn combined_count(&self) -> Option<&ExecutionExpr> {
+    pub fn combined_count(&self) -> Option<&ExecutionExpr> {
         match self {
-            Self::Combine { count, .. } => count.as_ref(),
+            Self::Combine { count, .. } => count.as_deref(),
             Self::None | Self::Unary(_) | Self::StringAgg { .. } => None,
         }
     }

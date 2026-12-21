@@ -4,10 +4,10 @@
 //!
 //! - A UNION ALL of simple leaves is flattened into an appendrel of the
 //!   outer query (`pull_up_simple_union_all`, prepjointree.c). Each member is
-//!   a pulled-up leaf scanned as a relation of the outer scope, or a leaf
-//!   subquery planned on its own; the parent's columns read each member's
-//!   `translated_vars`, and its restrictions are each member's own
-//!   (`apply_child_basequals`).
+//!   a pulled-up leaf scanned as a relation of the outer scope, a pulled-up
+//!   CTE reference, or a leaf subquery planned on its own; the parent's
+//!   columns read each member's `translated_vars`, and its restrictions are
+//!   each member's own (`apply_child_basequals`).
 //! - Any other set operation stays a subquery whose subroot plans its
 //!   `setOperations` tree, each leaf a subquery RTE of the subroot planned on
 //!   its own (`recurse_set_operations`, prepunion.c).
@@ -201,6 +201,16 @@ impl RelationTreePlanner {
                         input,
                         allow_mark,
                     )
+                }?;
+                unsafe { self.project_rows(root, input, &targets, estimate) }
+            }
+            // A pulled-up CTE reference: its columns are expressions over the
+            // reference, which counts toward the CTE's absorbed references
+            // as one in FROM does.
+            Some(RelationBinding::Cte(cte)) => {
+                let input = unsafe { self.build_cte_reference(root, cte) }?;
+                let input = unsafe {
+                    self.restrict_relation(root, cte.input_rel, input, allow_mark)
                 }?;
                 unsafe { self.project_rows(root, input, &targets, estimate) }
             }

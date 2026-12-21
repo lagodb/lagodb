@@ -1,4 +1,5 @@
 use std::mem;
+use std::ptr::NonNull;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -265,7 +266,7 @@ impl<P> PlannedScanTasks<P> {
 /// Immutable batch shape for opening a run-local stream.
 pub struct ScanStreamOptions {
     maximum_batch_rows: u64,
-    evolving_predicate: *const TableScanRuntimePredicate,
+    evolving_predicate: Option<EvolvingPredicate>,
     row_filters: Vec<ScanRowFilter>,
 }
 
@@ -286,7 +287,11 @@ impl ScanStreamOptions {
             unsafe { ScanRowFilter::import_all(request.row_filters.as_slice()) }?;
         Ok(Self {
             maximum_batch_rows: request.maximum_batch_rows,
-            evolving_predicate: request.evolving_predicate,
+            // SAFETY: the request's evolving slot follows the stream-lifetime
+            // contract of `TableScanStreamRequest::evolving_predicate`.
+            evolving_predicate: unsafe {
+                EvolvingPredicate::from_request(request.evolving_predicate)
+            },
             row_filters,
         })
     }
@@ -296,9 +301,11 @@ impl ScanStreamOptions {
         self.maximum_batch_rows
     }
 
+    /// Take the engine's evolving predicate slot once during stream
+    /// initialization; `None` when every runtime filter was complete at open.
     #[inline]
-    pub const fn has_evolving_predicate(&self) -> bool {
-        !self.evolving_predicate.is_null()
+    pub fn take_evolving_predicate(&mut self) -> Option<EvolvingPredicate> {
+        self.evolving_predicate.take()
     }
 
     /// Take ownership of the imported stream-lifetime row filters once during
@@ -307,19 +314,57 @@ impl ScanStreamOptions {
     pub fn take_row_filters(&mut self) -> Vec<ScanRowFilter> {
         mem::take(&mut self.row_filters)
     }
+}
 
-    /// Read a new evolving predicate snapshot at a provider task boundary.
+/// Provider-facing handle to the engine-owned evolving predicate slot of one
+/// serial or worker stream.
+///
+/// The engine publishes a new generation only between serialized Arrow
+/// `get_next` calls, so a provider reads it at its own task boundaries. The
+/// engine evaluates every evolving filter on each batch itself: a provider
+/// uses the predicate to skip data it can prove holds no matching row, and
+/// need not remove the rows of the data it reads.
+///
+/// Intentionally neither `Clone`, `Send`, nor `Sync`, like
+/// [`ScanRowFilter`](super::ScanRowFilter): the handle carries a non-owning
+/// pointer valid only on the owning PostgreSQL backend thread, from the
+/// synchronous `open_stream` call that received it until the returned Arrow C
+/// Stream's `release` callback completes. Trusted provider
+/// adapters own the `unsafe` proof when binding it into a stream-scoped reader
+/// and calling [`Self::update`].
+pub struct EvolvingPredicate {
+    slot: NonNull<TableScanRuntimePredicate>,
+}
+
+impl EvolvingPredicate {
+    /// # Safety
+    ///
+    /// A non-null `slot` must stay live, at a stable address, until the
+    /// Arrow release callback of the stream opened with it returns.
+    pub(super) unsafe fn from_request(
+        slot: *const TableScanRuntimePredicate,
+    ) -> Option<Self> {
+        NonNull::new(slot.cast_mut()).map(|slot| Self { slot })
+    }
+
+    /// Read a new predicate snapshot at a provider task boundary.
     /// `last_generation` is the most recently consumed generation; unchanged
     /// state returns `None` without decoding or allocation.
-    pub fn runtime_predicate_update(
+    ///
+    /// # Safety
+    ///
+    /// Call only on the owning PostgreSQL backend thread, during the
+    /// synchronous `open_stream` call that received this slot or a callback
+    /// of the Arrow C Stream it returned, before that stream's `release`
+    /// callback returns.
+    pub unsafe fn update(
         &self,
         last_generation: u64,
     ) -> Result<Option<RuntimePredicateUpdate>, RuntimePredicateCodecError> {
-        // SAFETY: a non-null evolving slot is engine-owned and stays live until
-        // the Arrow stream release callback returns.
-        let Some(&slot) = (unsafe { self.evolving_predicate.as_ref() }) else {
-            return Ok(None);
-        };
+        // SAFETY: the caller is inside the stream's synchronous open or one of
+        // its serialized callbacks, so the engine-owned slot is live and not
+        // being replaced.
+        let slot = unsafe { *self.slot.as_ptr() };
         if slot.generation == last_generation {
             return Ok(None);
         }
@@ -330,8 +375,9 @@ impl ScanStreamOptions {
             RuntimePredicateUpdateAction::Replace => {
                 RuntimePredicateUpdate::Replace {
                     generation: slot.generation,
-                    // SAFETY: the evolving slot's non-null data/count pair stays
-                    // live until the Arrow stream release callback returns.
+                    // SAFETY: the engine replaces the payload only between the
+                    // provider's reads, so the bytes stay live for this read;
+                    // the decoded predicate owns its data.
                     predicate: unsafe { slot.decode_replacement() }?,
                 }
             }
@@ -348,18 +394,14 @@ impl ScanStreamOptions {
     }
 }
 
-// SAFETY: the raw slot is borrowed from the current-thread engine and
-// is read only inside its serialized Arrow stream callback.
-unsafe impl Send for ScanStreamOptions {}
-
 /// One newly observed provider-neutral predicate generation.
 pub enum RuntimePredicateUpdate {
-    /// Replace the previously consumed supplemental predicate.
+    /// Replace the previously consumed evolving predicate.
     Replace {
         generation: u64,
         predicate: RuntimePruningPredicate<'static>,
     },
-    /// Remove the previously consumed supplemental predicate.
+    /// Remove the previously consumed evolving predicate.
     Clear { generation: u64 },
 }
 

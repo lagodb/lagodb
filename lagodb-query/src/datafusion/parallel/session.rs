@@ -15,6 +15,7 @@ use datafusion_distributed::{
 use super::codec::LagoPhysicalCodec;
 use super::cte::CteScanExec;
 use super::scan_exec::ParallelTableScanExec;
+use super::source_context::ParallelSourceContext;
 use super::transport::{
     ParallelChannelResolver, ParallelWorkerResolver, StreamContext,
 };
@@ -89,13 +90,15 @@ impl ParallelSession {
     }
 
     /// Installs the transport's resolvers for one run, so the router addresses
-    /// only the workers PostgreSQL attached.
+    /// only the workers PostgreSQL attached, and the run's source context for
+    /// a CTE scan the head stage keeps on the leader.
     pub(in crate::datafusion) fn attach(
         session: SessionContext,
         streams: StreamContext,
         this_proc: u32,
+        source_context: ParallelSourceContext,
     ) -> SessionContext {
-        let state = session
+        let mut state = session
             .state()
             .with_distributed_worker_resolver(ParallelWorkerResolver::attached(
                 streams.region().workers(),
@@ -103,6 +106,7 @@ impl ParallelSession {
             .with_distributed_channel_resolver(ParallelChannelResolver::new(
                 streams, this_proc,
             ));
+        state.config_mut().set_extension(Arc::new(source_context));
         SessionContext::new_with_state(state)
     }
 }

@@ -17,6 +17,7 @@ use super::catalog::WorkerSourceCatalog;
 use super::codec::LagoPhysicalCodec;
 use super::cte::CteStore;
 use super::host::{ParallelExecutionHost, ParallelWorkerHost};
+use super::source_context::ParallelSourceContext;
 use super::source_inventory::MappedSourceInventory;
 use super::transport::{
     ParallelChannelResolver, ParallelRuntime, RunRole, RunSignal, RunWatch,
@@ -181,6 +182,9 @@ impl<H: ParallelWorkerHost + 'static> WorkerRun<'_, H> {
         let worker = Worker::from_session_builder(TaskSessionBuilder {
             sources: self.sources.clone(),
             ctes: self.ctes.clone(),
+            source_context: Arc::new(ParallelSourceContext::new(
+                attachment.service(),
+            )),
             limits: self.limits,
             target_partitions: self.transport.workers() as usize,
             resolver,
@@ -226,6 +230,9 @@ enum Served {
 struct TaskSessionBuilder {
     sources: WorkerSourceCatalog,
     ctes: Option<Arc<CteStore>>,
+    /// The run's latch service for the task's sources; its lifetime is
+    /// [`ParallelSourceContext`]'s.
+    source_context: Arc<ParallelSourceContext>,
     limits: QueryExecutionLimits,
     /// Partitions this worker sized its stage plans for.
     target_partitions: usize,
@@ -249,7 +256,8 @@ impl WorkerSessionBuilder for TaskSessionBuilder {
             .expect("a distributed task always carries its session config");
         let config = self
             .limits
-            .apply_session_policy(config, self.target_partitions);
+            .apply_session_policy(config, self.target_partitions)
+            .with_extension(Arc::clone(&self.source_context));
         Ok(ctx
             .builder
             .with_config(config)

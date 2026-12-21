@@ -5,7 +5,7 @@
 //! rebinds the leader's listed members without listing or probing storage.
 
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bincode::Options;
 use lagodb_arrow::scan::WorkerStreamOptions;
@@ -25,7 +25,7 @@ use super::BackendLocal;
 use super::columns::ScanColumns;
 use super::error::Error;
 use super::scan::{BoundScan, PlannedTasks, SplitGroup};
-use super::stream::{Stream, TaskSplits};
+use super::stream::{EvolvingFilters, Stream, TaskSplits};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct WorkerPayload {
@@ -123,20 +123,28 @@ impl WorkerSource {
                 splits.extend(group.into_vec());
             }
         }
-        let filters = match options.take_runtime_predicate() {
-            Some(runtime_predicate) => {
-                let translated =
-                    ParquetRuntimePredicateTranslator::new(self.columns.schema())
-                        .translate(&runtime_predicate)?
-                        .into_predicate();
-                self.filters.iter().cloned().chain(translated).collect()
-            }
-            None => self.filters.clone(),
-        };
+        let filters: Box<[ParquetBoundPredicate]> =
+            match options.take_runtime_predicate() {
+                Some(runtime_predicate) => {
+                    let translated =
+                        ParquetRuntimePredicateTranslator::new(self.columns.schema())
+                            .translate(&runtime_predicate)?
+                            .into_predicate();
+                    self.filters.iter().cloned().chain(translated).collect()
+                }
+                None => self.filters.clone(),
+            };
+        let evolving = options.take_evolving_predicate().map(|predicate| {
+            EvolvingFilters::new(
+                predicate,
+                Arc::clone(self.columns.schema()),
+                filters.clone(),
+            )
+        });
         let maximum_batch_rows = options.maximum_batch_rows();
         Stream::open(
             &self.columns,
-            TaskSplits::new(Rc::clone(self.input.get()), splits, None),
+            TaskSplits::new(Rc::clone(self.input.get()), splits, evolving),
             filters,
             options.take_row_filters(),
             maximum_batch_rows,

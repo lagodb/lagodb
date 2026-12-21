@@ -182,9 +182,15 @@ pub struct TableScanStreamRequest<'a> {
     pub maximum_batch_rows: u64,
     /// Engine-owned error slot that remains live until stream release.
     pub stream_error: NonNull<CallbackErrorReport>,
-    /// Optional evolving predicate slot. Its address remains stable until the
-    /// Arrow stream release callback returns; the engine updates it only
-    /// between serialized `get_next` calls.
+    /// Optional evolving predicate slot. A provider may read it on the
+    /// backend thread from this synchronous `open_stream` call until the
+    /// Arrow stream release callback returns, and its address is stable for
+    /// that whole span. The engine replaces the record and its payload only
+    /// between serialized `get_next` calls, never during `open_stream` or a
+    /// callback, so a payload is valid only for the read that observed it: a
+    /// provider decodes what it keeps. The engine evaluates these filters on
+    /// every batch itself, so a provider uses the predicate only to skip data
+    /// its metadata proves holds no matching row.
     pub evolving_predicate: *const TableScanRuntimePredicate,
     /// Optional stream-lifetime vectorized row filters (e.g. dynamic join
     /// membership lookups). The descriptor array, `columns`, and `input_schema`

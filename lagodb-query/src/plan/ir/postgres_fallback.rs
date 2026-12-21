@@ -1,4 +1,5 @@
-//! PostgreSQL evaluator boundaries used by query-offload policy and EXPLAIN.
+//! PostgreSQL evaluator boundaries used by query-offload policy and EXPLAIN,
+//! and the volatile functions among them.
 
 use super::{ExecutionExpr, QueryFragment, QueryNode, WindowFunction};
 
@@ -22,111 +23,103 @@ impl QueryNode {
 }
 
 impl QueryFragment {
+    /// Whether the fragment evaluates a volatile function in the engine: a
+    /// PostgreSQL-evaluated expression the engine calls once per row or group
+    /// it reaches ([`ExecutionExpr::is_volatile`]).
+    pub(crate) fn has_volatile_expression(&self) -> bool {
+        let mut volatile = false;
+        Self::visit_node_expressions(self.root(), &mut |expression| {
+            volatile |= expression.is_volatile();
+        });
+        volatile
+    }
+
     fn node_postgres_fallback_count(node: &QueryNode) -> usize {
+        let mut count = 0;
+        Self::visit_node_expressions(node, &mut |expression| {
+            count += expression.postgres_fallback_count();
+        });
+        count
+    }
+
+    /// Visit the root expression of every expression-bearing position below
+    /// `node`, scalar subquery and CTE bodies included.
+    fn visit_node_expressions(
+        node: &QueryNode,
+        visit: &mut dyn FnMut(&ExecutionExpr),
+    ) {
         match node {
-            QueryNode::Scan(scan) => scan
-                .filters()
-                .map(ExecutionExpr::postgres_fallback_count)
-                .sum(),
+            QueryNode::Scan(scan) => scan.filters().for_each(&mut *visit),
             QueryNode::Join(join) => {
-                join.on_filter()
-                    .map_or(0, |expression| expression.postgres_fallback_count())
-                    + Self::node_postgres_fallback_count(join.left())
-                    + Self::node_postgres_fallback_count(join.right())
+                if let Some(expression) = join.on_filter() {
+                    visit(expression);
+                }
+                Self::visit_node_expressions(join.left(), visit);
+                Self::visit_node_expressions(join.right(), visit);
             }
             QueryNode::Aggregate(aggregate) => {
-                aggregate
-                    .groups()
-                    .iter()
-                    .map(|group| group.expression().postgres_fallback_count())
-                    .sum::<usize>()
-                    + aggregate
-                        .aggregates()
-                        .iter()
-                        .map(|aggregate| {
-                            aggregate.argument().map_or(0, |argument| {
-                                argument.postgres_fallback_count()
-                            }) + aggregate
-                                .filter()
-                                .map_or(0, |filter| filter.postgres_fallback_count())
-                                + aggregate
-                                    .order_by()
-                                    .iter()
-                                    .map(|order| {
-                                        order.expression().postgres_fallback_count()
-                                    })
-                                    .sum::<usize>()
-                        })
-                        .sum::<usize>()
-                    + Self::node_postgres_fallback_count(aggregate.input())
+                for group in aggregate.groups() {
+                    visit(group.expression());
+                }
+                for aggregate in aggregate.aggregates() {
+                    if let Some(argument) = aggregate.argument() {
+                        visit(argument);
+                    }
+                    if let Some(filter) = aggregate.filter() {
+                        visit(filter);
+                    }
+                    for order in aggregate.order_by() {
+                        visit(order.expression());
+                    }
+                }
+                Self::visit_node_expressions(aggregate.input(), visit);
             }
             QueryNode::Filter(filter) => {
-                filter.predicate().postgres_fallback_count()
-                    + filter
-                        .scalars()
-                        .iter()
-                        .map(|scalar| {
-                            Self::node_postgres_fallback_count(scalar.input())
-                        })
-                        .sum::<usize>()
-                    + Self::node_postgres_fallback_count(filter.input())
+                visit(filter.predicate());
+                for scalar in filter.scalars() {
+                    Self::visit_node_expressions(scalar.input(), visit);
+                }
+                Self::visit_node_expressions(filter.input(), visit);
             }
             QueryNode::Project(project) => {
-                project
-                    .expressions()
-                    .iter()
-                    .map(|expression| {
-                        expression.expression().postgres_fallback_count()
-                    })
-                    .sum::<usize>()
-                    + Self::node_postgres_fallback_count(project.input())
+                for expression in project.expressions() {
+                    visit(expression.expression());
+                }
+                Self::visit_node_expressions(project.input(), visit);
             }
-            QueryNode::SetOperation(operation) => operation
-                .inputs()
-                .iter()
-                .map(Self::node_postgres_fallback_count)
-                .sum(),
+            QueryNode::SetOperation(operation) => {
+                for input in operation.inputs() {
+                    Self::visit_node_expressions(input, visit);
+                }
+            }
             QueryNode::Window(window) => {
-                window
-                    .calls()
-                    .iter()
-                    .map(|call| {
-                        let argument = match call.function() {
-                            WindowFunction::Aggregate(aggregate) => aggregate
-                                .argument()
-                                .map_or(0, ExecutionExpr::postgres_fallback_count),
-                            _ => 0,
-                        };
-                        argument
-                            + call
-                                .partition_by()
-                                .iter()
-                                .map(ExecutionExpr::postgres_fallback_count)
-                                .sum::<usize>()
-                            + call
-                                .order_by()
-                                .iter()
-                                .map(|order| {
-                                    order.expression().postgres_fallback_count()
-                                })
-                                .sum::<usize>()
-                    })
-                    .sum::<usize>()
-                    + Self::node_postgres_fallback_count(window.input())
+                for call in window.calls() {
+                    if let WindowFunction::Aggregate(aggregate) = call.function()
+                        && let Some(argument) = aggregate.argument()
+                    {
+                        visit(argument);
+                    }
+                    for expression in call.partition_by() {
+                        visit(expression);
+                    }
+                    for order in call.order_by() {
+                        visit(order.expression());
+                    }
+                }
+                Self::visit_node_expressions(window.input(), visit);
             }
             QueryNode::Cte(cte) => {
-                cte.definitions()
-                    .iter()
-                    .map(|definition| {
-                        Self::node_postgres_fallback_count(definition.body())
-                    })
-                    .sum::<usize>()
-                    + Self::node_postgres_fallback_count(cte.input())
+                for definition in cte.definitions() {
+                    Self::visit_node_expressions(definition.body(), visit);
+                }
+                Self::visit_node_expressions(cte.input(), visit);
             }
-            QueryNode::CteScan(_) => 0,
-            QueryNode::Sort(sort) => Self::node_postgres_fallback_count(sort.input()),
+            QueryNode::CteScan(_) => {}
+            QueryNode::Sort(sort) => {
+                Self::visit_node_expressions(sort.input(), visit)
+            }
             QueryNode::Limit(limit) => {
-                Self::node_postgres_fallback_count(limit.input())
+                Self::visit_node_expressions(limit.input(), visit);
             }
         }
     }

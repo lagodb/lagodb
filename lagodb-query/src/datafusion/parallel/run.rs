@@ -19,6 +19,7 @@ use super::host::{ParallelExecutionHost, ParallelWorkers};
 use super::lifecycle::ParallelWorkerLaunch;
 use super::metrics::ParallelMetrics;
 use super::session::ParallelSession;
+use super::source_context::ParallelSourceContext;
 use super::source_inventory::{ParallelSourceRoute, PreparedSourceInventory};
 use super::stages::ParallelStageCatalog;
 use super::transport::{
@@ -321,7 +322,12 @@ impl ParallelRun {
             Arc::clone(&wakers),
             Arc::clone(&live),
         );
-        let session = ParallelSession::attach(session, streams, 0);
+        let session = ParallelSession::attach(
+            session,
+            streams,
+            0,
+            ParallelSourceContext::new(attachment.service()),
+        );
         let metrics = ParallelMetrics::new(plan.plan(), execution_metrics);
         let pre_stages = prepared
             .pre_stages

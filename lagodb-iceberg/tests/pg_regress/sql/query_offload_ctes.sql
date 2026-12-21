@@ -307,6 +307,31 @@ WHERE i.item_id > (SELECT count(*)
                    WHERE s.item_id = i.item_id AND s.quantity > 20)
 ORDER BY 1;
 
+-- A UNION ALL of two references to a grouped CTE: the leaf without a WHERE
+-- clause is pulled up into the outer query's appendrel as the reference
+-- itself, the other stays a leaf subquery, and the engine computes the CTE
+-- once for both.
+EXPLAIN (COSTS OFF)
+WITH item_stock AS (
+    SELECT item_id, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id
+)
+SELECT item_id, total FROM item_stock
+UNION ALL
+SELECT item_id, total * 2 FROM item_stock WHERE item_id > 2
+ORDER BY 1, 2;
+
+WITH item_stock AS (
+    SELECT item_id, sum(quantity) AS total
+    FROM inventory
+    GROUP BY item_id
+)
+SELECT item_id, total FROM item_stock
+UNION ALL
+SELECT item_id, total * 2 FROM item_stock WHERE item_id > 2
+ORDER BY 1, 2;
+
 -- ============================================================================
 -- Derived conditions of shared CTEs.
 -- ============================================================================

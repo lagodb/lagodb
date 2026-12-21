@@ -131,7 +131,9 @@ enum RowFilter {
     Whole,
     /// The tree with its sets projected out.
     Projected(BoundNode),
-    /// Nothing safe remains once its sets are projected out.
+    /// Nothing: the predicate only prunes, as nothing safe remains once its
+    /// sets are projected out, or as its caller filters the rows itself
+    /// ([`ParquetBoundPredicate::into_pruning_only`]).
     Skipped,
 }
 
@@ -155,6 +157,15 @@ impl ParquetBoundPredicate {
         Self {
             pruning,
             row_filter,
+        }
+    }
+
+    /// The predicate pruning row groups only, for a caller that evaluates it
+    /// on every batch itself: no row is filtered by it.
+    pub(crate) fn into_pruning_only(self) -> Self {
+        Self {
+            pruning: self.pruning,
+            row_filter: RowFilter::Skipped,
         }
     }
 

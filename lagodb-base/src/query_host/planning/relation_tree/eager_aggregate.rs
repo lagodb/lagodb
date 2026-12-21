@@ -79,6 +79,14 @@ impl RelationTreePlanner {
         mut input: RelationNode,
         parts: AggregateParts,
     ) -> (RelationNode, AggregateParts) {
+        // Only under a GROUP BY, as PostgreSQL's eager aggregation
+        // (`setup_eager_aggregation` returns without one). Under an ungrouped
+        // aggregate the first stage replaces the joins' probe of each input
+        // row with a grouped aggregate over the same rows, with no wide final
+        // grouping to shrink.
+        if parts.groups().is_empty() {
+            return (input, parts);
+        }
         let Some(scans) = parts.aggregate_scans() else {
             return (input, parts);
         };

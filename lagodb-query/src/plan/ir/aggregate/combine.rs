@@ -59,7 +59,7 @@ impl AggCall {
     pub fn try_combine(
         function_oid: pg_sys::Oid,
         partial: ExecutionExpr,
-        count: Option<ExecutionExpr>,
+        count: Option<Box<ExecutionExpr>>,
         argument_type: ExprType,
         result_type: ExprType,
         output: OutputId,
@@ -207,7 +207,7 @@ impl AggCall {
         let combine = Self::try_combine(
             self.function_oid,
             reference(partial),
-            count.map(|index| reference(&partials[index])),
+            count.map(|index| Box::new(reference(&partials[index]))),
             Self::partial_argument_type(partial),
             self.result_type,
             self.output,

@@ -16,8 +16,8 @@ pub use parallel::{
     WorkerStreamOptions,
 };
 pub use provider::{
-    PlannedScan, PlannedScanTasks, RuntimePredicateUpdate, ScanPlanningContext,
-    ScanProjection, ScanStreamOptions, ScanSupport, ScanTaskPlanningOptions,
-    TableScanProvider, TableScanStream,
+    EvolvingPredicate, PlannedScan, PlannedScanTasks, RuntimePredicateUpdate,
+    ScanPlanningContext, ScanProjection, ScanStreamOptions, ScanSupport,
+    ScanTaskPlanningOptions, TableScanProvider, TableScanStream,
 };
 pub use row_filter::{RowFilterPlacement, ScanRowFilter, SelectionDensityObserver};

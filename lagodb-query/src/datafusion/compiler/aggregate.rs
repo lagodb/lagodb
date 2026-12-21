@@ -125,11 +125,11 @@ impl DataFusionLogicalPlanCompiler<'_> {
         let expression = match (aggregate.kind(), argument) {
             (AggregateKind::Count, None) => count(lit(1_i64)),
             (AggregateKind::Count, Some(argument)) => count(argument),
-            // Float MIN/MAX delegates to DataFusion. Its grouped accumulator
-            // replaces the state whenever `partial_cmp` is None (min_max.rs),
-            // so any comparison involving NaN keeps the later value; PostgreSQL
-            // treats NaN as greater than every non-NaN value. The result depends
-            // on input order, an accepted engine difference recorded in
+            // Float MIN/MAX delegates to DataFusion, whose float accumulators
+            // compare in IEEE totalOrder (min_max.rs), so the result does not
+            // depend on input order. A NaN without the sign bit is greater than
+            // every number, as in PostgreSQL; one with the sign bit is smaller,
+            // an accepted engine difference recorded in section 2 of
             // docs/query-offload-semantics.md.
             (AggregateKind::Min, Some(argument)) => min(argument),
             (AggregateKind::Max, Some(argument)) => max(argument),

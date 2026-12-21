@@ -149,6 +149,37 @@ impl ParkState {
     }
 }
 
+/// The latch service of one reactor, for a source that produces batches
+/// synchronously and so never lets the runtime park while it runs.
+///
+/// Tokio calls the park hooks only when it has nothing to run; a yield polls
+/// the I/O driver without them. A peer's `SetLatch` on a process that announced
+/// no sleep sends no signal, so the ring progress it reports reaches the run's
+/// wakers only through [`Self::serve`].
+///
+/// Bound to the run it serves when the run attaches (see
+/// [`ReactorAttachment::service`]), so a call reads no attachment state.
+#[derive(Clone)]
+pub(in crate::datafusion) struct ReactorService {
+    state: Arc<ParkState>,
+    wakers: Arc<WakerSet>,
+}
+
+impl ReactorService {
+    /// The wake half for a runtime that has not parked: hands a latch peers
+    /// set meanwhile to the process watch and the run's watches and streams.
+    /// Called on the runtime thread between two polls of a task. Once the run
+    /// detached, the latch stays set for whoever waits next.
+    pub(in crate::datafusion) fn serve(&self) {
+        if self.wakers.active.load(Ordering::Acquire)
+            && BackendLatch::consume_pending()
+        {
+            self.state.process_waker.wake();
+            self.wakers.wake_all();
+        }
+    }
+}
+
 /// A descriptor this owner registers but does not close.
 pub(in crate::datafusion) struct BorrowedFd(RawFd);
 
@@ -213,13 +244,14 @@ impl ParallelReactor {
             .wakers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .replace(wakers);
+            .replace(Arc::clone(&wakers));
         assert!(
             previous.is_none(),
             "a current-thread runtime runs one parallel attachment at a time"
         );
         ReactorAttachment {
             state: Arc::clone(&self.state),
+            wakers,
         }
     }
 }
@@ -230,6 +262,17 @@ impl ParallelReactor {
 /// can wake a stream whose mapping is going away.
 pub(in crate::datafusion) struct ReactorAttachment {
     state: Arc<ParkState>,
+    wakers: Arc<WakerSet>,
+}
+
+impl ReactorAttachment {
+    /// The latch service the run's synchronous sources call between batches.
+    pub(in crate::datafusion) fn service(&self) -> ReactorService {
+        ReactorService {
+            state: Arc::clone(&self.state),
+            wakers: Arc::clone(&self.wakers),
+        }
+    }
 }
 
 impl Drop for ReactorAttachment {

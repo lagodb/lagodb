@@ -3,6 +3,7 @@ use std::mem::size_of;
 use std::ptr::NonNull;
 
 use bincode::Options;
+use iceberg_lite::expr::BoundPredicate;
 use iceberg_lite::scan::FileScanTask;
 use iceberg_lite::spec::SchemaRef as IcebergSchemaRef;
 use serde::de::DeserializeOwned;
@@ -109,6 +110,10 @@ impl DecodedTaskInventory {
 
     pub(in crate::scan::parallel) const fn case_sensitive(&self) -> bool {
         self.metadata.case_sensitive
+    }
+
+    pub(in crate::scan::parallel) fn predicate(&self) -> Option<&BoundPredicate> {
+        self.metadata.predicate.as_ref()
     }
 
     pub(in crate::scan::parallel) fn group_tasks(

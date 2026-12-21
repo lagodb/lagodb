@@ -61,11 +61,20 @@ impl BackendLatch {
     /// other process may still signal this one.
     #[must_use = "a pending wakeup must be handed to the parked runtime"]
     pub fn finish_sleep() -> bool {
+        Self::clear_sleep_announcement();
+        Self::consume_pending()
+    }
+
+    /// Consume a wakeup published while the runtime held no sleep announcement,
+    /// as `WaitEventSetWait` does on entry. A peer's `SetLatch` then only sets
+    /// `is_set` and sends no signal, so a runtime that keeps running sees it
+    /// only by reading the latch.
+    #[must_use = "a pending wakeup must be handed to the runtime"]
+    pub fn consume_pending() -> bool {
         // SAFETY: as `prepare_sleep`; the runtime is the only resetter of its
-        // own latch.
+        // own latch, and no sleep is announced, as `ResetLatch` asserts.
         unsafe {
             let latch = pg_sys::MyLatch;
-            (&raw mut (*latch).maybe_sleeping).write_volatile(0);
             if (&raw const (*latch).is_set).read_volatile() == 0 {
                 return false;
             }
@@ -74,8 +83,8 @@ impl BackendLatch {
         }
     }
 
-    /// Withdraws a sleep announcement without consuming the latch, which only an
-    /// unwind out of the park protocol does.
+    /// Withdraws a sleep announcement without consuming the latch; an unwind out
+    /// of the park protocol stops here.
     pub fn clear_sleep_announcement() {
         // SAFETY: as `prepare_sleep`; this field is written only by the backend
         // main thread.

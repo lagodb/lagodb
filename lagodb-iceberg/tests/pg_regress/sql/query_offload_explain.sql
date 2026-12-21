@@ -146,6 +146,45 @@ SELECT key, count(*) FROM two_files WHERE id > 10 GROUP BY key HAVING count(*) >
 $$, analyze_plan => true) AS ln
 WHERE ln ~ 'Data Files (Selected|Pruned):';
 
+-- A serial ungrouped MIN keeps its partial stage, whose dynamic filter reaches
+-- the scan. Both files hold the smallest id, so the row group statistics of
+-- whichever file the scan reads second prune all of its rows.
+CREATE TABLE min_files (id integer, key integer) USING iceberg;
+INSERT INTO min_files VALUES (1, 1), (2, 1);
+INSERT INTO min_files VALUES (1, 2), (3, 2);
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT min(id) FROM min_files WHERE key > 0
+$$, analyze_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Actual Input Rows:';
+
+-- A volatile function the engine evaluates turns dynamic filters off:
+-- nextval() runs for every row the scan reads.
+CREATE SEQUENCE min_draws;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT min(id) FILTER (WHERE nextval('min_draws') > 0) FROM min_files WHERE key > 0
+$$, analyze_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Actual Input Rows:';
+SELECT currval('min_draws') AS draws;
+
+-- A TopK over a join on one probe-side key sorted NULLS FIRST: once every row
+-- it holds is NULL, its dynamic filter is constant false, as no later row can
+-- enter it, and the probe scan ends after the batch that filled it, without
+-- reading the next batch of the same file.
+CREATE TABLE null_first (v integer, k integer) USING iceberg;
+CREATE TABLE null_first_key (k integer) USING iceberg;
+INSERT INTO null_first VALUES (NULL, 1), (NULL, 1), (1, 1), (2, 1);
+INSERT INTO null_first_key VALUES (1);
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT nf.v FROM null_first AS nf JOIN null_first_key AS nk ON nk.k = nf.k
+ORDER BY nf.v NULLS FIRST LIMIT 2
+$$, analyze_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:';
+SELECT nf.v FROM null_first AS nf JOIN null_first_key AS nk ON nk.k = nf.k
+ORDER BY nf.v NULLS FIRST LIMIT 2;
+
 -- ============================================================================
 -- Structured output.
 -- ============================================================================

@@ -16,7 +16,9 @@ use pgrx::check_for_interrupts;
 
 use super::ExternalTableScanExec;
 use super::metrics::ScanExecMetrics;
-use super::runtime_filters::{ActiveRuntimeFilters, RuntimeFilterSet};
+use super::runtime_filters::{
+    ActiveRuntimeFilters, BatchFilterRefresh, RuntimeFilterSet,
+};
 use super::static_filters::StaticFilterSet;
 use crate::datafusion::metrics::ExecutionMetrics;
 use crate::datafusion::scan_callbacks::{BoundTableScanHandle, ProviderStreamReader};
@@ -155,9 +157,17 @@ impl Stream for ExternalTableScanStream {
             .runtime_filters
             .as_mut()
             .expect("an open table scan has active runtime filters");
-        if let Err(error) = filters.refresh() {
-            self.finished = true;
-            return Poll::Ready(Some(Err(error)));
+        match filters.refresh() {
+            Ok(BatchFilterRefresh::Retain) => {}
+            // No later row can pass: end the scan as at its end of input.
+            Ok(BatchFilterRefresh::Empty) => {
+                self.finished = true;
+                return Poll::Ready(None);
+            }
+            Err(error) => {
+                self.finished = true;
+                return Poll::Ready(Some(Err(error)));
+            }
         }
         let next = self
             .reader
@@ -177,7 +187,7 @@ impl Stream for ExternalTableScanStream {
                         .expect("an open table scan has active runtime filters");
                     let filtered = filters.apply(batch)?;
                     if let Some(scan_metrics) = &self.scan_metrics
-                        && !filters.is_empty()
+                        && filters.has_batch_predicate()
                     {
                         scan_metrics
                             .record_dynamic_filter(input_rows, filtered.num_rows());

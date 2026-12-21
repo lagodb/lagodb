@@ -12,6 +12,9 @@ use lagodb_query::plan::{
 
 use super::AggregateParts;
 
+/// The first stage's partial calls and the second stage's combining calls.
+type StageCalls = (Box<[AggCall]>, Box<[AggCall]>);
+
 impl AggregateParts {
     /// This grouping-set node in two stages, each output of the first from
     /// `allocate`: the first groups by every key, computing each aggregate's
@@ -212,7 +215,7 @@ impl AggregateParts {
     fn decompose_aggregates(
         &self,
         allocate: &mut impl FnMut() -> OutputId,
-    ) -> Option<(Box<[AggCall]>, Box<[AggCall]>)> {
+    ) -> Option<StageCalls> {
         let mut partials = Vec::new();
         let mut combines = Vec::with_capacity(self.aggregates.len());
         for aggregate in &self.aggregates {
