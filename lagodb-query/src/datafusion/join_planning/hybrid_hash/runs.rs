@@ -82,6 +82,12 @@ impl BucketedInput {
     /// Every run's read buffer for a range is rounded up to the allocation
     /// alignment, so each range starts with that allowance.
     pub(super) fn groups(&self, limit_bytes: usize) -> Result<Vec<BucketGroup>> {
+        // A group is read back as batches that share no buffer, so their
+        // concatenated copy is as large as they are.
+        let fits = |rows, bytes| {
+            StagedBuild::table_bytes(bytes, bytes, rows)
+                .map(|table_bytes| table_bytes <= limit_bytes)
+        };
         let rounding = ALIGNMENT * self.runs.len();
         let buckets = self.sizes.rows.len();
         let mut groups = Vec::new();
@@ -89,12 +95,10 @@ impl BucketedInput {
         for bucket in 0..buckets {
             let grown_rows = rows + self.sizes.rows[bucket];
             let grown_bytes = bytes + self.sizes.bytes[bucket];
-            if bucket > start
-                && StagedBuild::table_bytes(grown_bytes, grown_rows, 2)? > limit_bytes
-            {
+            if bucket > start && !fits(grown_rows, grown_bytes)? {
                 groups.push(BucketGroup {
                     buckets: start..bucket,
-                    fits: StagedBuild::table_bytes(bytes, rows, 2)? <= limit_bytes,
+                    fits: fits(rows, bytes)?,
                 });
                 start = bucket;
                 rows = self.sizes.rows[bucket];
@@ -106,7 +110,7 @@ impl BucketedInput {
         }
         groups.push(BucketGroup {
             buckets: start..buckets,
-            fits: StagedBuild::table_bytes(bytes, rows, 2)? <= limit_bytes,
+            fits: fits(rows, bytes)?,
         });
         Ok(groups)
     }

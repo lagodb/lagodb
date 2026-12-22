@@ -30,6 +30,7 @@ use crate::datafusion::memory::{
 use crate::datafusion::pg_ranking;
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
 use crate::datafusion::spill::SharedFiles;
+use crate::datafusion::table_scan::PublishedBuildKeys;
 use crate::{ExecutionProfile, HashJoinFallback};
 
 /// Drive a restored PG parallel worker through the upstream gRPC service.
@@ -258,7 +259,8 @@ impl WorkerSessionBuilder for TaskSessionBuilder {
         let config = self
             .limits
             .apply_session_policy(config, self.target_partitions)
-            .with_extension(Arc::clone(&self.source_context));
+            .with_extension(Arc::clone(&self.source_context))
+            .with_extension(Arc::new(PublishedBuildKeys::default()));
         // Window functions resolve from this registry and not from the codec:
         // DataFusion's ComposedPhysicalExtensionCodec does not forward the UDWF
         // methods to the codecs it composes (apache/datafusion#24829).

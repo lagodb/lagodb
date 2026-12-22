@@ -16,6 +16,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use super::join_planning::JoinSessionRules;
 use super::memory::QueryExecutionLimits;
 use super::physical_plan::{EagerAggregateRule, SerialCteRule};
+use super::table_scan::PublishedBuildKeys;
 use crate::plan::QueryFragment;
 
 /// Query-specific session rules shared by serial and parallel planning.
@@ -43,6 +44,10 @@ impl<'a> QuerySessionRules<'a> {
         self,
         mut state: SessionState,
     ) -> SessionState {
+        // The plan's hash joins and scans meet in this session's store.
+        state
+            .config_mut()
+            .set_extension(Arc::new(PublishedBuildKeys::default()));
         // A dynamic filter drops rows below the operator that produces it,
         // before the expressions between them run: a TopK, join or ungrouped
         // MIN/MAX filter reaches the scan through a FilterExec, a join's

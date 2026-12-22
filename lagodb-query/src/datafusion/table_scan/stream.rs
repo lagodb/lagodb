@@ -8,7 +8,7 @@ use std::time::Instant;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::TaskContext;
 use datafusion::physical_plan::RecordBatchStream;
 use futures::Stream;
 use lagodb_core::diag::PgReportError;
@@ -38,7 +38,7 @@ pub(super) struct ExternalTableScanStream {
     pending_filters: Option<RuntimeFilterSet>,
     static_filters: StaticFilterSet,
     bound: Arc<BoundTableScanHandle>,
-    memory_pool: Arc<dyn MemoryPool>,
+    context: Arc<TaskContext>,
     finished: bool,
     metrics: Option<Arc<ExecutionMetrics>>,
     scan_metrics: Option<ScanExecMetrics>,
@@ -47,7 +47,7 @@ pub(super) struct ExternalTableScanStream {
 impl ExternalTableScanStream {
     pub(super) fn new(
         plan: &ExternalTableScanExec,
-        memory_pool: Arc<dyn MemoryPool>,
+        context: Arc<TaskContext>,
     ) -> Self {
         Self {
             scan: plan.scan,
@@ -59,7 +59,7 @@ impl ExternalTableScanStream {
             pending_filters: Some(plan.runtime_filters.clone()),
             static_filters: plan.static_filters.clone(),
             bound: Arc::clone(&plan.bound),
-            memory_pool,
+            context,
             finished: false,
             metrics: plan.metrics.as_ref().map(Arc::clone),
             scan_metrics: plan.scan_metrics.clone(),
@@ -83,7 +83,7 @@ impl ExternalTableScanStream {
                 &self.projection,
                 Arc::clone(&self.schema),
                 &self.bound,
-                &self.memory_pool,
+                &self.context,
                 counters,
             )?;
         if filters.is_known_empty() {

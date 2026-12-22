@@ -22,7 +22,9 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_plan::metrics::Count;
+use datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, MetricBuilder,
+};
 use lagodb_core::diag::PgReportError;
 use lagodb_core::runtime_api::{
     AbiSlice, CallbackErrorReport, ROW_FILTER_KEEP_POST_FILTER, TableScanRowFilter,
@@ -45,22 +47,33 @@ use crate::datafusion::error::QueryExecutionError;
 pub(in crate::datafusion) struct RowFilterCounters {
     evaluated_rows: Count,
     pruned_rows: Count,
+    /// The scan's metrics, which gain `build_key_bitmaps` only once a filter
+    /// tests a bitmap of the join's published build keys.
+    scan_metrics: ExecutionPlanMetricsSet,
 }
 
 impl RowFilterCounters {
     pub(in crate::datafusion) fn new(
         evaluated_rows: Count,
         pruned_rows: Count,
+        scan_metrics: ExecutionPlanMetricsSet,
     ) -> Self {
         Self {
             evaluated_rows,
             pruned_rows,
+            scan_metrics,
         }
     }
 
     fn record(&self, evaluated: usize, pruned: usize) {
         self.evaluated_rows.add(evaluated);
         self.pruned_rows.add(pruned);
+    }
+
+    pub(super) fn record_build_key_bitmap(&self) {
+        MetricBuilder::new(&self.scan_metrics)
+            .counter("build_key_bitmaps", 0)
+            .add(1);
     }
 }
 

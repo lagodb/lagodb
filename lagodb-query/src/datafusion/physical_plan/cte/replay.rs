@@ -11,8 +11,8 @@
 //! piece adds, covers what the pool lacks. It makes the move of one partition
 //! that covers the lack and writes the least; if none does, it makes moves of
 //! several partitions and leaves out every selected batch the lack does not
-//! need. Neither is the least that any choice of suffixes could write. A step
-//! fails only if no choice gains any memory.
+//! need. Neither is the least that any choice of suffixes could write. If no
+//! choice gains any memory, the replay takes what it lacks beyond the pool.
 
 use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -95,8 +95,14 @@ impl ReplayBudget {
 /// that cover the lack ([`BufferedPartition::plan_covering`]), the step makes
 /// the one that writes the least. If none covers it, moves of several
 /// partitions can: their releases add up, while the replay memory they add
-/// is set by the largest piece of all ([`plan_joint`]). If no moves gain
-/// memory, the allocation error is returned.
+/// is set by the largest piece of all ([`plan_joint`]).
+///
+/// If no moves gain memory, the reservation grows by the lack regardless of
+/// the pool, which books it as overdraft (`SpillAdmissionPool`): the scans
+/// cannot read with less, and refusing would fail a query whose CTE is already
+/// on disk. This happens when a single row is larger than the piece limit, or
+/// when other operators hold the pool. Pieces within the limit keep the replay
+/// within the CTE's own budget even then.
 ///
 /// Memory is released a whole batch at a time, the batch that first holds
 /// its buffers, and the replay memory a move adds only grows with its suffix,
@@ -114,9 +120,9 @@ pub(super) fn reserve_replay_memory(
     loop {
         let budget = ReplayBudget::new(partitions, readers, piece_limit);
         let required = budget.required();
-        let Err(error) = reservation.try_resize(required) else {
+        if reservation.try_resize(required).is_ok() {
             return Ok(());
-        };
+        }
         grow_toward(reservation, required);
         let lacking = required.saturating_sub(reservation.size());
         if lacking == 0 {
@@ -139,7 +145,8 @@ pub(super) fn reserve_replay_memory(
             None => plan_joint(partitions, lacking, &budget)?,
         };
         if moves.is_empty() {
-            return Err(error);
+            reservation.grow(lacking);
+            return Ok(());
         }
         // All moves are made before the replay memory is reserved again: the
         // gain is the joint one, which no single move may reach.

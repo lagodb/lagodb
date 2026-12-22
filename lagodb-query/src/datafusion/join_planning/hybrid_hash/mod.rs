@@ -110,7 +110,7 @@ impl HybridHashJoin {
             let first = &groups[0];
             let table = if first.fits {
                 match self.run.stage(build.read(first.buckets.clone())).await? {
-                    StagedInput::Fits(table) => Some(table),
+                    StagedInput::Fits(table) => Some(table.into_stream()),
                     // The pool refused it, so it waits on disk like the others.
                     StagedInput::Overflows(_) => None,
                 }
@@ -266,7 +266,7 @@ impl Level {
         match join.run.stage(self.build.read(buckets.clone())).await? {
             StagedInput::Fits(build) => {
                 let probe = self.probe().stream(group, join.batch_size);
-                join.hash(build, probe)
+                join.hash(build.into_stream(), probe)
             }
             StagedInput::Overflows(build) => {
                 let probe = self.spilled_probe(group)?;

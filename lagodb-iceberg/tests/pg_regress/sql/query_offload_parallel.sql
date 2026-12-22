@@ -392,12 +392,14 @@ ORDER BY l.key;
 
 DROP TABLE two_keys;
 
--- Once a scan has tested as many rows as the build side's keys span, the
--- membership row filter tests one bit per key of that span. The facts repeat
--- 3000 keys, -1500 to 1499, and NULL; the build side holds every fourth key
--- from -1000 to 996, and NULL. key_i8 doubles the key: DataFusion joins
--- key_i4, which fills a quarter of its range, by an array indexed by key, and
--- key_i8, which fills an eighth, by a hash table.
+-- A hash join gives the probe side's scan one bit per key of the range its
+-- build keys span, and the membership row filter tests that bit. The facts
+-- repeat 3000 keys, -1500 to 1499, and NULL; the build side holds every fourth
+-- key from -1000 to 996, and NULL. key_i8 is a thousand times the key:
+-- DataFusion joins key_i4, which fills a quarter of its range, by an array
+-- indexed by key, and key_i8, whose 501 rows span two million keys, by a hash
+-- table. The bits of both come from the keys the join read, which are fewer
+-- than the keys of either range.
 CREATE TABLE range_facts (
     id integer,
     key_i4 integer,
@@ -408,11 +410,11 @@ CREATE TABLE range_dim (
     key_i8 bigint
 ) USING iceberg;
 INSERT INTO range_facts
-SELECT g, k, 2 * k
+SELECT g, k, 1000 * k
 FROM generate_series(0, 29999) AS g,
      LATERAL (SELECT CASE WHEN g % 7 <> 0 THEN g % 3000 - 1500 END) AS key(k);
 INSERT INTO range_dim
-SELECT k, 2 * k
+SELECT k, 1000 * k
 FROM generate_series(-1000, 996, 4) AS k
 UNION ALL
 SELECT NULL, NULL;
@@ -426,7 +428,8 @@ SET lagodb.query_batch_rows = 256;
 -- it, so only that it prunes is shown.
 SELECT 'key_i4' AS key_type,
        max(substring(ln FROM 'array_map_created_count: (\d+)')) AS array_maps,
-       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned
+       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned,
+       max(substring(ln FROM 'build_key_bitmaps: (\d+)')) AS build_key_bitmaps
 FROM pg_temp.explain_text($$
 SELECT count(*), sum(f.id)
 FROM range_facts AS f JOIN range_dim AS d ON d.key_i4 = f.key_i4
@@ -434,7 +437,8 @@ $$, analyze_plan => true, verbose_plan => true) AS ln
 UNION ALL
 SELECT 'key_i8' AS key_type,
        max(substring(ln FROM 'array_map_created_count: (\d+)')) AS array_maps,
-       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned
+       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned,
+       max(substring(ln FROM 'build_key_bitmaps: (\d+)')) AS build_key_bitmaps
 FROM pg_temp.explain_text($$
 SELECT count(*), sum(f.id)
 FROM range_facts AS f JOIN range_dim AS d ON d.key_i8 = f.key_i8
@@ -447,8 +451,27 @@ SELECT 'key_i8' AS key_type, count(*) AS row_count, sum(f.id) AS id_sum
 FROM range_facts AS f JOIN range_dim AS d ON d.key_i8 = f.key_i8
 ORDER BY 1;
 
+-- DataFusion filters by a list of a build side this small. The scan sets the
+-- bits itself once it has tested as many rows as the list's keys span.
+SELECT bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned,
+       max(substring(ln FROM 'build_key_bitmaps: (\d+)')) AS build_key_bitmaps
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(f.id)
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i4 = f.key_i4
+WHERE d.key_i4 < -600
+$$, analyze_plan => true, verbose_plan => true) AS ln;
+SELECT count(*) AS row_count, sum(f.id) AS id_sum
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i4 = f.key_i4
+WHERE d.key_i4 < -600;
+SELECT count(*) AS row_count, sum(g) AS id_sum
+FROM generate_series(0, 29999) AS g
+WHERE g % 7 <> 0
+  AND g % 3000 - 1500 BETWEEN -1000 AND -601
+  AND g % 4 = 0;
+
 -- A split target below the size of the facts' one file gives the parallel run
 -- several scan tasks. A worker's scan filters the rows by its own build side.
+-- How many scans get to make a bitmap depends on which worker reads what.
 ALTER TABLE range_facts SET (
     "read.split.target-size" = 16384,
     "read.split.open-file-cost" = 0
@@ -456,7 +479,8 @@ ALTER TABLE range_facts SET (
 SET max_parallel_workers_per_gather = 2;
 SELECT max(substring(ln FROM 'Execution Mode: (\w+)')) AS execution_mode,
        max(substring(ln FROM 'Launched Workers: (\d+)')) AS launched_workers,
-       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned
+       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned,
+       bool_or(ln ~ 'build_key_bitmaps: [1-9]') AS build_key_bitmap
 FROM pg_temp.explain_text($$
 SELECT count(*), sum(f.id)
 FROM range_facts AS f JOIN range_dim AS d ON d.key_i8 = f.key_i8

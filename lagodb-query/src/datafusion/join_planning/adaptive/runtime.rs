@@ -10,11 +10,11 @@ use std::task::{Context, Poll};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryConsumer;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::{
     RecordBatchStream, SendableRecordBatchStream, SpillFile, TaskContext,
 };
-use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
 use datafusion::physical_plan::{
@@ -24,6 +24,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, Stream, TryStreamExt};
 
 use super::super::staged_build::{StagedBuild, StagedInput, StagedInputExec};
+use crate::datafusion::table_scan::{BuildKeys, PublishedBuildKeys};
 
 type SharedError = Arc<DataFusionError>;
 type SharedResult<T> = StdResult<T, SharedError>;
@@ -149,6 +150,7 @@ impl SharedJoinRuntime {
             let staging = CollectLeftStaging {
                 planned_join: Arc::clone(&self.planned_join),
                 build_slots: Arc::clone(&self.build_slots),
+                build_keys: PublishedBuildKeys::of(context).map_err(Arc::new)?,
             };
             let context = Arc::clone(context);
             let metrics = metrics.clone();
@@ -193,6 +195,14 @@ impl SharedJoinRuntime {
 struct CollectLeftStaging {
     planned_join: Arc<dyn ExecutionPlan>,
     build_slots: Arc<StagedInputExec>,
+    build_keys: Arc<PublishedBuildKeys>,
+}
+
+/// The one build key column a join can publish, and the expression ID of the
+/// dynamic filter that tests it.
+struct FilteredKey {
+    filter: u64,
+    column: usize,
 }
 
 impl CollectLeftStaging {
@@ -216,7 +226,10 @@ impl CollectLeftStaging {
             };
         match staged {
             StagedInput::Fits(staged_build) => {
-                self.build_slots.put(0, staged_build)?;
+                // Before the shared join reads the build, and so before it
+                // completes the filter the keys belong to.
+                self.publish_build_keys(&staged_build, context.memory_pool())?;
+                self.build_slots.put(0, staged_build.into_stream())?;
                 Ok(CollectLeftBuild::Fits)
             }
             StagedInput::Overflows(mut full_build) => {
@@ -244,6 +257,51 @@ impl CollectLeftStaging {
                 })
             }
         }
+    }
+
+    /// Publish the build's keys for the scans the join's filter reaches, when
+    /// the limit has room for them beside the hash table.
+    fn publish_build_keys(
+        &self,
+        build: &StagedBuild,
+        memory_pool: &Arc<dyn MemoryPool>,
+    ) -> Result<()> {
+        let Some(FilteredKey { filter, column }) = self.filtered_key() else {
+            return Ok(());
+        };
+        if let Some(keys) = BuildKeys::try_new(
+            build.column(column),
+            build.index_bytes()?,
+            build.spare_bytes(),
+            memory_pool,
+        ) {
+            self.build_keys.publish(filter, keys);
+        }
+        Ok(())
+    }
+
+    /// The join's key, if it is one pair of plain columns that a dynamic filter
+    /// tests, of a type [`BuildKeys`] holds. A scan tests no bitmap of a
+    /// computed probe key, and a computed build key would be evaluated here a
+    /// second time.
+    fn filtered_key(&self) -> Option<FilteredKey> {
+        let join = self
+            .planned_join
+            .downcast_ref::<HashJoinExec>()
+            .expect("AdaptiveHashJoinExec wraps only HashJoinExec");
+        let [(build_key, probe_key)] = join.on() else {
+            return None;
+        };
+        let column = build_key.downcast_ref::<Column>()?.index();
+        probe_key.downcast_ref::<Column>()?;
+        if !BuildKeys::supports(join.left().schema().field(column).data_type()) {
+            return None;
+        }
+        let filter = join
+            .dynamic_expressions_produced()
+            .first()?
+            .expression_id()?;
+        Some(FilteredKey { filter, column })
     }
 
     fn mark_dynamic_filters_complete(&self) {

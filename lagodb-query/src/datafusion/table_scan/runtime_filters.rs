@@ -11,6 +11,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
@@ -30,7 +31,8 @@ use lagodb_core::runtime_api::{
 };
 
 use super::batch_predicate::{BatchPredicateSlot, RowFilterCounters};
-use super::key_filter::{KeyRange, KeyRangeFilter};
+use super::build_keys::{BuildKeys, PublishedBuildKeys};
+use super::key_filter::KeyRangeFilter;
 use super::predicate::PhysicalPredicateAdapter;
 use crate::datafusion::scan_callbacks::{
     BoundTableScanHandle, NegotiatedTableScanPredicate,
@@ -185,10 +187,11 @@ impl RuntimeFilterSet {
     pub(in crate::datafusion) fn activate_worker(
         &self,
         output_schema: &SchemaRef,
-        memory_pool: &Arc<dyn MemoryPool>,
+        context: &TaskContext,
         counters: Option<RowFilterCounters>,
     ) -> Result<WorkerFilterActivation> {
-        let ClassifiedFilters { fixed, evolving } = self.classify()?;
+        let build_keys = PublishedBuildKeys::of(context)?;
+        let ClassifiedFilters { fixed, evolving } = self.classify(&build_keys)?;
         let identity_positions: Vec<usize> =
             (0..output_schema.fields().len()).collect();
         let FixedPruningPlan::Planned {
@@ -211,7 +214,7 @@ impl RuntimeFilterSet {
             entries,
             PruningAbsorption::AdvisoryWorkerPruning,
             output_schema.as_ref(),
-            memory_pool,
+            context.memory_pool(),
             &counters,
         )?;
 
@@ -241,22 +244,23 @@ impl RuntimeFilterSet {
         source_position_by_output: &[usize],
         output_schema: SchemaRef,
         bound: &BoundTableScanHandle,
-        memory_pool: &Arc<dyn MemoryPool>,
+        context: &TaskContext,
         counters: Option<RowFilterCounters>,
     ) -> Result<ActiveRuntimeFilters> {
-        let ClassifiedFilters { fixed, evolving } = self.classify()?;
+        let build_keys = PublishedBuildKeys::of(context)?;
+        let ClassifiedFilters { fixed, evolving } = self.classify(&build_keys)?;
         ActiveRuntimeFilters::new(
             fixed,
             evolving,
             source_position_by_output,
             output_schema,
             bound,
-            memory_pool,
+            context.memory_pool(),
             counters,
         )
     }
 
-    fn classify(&self) -> Result<ClassifiedFilters> {
+    fn classify(&self, build_keys: &PublishedBuildKeys) -> Result<ClassifiedFilters> {
         let mut fixed = Vec::new();
         let mut evolving = Vec::new();
         for entry in &self.filters {
@@ -264,10 +268,15 @@ impl RuntimeFilterSet {
             let keep_post = entry.keep_post_filter;
             match DynamicFilterTracking::classify(filter) {
                 DynamicFilterTracking::AllComplete => {
-                    fixed.push((
-                        filter.snapshot()?.unwrap_or_else(|| Arc::clone(filter)),
+                    fixed.push(FixedFilter {
+                        expr: filter
+                            .snapshot()?
+                            .unwrap_or_else(|| Arc::clone(filter)),
                         keep_post,
-                    ));
+                        build_keys: filter
+                            .expression_id()
+                            .and_then(|id| build_keys.get(id)),
+                    });
                 }
                 DynamicFilterTracking::Watching(tracker) => {
                     evolving.push(EvolvingFilter {
@@ -276,7 +285,11 @@ impl RuntimeFilterSet {
                     });
                 }
                 DynamicFilterTracking::Static => {
-                    fixed.push((Arc::clone(filter), keep_post));
+                    fixed.push(FixedFilter {
+                        expr: Arc::clone(filter),
+                        keep_post,
+                        build_keys: None,
+                    });
                 }
             }
         }
@@ -284,8 +297,17 @@ impl RuntimeFilterSet {
     }
 }
 
+/// A filter that no longer changes.
+struct FixedFilter {
+    expr: Arc<dyn PhysicalExpr>,
+    keep_post: bool,
+    /// The build keys of the join that produced the filter, if it published
+    /// them.
+    build_keys: Option<Arc<BuildKeys>>,
+}
+
 struct ClassifiedFilters {
-    fixed: Vec<(Arc<dyn PhysicalExpr>, bool)>,
+    fixed: Vec<FixedFilter>,
     evolving: Vec<EvolvingFilter>,
 }
 
@@ -313,6 +335,7 @@ struct PlannedConjunct {
 struct PlannedFixedEntry {
     conjuncts: Vec<PlannedConjunct>,
     keep_post: bool,
+    build_keys: Option<Arc<BuildKeys>>,
 }
 
 enum FixedPruningPlan<T> {
@@ -327,7 +350,7 @@ enum FixedPruningPlan<T> {
 /// IR to `consume_pruning` while the expressions remain live, and then return
 /// each filter's conjuncts classified for row-filter / batch compilation.
 fn plan_fixed_filters<T, F>(
-    fixed: Vec<(Arc<dyn PhysicalExpr>, bool)>,
+    fixed: Vec<FixedFilter>,
     source_position_by_output: &[usize],
     output_schema: &Schema,
     consume_pruning: F,
@@ -336,11 +359,11 @@ where
     F: FnOnce(&RuntimePruningPredicate<'_>) -> Result<Option<T>>,
 {
     let mut live = Vec::with_capacity(fixed.len());
-    for entry in fixed {
-        match PredicateTruth::of(&entry.0) {
+    for filter in fixed {
+        match PredicateTruth::of(&filter.expr) {
             PredicateTruth::AlwaysFalse => return Ok(FixedPruningPlan::Empty),
             PredicateTruth::AlwaysTrue => continue,
-            PredicateTruth::Dynamic => live.push(entry),
+            PredicateTruth::Dynamic => live.push(filter),
         }
     }
 
@@ -349,9 +372,9 @@ where
     let mut pruning_parts = Vec::new();
     let mut entries = Vec::with_capacity(live.len());
 
-    for (expr, keep_post) in &live {
+    for filter in &live {
         let mut conjuncts = Vec::new();
-        for conjunct in split_conjunction(expr) {
+        for conjunct in split_conjunction(&filter.expr) {
             if PredicateTruth::of(conjunct) == PredicateTruth::AlwaysTrue {
                 continue;
             }
@@ -375,7 +398,8 @@ where
         }
         entries.push(PlannedFixedEntry {
             conjuncts,
-            keep_post: *keep_post,
+            keep_post: filter.keep_post,
+            build_keys: filter.build_keys.clone(),
         });
     }
 
@@ -449,11 +473,13 @@ fn compile_residual_slots(
                 ConjunctRoute::RowFilter => match BatchPredicateSlot::try_new(
                     &conjunct.expr,
                     output_schema,
-                    KeyRange::of_filter(
+                    KeyRangeFilter::of_conjunct(
                         &conjunct.expr,
                         entry.conjuncts.iter().map(|conjunct| &conjunct.expr),
-                    )
-                    .map(|range| KeyRangeFilter::new(range, memory_pool)),
+                        entry.build_keys.as_ref(),
+                        memory_pool,
+                        counters.as_ref(),
+                    ),
                     entry.keep_post,
                     counters.clone(),
                 )? {
@@ -787,7 +813,7 @@ pub(super) struct ActiveRuntimeFilters {
 
 impl ActiveRuntimeFilters {
     fn new(
-        fixed: Vec<(Arc<dyn PhysicalExpr>, bool)>,
+        fixed: Vec<FixedFilter>,
         evolving: Vec<EvolvingFilter>,
         source_position_by_output: &[usize],
         output_schema: SchemaRef,

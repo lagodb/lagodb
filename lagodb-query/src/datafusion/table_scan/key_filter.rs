@@ -1,24 +1,24 @@
-//! A row filter over one integer column with known bounds, as a bit per key.
+//! A row filter over one integer column, as a bit per key.
 //!
 //! The membership test of a join's dynamic filter looks every key up in the
-//! build side's hash table, in its array indexed by key, or in a list. A
-//! dimension's keys span a small range, and a fact table repeats them, so the
-//! bits are built once a scan has tested as many rows as the range has keys:
-//! building tests each key of the range once, no more keys than the rows
-//! already tested, and each later row costs one bit test. A short list keeps
-//! its own comparisons. DataFusion's own `KeyRangeBitmap` prunes containers: it
-//! can be coarser than one key per bit, and its per-interval test costs more
-//! than the hash probe.
+//! build side's hash table, in its array indexed by key, or in a list. A bit
+//! test costs less than any of them. The bits are set once the rows tested
+//! without them pay for it, from the cheaper of two sources:
+//!
+//! - the keys the join published ([`BuildKeys`]), one bit set per build row;
+//! - the test itself, over every key of the filter's bounds. A dimension's
+//!   keys span a small range, and a fact table repeats them.
+//!
+//! A short list keeps its own comparisons. DataFusion's own `KeyRangeBitmap`
+//! prunes containers: it can be coarser than one key per bit, and its
+//! per-interval test costs more than the hash probe.
 
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::cast::AsArray;
-use arrow_array::types::{Int16Type, Int32Type, Int64Type};
-use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, BooleanArray, RecordBatch};
-use arrow_buffer::bit_util::round_upto_multiple_of_64;
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
+use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::cast::as_boolean_array;
 use datafusion::common::{Result, ScalarValue};
@@ -32,9 +32,13 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_plan::joins::HashTableLookupExpr;
 
-/// Keys of the widest range a filter keeps, 128 KiB of bits, the cap of
-/// DataFusion's `KeyRangeBitmap`.
-const MAXIMUM_KEYS: usize = 1 << 20;
+use super::batch_predicate::RowFilterCounters;
+use super::build_keys::{BuildKeys, SharedBitmap};
+use super::key_bitmap::{KeyBitmap, KeyRange};
+
+/// Keys of the widest range whose bits are built by testing every key, 128 KiB
+/// of bits, the cap of DataFusion's `KeyRangeBitmap`.
+const MAXIMUM_TESTED_KEYS: usize = 1 << 20;
 
 /// Keys of the longest list left to its own comparisons. DataFusion compares a
 /// short list's keys with vector instructions, so a row costs in proportion to
@@ -46,40 +50,100 @@ const MAXIMUM_COMPARED_KEYS: usize = 8;
 /// Keys tested per batch while the bits are built.
 const BATCH_KEYS: usize = 8192;
 
-/// The inclusive bounds of the one integer column a filter reads.
-#[derive(Clone, Copy)]
-pub(super) struct KeyRange {
-    min: i64,
-    keys: usize,
+/// What a filter knows about its keys.
+enum KeyBits {
+    /// The filter's expression has tested `rows` rows so far, and builds the
+    /// bits of `range` once they are as many as its keys.
+    Counting {
+        range: KeyRange,
+        rows: usize,
+        reservation: MemoryReservation,
+    },
+    /// The join published its build keys, which span `range`. `reservation`
+    /// is for the filter's own bits, should the keys not become a bitmap.
+    Published {
+        range: KeyRange,
+        keys: Arc<BuildKeys>,
+        reservation: MemoryReservation,
+    },
+    Built(Arc<KeyBitmap>),
+    /// The filter's expression stays: the bits would take too much memory.
+    Refused,
 }
 
-impl KeyRange {
-    /// The range `conjuncts`, the filter `expr` is a conjunct of, bounds the
-    /// column of `expr` by: `None` unless `expr` is a join's membership test of
-    /// one integer column bounded on both sides within [`MAXIMUM_KEYS`] keys.
-    pub(super) fn of_filter<'a>(
+/// A filter over one integer column. Its expression is a membership test of
+/// the key, which no key makes fail.
+pub(super) struct KeyRangeFilter {
+    bits: RefCell<KeyBits>,
+    counters: Option<RowFilterCounters>,
+}
+
+impl KeyRangeFilter {
+    /// The filter replacing the test of `expr`, a conjunct of the dynamic
+    /// filter `conjuncts`: `None` unless `expr` is a join's membership test of
+    /// one integer column that `conjuncts` bound on both sides, and either
+    /// `build_keys` holds the join's keys or the bounds hold at most
+    /// [`MAXIMUM_TESTED_KEYS`].
+    pub(super) fn of_conjunct<'a>(
         expr: &Arc<dyn PhysicalExpr>,
         conjuncts: impl Iterator<Item = &'a Arc<dyn PhysicalExpr>>,
+        build_keys: Option<&Arc<BuildKeys>>,
+        memory_pool: &Arc<dyn MemoryPool>,
+        counters: Option<&RowFilterCounters>,
     ) -> Option<Self> {
-        let column = Self::tested_column(expr)?;
-        let (mut min, mut max) = (None, None);
-        for conjunct in conjuncts {
-            let Some((operator, bound)) = Self::bound(conjunct, column) else {
-                continue;
-            };
-            match operator {
-                Operator::GtEq => min = min.max(Some(bound)),
-                Operator::LtEq => {
-                    max = Some(max.map_or(bound, |max: i64| max.min(bound)));
-                }
-                _ => {}
+        // A lookup never leaves the process of the join that built its table,
+        // so the keys published in this task are of the same build side.
+        let build_keys = if expr.is::<HashTableLookupExpr>() {
+            build_keys
+        } else {
+            if expr.is::<InListExpr>()
+                && let Some(keys) = build_keys
+            {
+                // The join chose a list, for all of its filter's scans.
+                keys.release();
             }
-        }
-        let (min, max) = (min?, max?);
-        let keys = usize::try_from(max.checked_sub(min)?)
-            .ok()?
-            .checked_add(1)?;
-        (keys <= MAXIMUM_KEYS).then_some(Self { min, keys })
+            None
+        };
+        let column = Self::tested_column(expr)?;
+        let Some(range) = Self::bounds(column, conjuncts) else {
+            if let Some(keys) = build_keys {
+                // Every scan of the filter that tests its column reads the same
+                // bounds, so none gets a range.
+                keys.release();
+            }
+            return None;
+        };
+        let testable = Self::is_testable(range);
+        let reservation = MemoryConsumer::new("KeyRangeFilter").register(memory_pool);
+        let bits = match build_keys {
+            Some(keys) if !testable || keys.rows() < range.keys() => {
+                KeyBits::Published {
+                    range,
+                    keys: Arc::clone(keys),
+                    reservation,
+                }
+            }
+            _ if testable => {
+                if let Some(keys) = build_keys {
+                    keys.release();
+                }
+                KeyBits::Counting {
+                    range,
+                    rows: 0,
+                    reservation,
+                }
+            }
+            _ => return None,
+        };
+        Some(Self {
+            bits: RefCell::new(bits),
+            counters: counters.cloned(),
+        })
+    }
+
+    /// Whether the bits of `range` may be set by testing each of its keys.
+    const fn is_testable(range: KeyRange) -> bool {
+        range.keys() <= MAXIMUM_TESTED_KEYS
     }
 
     /// The column whose membership `expr` tests, unless it does by a list of
@@ -99,6 +163,27 @@ impl KeyRange {
         key.downcast_ref::<Column>()
     }
 
+    /// The range `conjuncts` bound `column` by on both sides.
+    fn bounds<'a>(
+        column: &Column,
+        conjuncts: impl Iterator<Item = &'a Arc<dyn PhysicalExpr>>,
+    ) -> Option<KeyRange> {
+        let (mut min, mut max) = (None, None);
+        for conjunct in conjuncts {
+            let Some((operator, bound)) = Self::bound(conjunct, column) else {
+                continue;
+            };
+            match operator {
+                Operator::GtEq => min = min.max(Some(bound)),
+                Operator::LtEq => {
+                    max = Some(max.map_or(bound, |max: i64| max.min(bound)));
+                }
+                _ => {}
+            }
+        }
+        KeyRange::new(min?, max?)
+    }
+
     /// The comparison of `column` with an integer literal `conjunct` is.
     fn bound(
         conjunct: &Arc<dyn PhysicalExpr>,
@@ -116,36 +201,6 @@ impl KeyRange {
         };
         Some((*comparison.op(), bound))
     }
-}
-
-/// What a filter knows about its keys.
-enum KeyBits {
-    /// Rows tested by the filter's expression so far.
-    Counting(usize),
-    /// Bit `i` is the filter's result for the key `min + i`.
-    Built(BooleanBuffer),
-    /// The memory pool had no room for the bits.
-    Refused,
-}
-
-/// A filter over one column whose keys lie in `range`. Its expression is a
-/// membership test of the key, which no key makes fail.
-pub(super) struct KeyRangeFilter {
-    range: KeyRange,
-    bits: RefCell<KeyBits>,
-    /// Holds the bits' memory. They are optional, so a full pool keeps the
-    /// filter's own expression, as a join skips its `KeyRangeBitmap`.
-    reservation: MemoryReservation,
-}
-
-impl KeyRangeFilter {
-    pub(super) fn new(range: KeyRange, memory_pool: &Arc<dyn MemoryPool>) -> Self {
-        Self {
-            range,
-            bits: RefCell::new(KeyBits::Counting(0)),
-            reservation: MemoryConsumer::new("KeyRangeFilter").register(memory_pool),
-        }
-    }
 
     /// The rows of `batch`, whose only column holds the keys, that `expr`
     /// accepts. A key outside the range, or NULL, is one the bounds of the
@@ -157,40 +212,66 @@ impl KeyRangeFilter {
         batch: &RecordBatch,
     ) -> Result<ArrayRef> {
         let mut bits = self.bits.borrow_mut();
-        if let KeyBits::Counting(rows) = &mut *bits {
-            if *rows < self.range.keys {
-                *rows += batch.num_rows();
-            } else {
-                *bits = self.build(expr, schema)?;
+        match &mut *bits {
+            KeyBits::Counting {
+                range,
+                rows,
+                reservation,
+            } => {
+                if *rows < range.keys() {
+                    *rows += batch.num_rows();
+                } else {
+                    let (range, reservation) = (*range, reservation.take());
+                    *bits = Self::build(range, reservation, expr, schema)?;
+                }
             }
+            KeyBits::Published {
+                range,
+                keys,
+                reservation,
+            } => match keys.bitmap(*range, batch.num_rows()) {
+                SharedBitmap::Pending => {}
+                SharedBitmap::Built(bitmap) => {
+                    if let Some(counters) = &self.counters {
+                        counters.record_build_key_bitmap();
+                    }
+                    *bits = KeyBits::Built(bitmap);
+                }
+                SharedBitmap::Unavailable if Self::is_testable(*range) => {
+                    *bits = KeyBits::Counting {
+                        range: *range,
+                        rows: batch.num_rows(),
+                        reservation: reservation.take(),
+                    };
+                }
+                SharedBitmap::Unavailable => *bits = KeyBits::Refused,
+            },
+            KeyBits::Built(_) | KeyBits::Refused => {}
         }
-        let KeyBits::Built(bits) = &*bits else {
-            return expr.evaluate(batch)?.into_array(batch.num_rows());
-        };
-        let keys = batch.column(0);
-        Ok(match keys.data_type() {
-            DataType::Int16 => self.test::<Int16Type>(bits, keys),
-            DataType::Int32 => self.test::<Int32Type>(bits, keys),
-            _ => self.test::<Int64Type>(bits, keys),
-        })
+        match &*bits {
+            KeyBits::Built(bitmap) => Ok(bitmap.test(batch.column(0))),
+            KeyBits::Counting { .. }
+            | KeyBits::Published { .. }
+            | KeyBits::Refused => expr.evaluate(batch)?.into_array(batch.num_rows()),
+        }
     }
 
-    /// The result of `expr` for every key of the range, if the memory pool has
-    /// room for it.
+    /// The result of `expr` for every key of `range`, if the memory pool has
+    /// room for it: the bits are optional, so a full pool keeps the filter's
+    /// own expression, as a join skips its `KeyRangeBitmap`.
     fn build(
-        &self,
+        range: KeyRange,
+        reservation: MemoryReservation,
         expr: &Arc<dyn PhysicalExpr>,
         schema: &SchemaRef,
     ) -> Result<KeyBits> {
-        // The capacity Arrow allocates for the bits.
-        let bytes = round_upto_multiple_of_64(self.range.keys.div_ceil(8));
-        if self.reservation.try_grow(bytes).is_err() {
+        if reservation.try_grow(range.bitmap_bytes()).is_err() {
             return Ok(KeyBits::Refused);
         }
-        let mut bits = BooleanBufferBuilder::new(self.range.keys);
-        for start in (0..self.range.keys).step_by(BATCH_KEYS) {
-            let end = self.range.keys.min(start + BATCH_KEYS);
-            let keys = self.keys(start..end, schema.field(0).data_type());
+        let mut bits = BooleanBufferBuilder::new(range.keys());
+        for start in (0..range.keys()).step_by(BATCH_KEYS) {
+            let end = range.keys().min(start + BATCH_KEYS);
+            let keys = Self::keys(range, start..end, schema.field(0).data_type());
             let batch = RecordBatch::try_new(Arc::clone(schema), vec![keys])?;
             let accepted = expr.evaluate(&batch)?.into_array(end - start)?;
             let accepted = as_boolean_array(&accepted)?;
@@ -201,13 +282,21 @@ impl KeyRangeFilter {
                 None => bits.append_buffer(accepted.values()),
             }
         }
-        Ok(KeyBits::Built(bits.finish()))
+        Ok(KeyBits::Built(Arc::new(KeyBitmap::new(
+            range,
+            bits.build(),
+            reservation,
+        ))))
     }
 
-    /// The keys at `offsets` of the range. They lie between two values of
+    /// The keys at `offsets` of `range`. They lie between two values of
     /// `data_type`, so the narrowing keeps them.
-    fn keys(&self, offsets: Range<usize>, data_type: &DataType) -> ArrayRef {
-        let keys = offsets.map(|offset| self.range.min + offset as i64);
+    fn keys(
+        range: KeyRange,
+        offsets: Range<usize>,
+        data_type: &DataType,
+    ) -> ArrayRef {
+        let keys = offsets.map(|offset| range.min() + offset as i64);
         match data_type {
             DataType::Int16 => Arc::new(
                 keys.map(|key| key as i16)
@@ -219,26 +308,5 @@ impl KeyRangeFilter {
             ),
             _ => Arc::new(keys.collect::<arrow_array::Int64Array>()),
         }
-    }
-
-    fn test<T>(&self, bits: &BooleanBuffer, keys: &ArrayRef) -> ArrayRef
-    where
-        T: ArrowPrimitiveType<Native: Into<i64>>,
-    {
-        let keys = keys.as_primitive::<T>();
-        let values = keys.values();
-        let accepted = BooleanBuffer::collect_bool(values.len(), |row| {
-            let key: i64 = values[row].into();
-            // A key below the minimum wraps past the end of the range.
-            let offset = key.wrapping_sub(self.range.min) as u64;
-            // SAFETY: `bits` has one bit for each of the range's keys.
-            offset < self.range.keys as u64
-                && unsafe { bits.value_unchecked(offset as usize) }
-        });
-        let accepted = match keys.nulls() {
-            Some(valid) => &accepted & valid.inner(),
-            None => accepted,
-        };
-        Arc::new(BooleanArray::new(accepted, None))
     }
 }

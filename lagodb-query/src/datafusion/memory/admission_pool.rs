@@ -14,7 +14,23 @@ use datafusion::execution::memory_pool::{
 };
 
 const ADAPTIVE_BUILD_PREFIX: &str = "AdaptiveHashJoinBuild[";
+/// Build side of a `HashJoinExec`. `JoinStrategyRule` puts every one under
+/// `AdaptiveHashJoinExec` where this pool is used, so a build reaches it only
+/// after `StagedBuild` admitted its estimated size. By then no fallback is left
+/// and a refusal would fail the query, so memory the estimate missed is taken
+/// beyond the limit. PostgreSQL's hash join exceeds its limit too, but only once
+/// splitting into more batches no longer helps.
+///
+/// The fair cap is per build, while the partitions of one join share a single
+/// `hash_mem` in the plan's budget. With `hash_mem` many times `work_mem`, their
+/// excess can take fair share from other operators before it is overdrawn.
+/// `HashJoinExec` also reserves its optional pruning bitmap, at most 128 KiB,
+/// here, so that is always granted.
+const ADMITTED_BUILD_PREFIX: &str = "HashJoinInput";
 const EXTERNAL_SORTER_MERGE_PREFIX: &str = "ExternalSorterMerge[";
+/// Serial CTE. Its body partitions can spill; the consumer that cannot holds the
+/// memory the scans need to replay the spill files.
+const SERIAL_CTE_PREFIX: &str = "SerialCte[";
 
 const PROGRESS_FLOOR_SPILLERS: &[&str] = &[
     "ExternalSorter[",
@@ -39,30 +55,42 @@ const PROGRESS_FLOOR_SPILLERS: &[&str] = &[
 /// - Streaming merge cursors (`SortPreservingMergeExec[`, `RepartitionExec[Merge `,
 ///   `NetworkShuffleExec[`) hold one fixed cursor/batch slot per input partition
 ///   and earn no `FairSpillPool` budget in `QueryExecutionLimits`.
+/// - `BuildKeys` holds a join's optional build keys and their bitmap, which the
+///   join bounds by what its admitted build leaves of `hash_mem`. The build may
+///   itself outgrow its estimate, and in the fair pool the two together would
+///   take the share of other operators for an optimization.
 const BYPASS_FAIR_CONSUMERS: &[&str] = &[
     "BroadcastExec[",
     "SortPreservingMergeExec[",
     "RepartitionExec[Merge ",
     "NetworkShuffleExec[",
+    "BuildKeys",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConsumerPolicy {
     /// Unmodified `FairSpillPool` behavior. Includes `AdaptiveHashJoinBuild`,
     /// whose refusal signals the join to switch to its fallback algorithm, and
-    /// every consumer not explicitly verified below.
+    /// every consumer not explicitly verified below. An operator here needs its
+    /// own fallback, or a refusal fails the query.
     DefaultFair,
-    /// Lock-free atomic accounting outside `FairSpillPool` for `BroadcastExec`
-    /// and fixed-overhead streaming merge cursors.
+    /// Lock-free atomic accounting outside `FairSpillPool` for `BroadcastExec`,
+    /// fixed-overhead streaming merge cursors and a join's optional build keys.
     BypassFair,
     /// Operator that needs one grant while at or below `sort_floor_bytes` to
     /// sort, spill, or open its minimum merge workspace, and otherwise relies on
     /// `FairSpillPool` refusals to spill or bound merge fan-in.
     ProgressFloor,
-    /// Verified non-spilling operator that has no disk fallback in DataFusion.
+    /// Verified non-spilling operator that has no disk fallback in DataFusion,
+    /// or, for a hash join's build, none left once it is admitted.
     /// Usage up to `fair_cap` books into `FairSpillPool`; excess books into the
     /// overdraft ledger so sibling spillable operators keep their pool share.
     VerifiedUnspillable { fair_cap: usize },
+    /// Operator that first answers refusals by releasing other memory, and then
+    /// takes with `grow` the minimum it cannot run without. `try_grow` is
+    /// `FairSpillPool`'s; what `grow` takes beyond the pool's room books into the
+    /// overdraft ledger.
+    RequiredMinimum,
 }
 
 impl ConsumerPolicy {
@@ -98,12 +126,31 @@ impl ConsumerPolicy {
         if name.starts_with(EXTERNAL_SORTER_MERGE_PREFIX) {
             return Self::ProgressFloor;
         }
-        if name.starts_with("GroupedHashAggregateStream[") {
+        if name.starts_with("GroupedHashAggregateStream[")
+            || name.starts_with(ADMITTED_BUILD_PREFIX)
+        {
             return Self::VerifiedUnspillable {
                 fair_cap: hash_memory_bytes,
             };
         }
-        if name.starts_with("AggregateStream[") || name.starts_with("TopK[") {
+        if name.starts_with(SERIAL_CTE_PREFIX) {
+            return Self::RequiredMinimum;
+        }
+        // `CrossJoinExec` buffers its whole left input, as the others do their
+        // state, and returns a refusal as the query's error.
+        //
+        // TODO(cross-join-spill): nothing bounds that input. It can exceed
+        // `work_mem` even when estimated correctly, and by far more when
+        // underestimated. If a query is hurt by this, stage the input under
+        // `work_mem` as `AdaptiveHashJoinExec` does and hand it to a
+        // `NestedLoopJoinExec`, which spills, only once it overflows. Planning
+        // that join for every cross join would copy each output batch, read the
+        // right input even when the left one is empty, and multiply wide rows up
+        // to a whole batch of rows.
+        if name.starts_with("AggregateStream[")
+            || name.starts_with("TopK[")
+            || name == "CrossJoinExec"
+        {
             return Self::VerifiedUnspillable {
                 fair_cap: work_mem_bytes,
             };
@@ -257,6 +304,15 @@ impl MemoryPool for SpillAdmissionPool {
                     additional,
                 );
             }
+            ConsumerPolicy::RequiredMinimum => {
+                self.admit_unspillable(
+                    &mut state,
+                    consumer_id,
+                    usize::MAX,
+                    reservation,
+                    additional,
+                );
+            }
             ConsumerPolicy::ProgressFloor => {
                 let account = state
                     .accounts
@@ -324,17 +380,20 @@ impl MemoryPool for SpillAdmissionPool {
             return self.fair.try_grow(reservation, additional);
         };
         match policy {
-            ConsumerPolicy::ProgressFloor => {
+            ConsumerPolicy::ProgressFloor | ConsumerPolicy::RequiredMinimum => {
                 match self.fair.try_grow(reservation, additional) {
                     Ok(()) => {
                         let account = state
                             .accounts
                             .get_mut(&consumer_id)
-                            .expect("progress-floor consumer is registered");
+                            .expect("accounted consumer is registered");
                         account.fair_bytes += additional;
                         Ok(())
                     }
-                    Err(_) if reservation.size() <= self.sort_floor_bytes => {
+                    Err(_)
+                        if policy == ConsumerPolicy::ProgressFloor
+                            && reservation.size() <= self.sort_floor_bytes =>
+                    {
                         let account = state
                             .accounts
                             .get_mut(&consumer_id)

@@ -61,7 +61,9 @@ type FallbackPlans = Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>;
 ///   configured [`HashJoinFallback`] independently.
 /// - In `CollectLeft` mode, all `P` probe partitions share one staged build
 ///   under the full `hash_mem`. When it fits, all `P` partitions probe the
-///   single shared hash table while preserving output partitioning; when it
+///   single shared hash table while preserving output partitioning, and the
+///   staged build publishes its keys for the probe side's scans
+///   ([`BuildKeys`](crate::datafusion::table_scan::BuildKeys)); when it
 ///   overflows, dynamic filters mark complete as `true`, multi-partition builds
 ///   spill once through `SpillManager`, and each probe partition runs its own
 ///   fallback join over an independent spill reader.
@@ -416,7 +418,7 @@ impl PartitionRun {
             StagedInput::Fits(build) => {
                 return runtime.execute_partitioned(
                     self.partition,
-                    build,
+                    build.into_stream(),
                     probe,
                     &self.context,
                     guard,

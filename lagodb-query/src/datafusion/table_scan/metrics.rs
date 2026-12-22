@@ -86,6 +86,7 @@ impl ScanExecMetrics {
         RowFilterCounters::new(
             self.row_filter_rows_evaluated.clone(),
             self.row_filter_rows_pruned.clone(),
+            self.set.clone(),
         )
     }
 

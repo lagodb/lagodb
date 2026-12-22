@@ -424,7 +424,7 @@ impl ExecutionPlan for ParallelTableScanExec {
                 Arc::clone(work_ids),
                 Arc::clone(source),
                 Arc::clone(host),
-                Arc::clone(context.memory_pool()),
+                context,
             ),
         ))
     }

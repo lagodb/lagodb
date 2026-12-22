@@ -61,12 +61,11 @@ impl JoinCandidate {
         // once. Lift these shapes into the outer tree the same way:
         // - `OFFSET 0`, which only fences PostgreSQL's pull-up, as no offset;
         // - a LATERAL subquery without LIMIT, as a join;
-        // - a correlated `LIMIT k`, as a row number over the correlation
-        //   keys, in the scope's ORDER BY, at most `k`;
         // - a correlation PostgreSQL derived into a nested grouped subquery
         //   (`g.key = $n`), as the join condition it came from.
-        // Keep the per-row path for a shape none of these covers; auto mode
-        // prices it per loop already.
+        // Keep the per-row path for a shape none of these covers, such as a
+        // correlated `LIMIT k` outside EXISTS, which DataFusion does not
+        // decorrelate either; auto mode prices it per loop already.
         //
         // A level's plan_params is empty before one of its subqueries is
         // planned, collects the references to that level from the subquery

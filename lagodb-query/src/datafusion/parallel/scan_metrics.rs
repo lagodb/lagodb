@@ -7,9 +7,10 @@
 //!   ANALYZE`), matching serial `ExternalTableScanStream`.
 //! - Operator dynamic-filter counters (`dynamic_filter_input_rows`,
 //!   `dynamic_filter_output_rows`, `row_filter_rows_evaluated`,
-//!   `row_filter_rows_pruned`) stay unlabelled DataFusion node metrics,
-//!   aggregated across tasks onto `DistributedLeafExec` in `Engine Plan`
-//!   (`EXPLAIN (ANALYZE, VERBOSE)`), matching serial `ScanExecMetrics`.
+//!   `row_filter_rows_pruned`, `build_key_bitmaps`) stay unlabelled DataFusion
+//!   node metrics, aggregated across tasks onto `DistributedLeafExec` in
+//!   `Engine Plan` (`EXPLAIN (ANALYZE, VERBOSE)`), matching serial
+//!   `ScanExecMetrics`.
 
 use arrow_array::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
@@ -87,6 +88,7 @@ impl ParallelScanMetrics {
         RowFilterCounters::new(
             self.row_filter_rows_evaluated.clone(),
             self.row_filter_rows_pruned.clone(),
+            self.set.clone(),
         )
     }
 

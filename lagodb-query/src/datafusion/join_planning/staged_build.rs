@@ -3,7 +3,8 @@
 use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, Mutex};
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_schema::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::utils::memory::{
     RecordBatchMemoryCounter, estimate_memory_size,
@@ -23,42 +24,46 @@ use futures::{Stream, StreamExt, stream};
 /// Build input read under a `hash_mem` budget.
 pub(super) enum StagedInput {
     /// Every batch fit; ready for an in-memory hash table.
-    Fits(SendableRecordBatchStream),
+    Fits(Box<StagedBuild>),
     /// The staged prefix followed by the unread remainder of the input.
     Overflows(SendableRecordBatchStream),
 }
 
 /// Build batches read so far, reserved as the hash table they would become.
 pub(super) struct StagedBuild {
+    schema: SchemaRef,
     /// Each batch with the bytes it holds in `reservation`.
     batches: Vec<(RecordBatch, usize)>,
     rows: usize,
+    /// Bytes the batches hold, a buffer they share counted once.
     batch_bytes: usize,
+    /// Bytes of the single batch they are concatenated into. It copies every
+    /// batch, so batches sharing buffers, as the references to one materialized
+    /// CTE do, take more than `batch_bytes`.
+    copy_bytes: usize,
     counter: RecordBatchMemoryCounter,
     reservation: MemoryReservation,
     limit_bytes: usize,
 }
 
 impl StagedBuild {
-    pub(super) fn new(reservation: MemoryReservation, limit_bytes: usize) -> Self {
-        Self {
-            batches: Vec::new(),
-            rows: 0,
-            batch_bytes: 0,
-            counter: RecordBatchMemoryCounter::new(),
-            reservation,
-            limit_bytes,
-        }
-    }
-
     /// Read `build` until it finishes within `limit_bytes` or overflows.
     pub(super) async fn stage(
         reservation: MemoryReservation,
         limit_bytes: usize,
         mut build: SendableRecordBatchStream,
     ) -> Result<StagedInput> {
-        let mut staged = Self::new(reservation, limit_bytes);
         let schema = build.schema();
+        let mut staged = Self {
+            schema: Arc::clone(&schema),
+            batches: Vec::new(),
+            rows: 0,
+            batch_bytes: 0,
+            copy_bytes: 0,
+            counter: RecordBatchMemoryCounter::new(),
+            reservation,
+            limit_bytes,
+        };
         while let Some(batch) = build.next().await.transpose()? {
             if !staged.push(batch)? {
                 let input = staged.replay().chain(build);
@@ -67,25 +72,58 @@ impl StagedBuild {
                 )));
             }
         }
-        Ok(StagedInput::Fits(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            staged.replay(),
-        ))))
+        Ok(StagedInput::Fits(Box::new(staged)))
+    }
+
+    /// The staged build as the input of the join that hashes it.
+    pub(super) fn into_stream(self) -> SendableRecordBatchStream {
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            self.replay(),
+        ))
+    }
+
+    /// The values of the build's column `index`, batch by batch.
+    pub(super) fn column(&self, index: usize) -> Vec<ArrayRef> {
+        self.batches
+            .iter()
+            .map(|(batch, _)| Arc::clone(batch.column(index)))
+            .collect()
+    }
+
+    /// Bytes of the index the join will hold over the build.
+    pub(super) fn index_bytes(&self) -> Result<usize> {
+        Self::hash_index_bytes(self.rows)
+    }
+
+    /// Bytes of the limit the build and its hash table leave.
+    pub(super) fn spare_bytes(&self) -> usize {
+        self.limit_bytes.saturating_sub(self.reservation.size())
     }
 
     /// Keep `batch`, returning whether a hash table can still hold the input.
     ///
     /// A batch that does not fit stays uncharged: the caller stops here and
     /// hands everything to a path that reserves for itself.
-    pub(super) fn push(&mut self, batch: RecordBatch) -> Result<bool> {
+    fn push(&mut self, batch: RecordBatch) -> Result<bool> {
         let batch_bytes = self.counter.count_batch(&batch);
         let total_rows = self.rows + batch.num_rows();
         let total_bytes = self.batch_bytes + batch_bytes;
-        let needed =
-            Self::table_bytes(total_bytes, total_rows, self.batches.len() + 1)?;
+        let mut copy_bytes = self.copy_bytes;
+        for column in batch.columns() {
+            copy_bytes += column.to_data().get_slice_memory_size()?;
+        }
+        // A single batch is hashed as it is.
+        let copied = if self.batches.is_empty() {
+            0
+        } else {
+            copy_bytes
+        };
+        let needed = Self::table_bytes(total_bytes, copied, total_rows)?;
         if Self::try_resize_within(&self.reservation, needed, self.limit_bytes)? {
             self.rows = total_rows;
             self.batch_bytes = total_bytes;
+            self.copy_bytes = copy_bytes;
             self.batches.push((batch, batch_bytes));
             return Ok(true);
         }
@@ -94,20 +132,24 @@ impl StagedBuild {
         Ok(false)
     }
 
-    /// Peak bytes of a hash table over `count` batches holding `bytes` and
-    /// `rows`: the batches, the single batch they are concatenated into when
-    /// there are several, and the index sized by the formula `HashJoinExec`
-    /// reserves with. The inputs' bytes bound the concatenated copy.
+    /// Bytes a hash join over `rows` build rows is admitted by: its input, the
+    /// single batch that is concatenated into, and the hash table.
+    ///
+    /// This is an estimate that decides whether to hash in memory, not the
+    /// join's peak. It leaves out what stays within a constant factor of it:
+    /// the chain of rows under one hash, an array over the key range in place
+    /// of the hash table, float keys copied to rewrite `-0.0`, and validity and
+    /// matched-row bitmaps. An admitted join that takes more overdraws its
+    /// budget in `SpillAdmissionPool` instead of failing.
     pub(super) fn table_bytes(
-        bytes: usize,
+        input_bytes: usize,
+        copy_bytes: usize,
         rows: usize,
-        count: usize,
     ) -> Result<usize> {
-        let copy = if count > 1 { bytes } else { 0 };
-        Ok(bytes + copy + Self::index_bytes(rows)?)
+        Ok(input_bytes + copy_bytes + Self::hash_index_bytes(rows)?)
     }
 
-    fn index_bytes(rows: usize) -> Result<usize> {
+    fn hash_index_bytes(rows: usize) -> Result<usize> {
         estimate_memory_size::<(u64, u64)>(rows, 0)
     }
 
@@ -139,9 +181,7 @@ impl StagedBuild {
     /// takes over, so a batch is never charged twice. The copy and index that
     /// `push` also counted stay reserved until the stream is dropped, which
     /// `HashJoinExec` does before it reserves them itself.
-    pub(super) fn replay(
-        self,
-    ) -> impl Stream<Item = Result<RecordBatch>> + Send + 'static {
+    fn replay(self) -> impl Stream<Item = Result<RecordBatch>> + Send + 'static {
         let Self {
             batches,
             reservation,

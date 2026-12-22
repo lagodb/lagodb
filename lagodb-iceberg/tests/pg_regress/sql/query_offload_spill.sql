@@ -6,17 +6,18 @@
 -- tables: external Sort and TopK admission, decorrelated subquery build
 -- sizing, serial and parallel adaptive hash joins (hybrid hash bucket groups,
 -- bucket resplitting, hot-key sort-merge fallback, CollectLeft broadcast
--- overflow, and batched-hash toggle), materialized CTE spilling, grouped and
--- ungrouped aggregates, lagodb.query_offload_spill, and temp_file_limit
--- enforcement with session recovery.
+-- overflow, and batched-hash toggle), admission and overdraft of hash join
+-- builds close to hash_mem, materialized CTE spilling, grouped and
+-- ungrouped aggregates, cross joins, lagodb.query_offload_spill, and
+-- temp_file_limit enforcement with session recovery.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_spill.sql covers work_mem/hash_mem spilling, overdrafts,
 --     and temp_file_limit behavior on managed Iceberg tables in both serial
 --     and parallel execution.
---   * query_offload_joins.sql, query_offload_aggregates.sql, and
---     query_offload_ctes.sql cover in-memory join, aggregate, and CTE
---     semantics.
+--   * query_offload_joins.sql, query_offload_aggregates.sql,
+--     query_offload_ctes.sql, and query_offload_setops.sql cover in-memory
+--     join, aggregate, CTE, and set-operation semantics.
 --   * query_offload_parallel.sql covers parallel admission, worker codec
 --     reconstruction, and scan-filter negotiation without memory pressure.
 --   * query_offload_foreign_tables.sql covers query offload on foreign
@@ -342,6 +343,7 @@ SELECT 'missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) 
 ORDER BY 1, 2;
 SELECT count(*) AS joined_rows FROM spill_result;
 DROP TABLE spill_result;
+
 RESET hash_mem_multiplier;
 SET work_mem = '64kB';
 
@@ -384,6 +386,161 @@ SELECT count(*), sum(d.key)
 FROM dim AS d
 WHERE d.key NOT IN (SELECT f.key FROM fact AS f);
 RESET lagodb.query_offload_batched_hash_join;
+
+-- ============================================================================
+-- Hash join builds close to hash_mem: admission, optional key bitmap, overdraft
+-- and an operator that shares the plan's memory.
+-- ============================================================================
+
+-- Keys with gaps, so that joins hash them, and one NULL key on each side. A
+-- build is admitted by the size of its inputs, their concatenated copy and
+-- 17 bytes for each of its 131072 buckets.
+CREATE TABLE sparse_dim (key integer, key_f8 float8) USING iceberg;
+CREATE TABLE sparse_fact (id integer, key integer, key_f8 float8) USING iceberg;
+INSERT INTO sparse_dim
+SELECT g * 64, CASE WHEN g = 0 THEN '-0'::float8 ELSE g * 64 END
+FROM generate_series(0, 81919) AS g
+UNION ALL
+SELECT NULL, NULL;
+INSERT INTO sparse_fact
+SELECT g, g * 32, g * 32 FROM generate_series(0, 199999) AS g
+UNION ALL
+SELECT 200000, NULL, NULL;
+ANALYZE sparse_dim;
+ANALYZE sparse_fact;
+
+-- The build takes about 2816kB of 3520kB and joins in memory. A bit per key of
+-- the range its keys span takes 640kB, more than is left beside the keys, so
+-- the scan makes no bitmap of them and keeps the filter's own test.
+SET hash_mem_multiplier = 55;
+SELECT jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec")."Metric: fallback_partitions"')
+           AS fallback_partitions,
+       jsonb_path_query_first(plan, '$.**."Metric: build_key_bitmaps"')
+           AS build_key_bitmaps
+FROM pg_temp.explain_json($$
+SELECT count(*), sum(f.id)
+FROM sparse_fact AS f
+JOIN sparse_dim AS d ON d.key = f.key
+$$) AS document(plan);
+
+SELECT count(*), sum(f.id)
+FROM sparse_fact AS f
+JOIN sparse_dim AS d ON d.key = f.key;
+
+-- The float keys of the same rows are admitted at about 3456kB. The join then
+-- also chains the rows under one hash and copies the keys to rewrite the -0
+-- among them; it overdrafts hash_mem for that memory instead of failing.
+SELECT jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec")."Metric: fallback_partitions"')
+           AS fallback_partitions
+FROM pg_temp.explain_json($$
+SELECT count(*), sum(f.id)
+FROM sparse_fact AS f
+JOIN sparse_dim AS d ON d.key_f8 = f.key_f8
+$$) AS document(plan);
+
+SELECT count(*), sum(f.id)
+FROM sparse_fact AS f
+JOIN sparse_dim AS d ON d.key_f8 = f.key_f8;
+
+-- The rows of both joins by formula.
+SELECT count(*), sum(g)
+FROM generate_series(0, 163839, 2) AS g;
+
+-- INTERSECT joins with equal NULL keys. The NULL of both inputs still matches
+-- once the join falls back.
+SET hash_mem_multiplier = 40;
+SELECT jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec")."Metric: fallback_partitions"')
+           AS fallback_partitions
+FROM pg_temp.explain_json($$
+SELECT count(*) AS rows, count(key) AS keys, sum(key)
+FROM (SELECT key FROM sparse_fact INTERSECT SELECT key FROM sparse_dim) AS common
+$$) AS document(plan);
+
+SELECT count(*) AS rows, count(key) AS keys, sum(key)
+FROM (SELECT key FROM sparse_fact INTERSECT SELECT key FROM sparse_dim) AS common;
+SELECT count(*) + 1 AS rows, count(*) AS keys, sum(g)
+FROM generate_series(0, 5242816, 64) AS g;
+
+-- The build keys kept for a bitmap take 448kB here while the probe side buffers
+-- a CTE of 320kB. They are accounted apart from the memory operators share, so
+-- the CTE stays in memory beside a build that nearly fills hash_mem.
+CREATE TABLE dense_dim (key integer) USING iceberg;
+INSERT INTO dense_dim SELECT g * 6 FROM generate_series(0, 114687) AS g;
+ANALYZE dense_dim;
+SET hash_mem_multiplier = 57;
+SELECT jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec")."Metric: fallback_partitions"')
+           AS fallback_partitions,
+       jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "SerialCteExec")."Metric: spill_count"')
+           AS cte_spill_count
+FROM pg_temp.explain_json($$
+WITH probe AS MATERIALIZED (
+    SELECT id, key FROM sparse_fact WHERE id < 40960
+)
+SELECT count(*), sum(p.id)
+FROM (SELECT id, key FROM probe
+      UNION ALL
+      SELECT id, key FROM probe
+      UNION ALL
+      SELECT id, key FROM sparse_fact) AS p
+JOIN dense_dim AS d ON d.key = p.key
+$$) AS document(plan);
+
+WITH probe AS MATERIALIZED (
+    SELECT id, key FROM sparse_fact WHERE id < 40960
+)
+SELECT count(*), sum(p.id)
+FROM (SELECT id, key FROM probe
+      UNION ALL
+      SELECT id, key FROM probe
+      UNION ALL
+      SELECT id, key FROM sparse_fact) AS p
+JOIN dense_dim AS d ON d.key = p.key;
+SELECT 3 * count(*) AS count, 3 * sum(g) AS sum
+FROM generate_series(0, 21501, 3) AS g;
+DROP TABLE dense_dim;
+
+-- Three references to a materialized CTE read the same 128kB of buffers, and
+-- the join concatenates them into three copies. With all three counted the
+-- build takes about 2688kB of 2560kB; counted once, about 2432kB.
+SET work_mem = '256kB';
+SET hash_mem_multiplier = 10;
+SELECT jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec")."Metric: fallback_partitions"')
+           AS fallback_partitions
+FROM pg_temp.explain_json($$
+WITH shared AS MATERIALIZED (
+    SELECT key FROM sparse_dim WHERE key < 2097152
+)
+SELECT count(*), sum(f.id)
+FROM sparse_fact AS f
+JOIN (SELECT key FROM shared
+      UNION ALL
+      SELECT key FROM shared
+      UNION ALL
+      SELECT key FROM shared) AS d ON d.key = f.key
+$$) AS document(plan);
+
+WITH shared AS MATERIALIZED (
+    SELECT key FROM sparse_dim WHERE key < 2097152
+)
+SELECT count(*), sum(f.id)
+FROM sparse_fact AS f
+JOIN (SELECT key FROM shared
+      UNION ALL
+      SELECT key FROM shared
+      UNION ALL
+      SELECT key FROM shared) AS d ON d.key = f.key;
+SELECT 3 * count(*) AS count, 3 * sum(g) AS sum
+FROM generate_series(0, 65535, 2) AS g;
+RESET hash_mem_multiplier;
+SET work_mem = '64kB';
+DROP TABLE sparse_dim;
+DROP TABLE sparse_fact;
 
 -- ============================================================================
 -- Parallel join spilling and distributed join strategies.
@@ -571,6 +728,39 @@ ORDER BY 1, 2;
 SELECT count(*) AS matched_rows FROM spill_result;
 DROP TABLE spill_result;
 
+-- The replay reserves room for one row of 42496 bytes for each of the four
+-- references. That is more than the plan's memory, and a row cannot be cut, so
+-- the replay exceeds work_mem.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "SerialCteExec"
+                   && @."Metric: spill_count" > 0)')
+           AS cte_spilled
+FROM pg_temp.explain_json($$
+WITH wide AS MATERIALIZED (
+    SELECT payload FROM resplit WHERE key <= 8
+)
+SELECT count(*), sum(length(payload))
+FROM (SELECT payload FROM wide
+      UNION ALL
+      SELECT payload FROM wide
+      UNION ALL
+      SELECT payload FROM wide
+      UNION ALL
+      SELECT payload FROM wide) AS replayed
+$$) AS document(plan);
+
+WITH wide AS MATERIALIZED (
+    SELECT payload FROM resplit WHERE key <= 8
+)
+SELECT count(*), sum(length(payload))
+FROM (SELECT payload FROM wide
+      UNION ALL
+      SELECT payload FROM wide
+      UNION ALL
+      SELECT payload FROM wide
+      UNION ALL
+      SELECT payload FROM wide) AS replayed;
+
 -- A grouped aggregate builds its 39600 groups once and emits them as five
 -- batch-sized slices of the same buffers, about 0.9 to 1.6MB. Serial
 -- execution sizes the pool by node: hash_mem for the aggregate and work_mem
@@ -614,7 +804,8 @@ FROM (SELECT n, total FROM totals
 SET work_mem = '64kB';
 
 -- ============================================================================
--- Aggregate spilling, overdraft, spill toggle, temp_file_limit and recovery.
+-- Aggregate spilling, aggregate and cross join overdraft, spill toggle,
+-- temp_file_limit and recovery.
 -- ============================================================================
 
 -- Groups that collect strings spill their lists and merge them again.
@@ -661,6 +852,23 @@ FROM (
     SELECT string_agg(payload, ',' ORDER BY id) AS joined
     FROM fact
 ) AS ungrouped;
+
+-- A cross join buffers one whole input and has no spill path either. The eight
+-- rows of either side hold 332kB; every pair concatenates to 84992 characters.
+SELECT jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "CrossJoinExec")."Metric: build_input_rows"')
+           AS build_input_rows
+FROM pg_temp.explain_json($$
+SELECT count(*), sum(length(a.payload || b.payload))
+FROM resplit AS a
+CROSS JOIN resplit AS b
+WHERE a.key <= 8 AND b.key > 248
+$$) AS document(plan);
+
+SELECT count(*), sum(length(a.payload || b.payload))
+FROM resplit AS a
+CROSS JOIN resplit AS b
+WHERE a.key <= 8 AND b.key > 248;
 
 -- Each spill run of this aggregate holds fewer groups than one batch of rows,
 -- so its batches are bounded by bytes, and reading them back stays within

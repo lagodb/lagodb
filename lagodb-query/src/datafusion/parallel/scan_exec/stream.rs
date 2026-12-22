@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::TaskContext;
 use datafusion::physical_plan::RecordBatchStream;
 use futures::Stream;
 use lagodb_core::runtime_api::SourceWorkId;
@@ -35,7 +35,7 @@ pub(super) struct ParallelTableScanStream {
     pending_filters: Option<RuntimeFilterSet>,
     source: Arc<WorkerTableScanSource>,
     host: Arc<dyn ParallelWorkerHost>,
-    memory_pool: Arc<dyn MemoryPool>,
+    context: Arc<TaskContext>,
     finished: bool,
     metrics: Option<ParallelScanMetrics>,
 }
@@ -46,7 +46,7 @@ impl ParallelTableScanStream {
         work_ids: Arc<[SourceWorkId]>,
         source: Arc<WorkerTableScanSource>,
         host: Arc<dyn ParallelWorkerHost>,
-        memory_pool: Arc<dyn MemoryPool>,
+        context: Arc<TaskContext>,
     ) -> Self {
         Self {
             schema: Arc::clone(&plan.schema),
@@ -57,7 +57,7 @@ impl ParallelTableScanStream {
             pending_filters: Some(plan.runtime_filters.clone()),
             source,
             host,
-            memory_pool,
+            context,
             finished: false,
             metrics: plan.scan_metrics.clone(),
         }
@@ -78,7 +78,7 @@ impl ParallelTableScanStream {
             .pending_filters
             .take()
             .expect("a lazy parallel table scan opens exactly once")
-            .activate_worker(&self.schema, &self.memory_pool, counters)?
+            .activate_worker(&self.schema, &self.context, counters)?
         {
             WorkerFilterActivation::Empty => {
                 self.finished = true;

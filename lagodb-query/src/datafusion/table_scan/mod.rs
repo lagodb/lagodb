@@ -1,6 +1,8 @@
 //! Provider-neutral DataFusion table scan backed by Arrow C Stream.
 
 mod batch_predicate;
+mod build_keys;
+mod key_bitmap;
 mod key_filter;
 mod metrics;
 mod predicate;
@@ -36,6 +38,7 @@ use lagodb_core::query_contract::ScanId;
 use pgrx::pg_sys;
 
 pub(in crate::datafusion) use self::batch_predicate::RowFilterCounters;
+pub(in crate::datafusion) use self::build_keys::{BuildKeys, PublishedBuildKeys};
 use self::metrics::ScanExecMetrics;
 pub(in crate::datafusion) use self::runtime_filters::{
     ActiveWorkerRuntimeFilters, BatchFilterRefresh, RuntimeFilterEntry,
@@ -386,10 +389,7 @@ impl ExecutionPlan for ExternalTableScanExec {
                 "ExternalTableScanExec partition {partition} is outside its single partition"
             )));
         }
-        Ok(Box::pin(ExternalTableScanStream::new(
-            self,
-            Arc::clone(context.memory_pool()),
-        )))
+        Ok(Box::pin(ExternalTableScanStream::new(self, context)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
