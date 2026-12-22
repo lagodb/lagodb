@@ -443,6 +443,36 @@ ORDER BY level, warehouse, item_id;
            |         |       73 |     3 |          1
 (8 rows)
 
+-- Over no rows, only the grand total's empty grouping set returns a row.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, count(*) AS n, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level
+FROM inventory
+WHERE quantity > 1000
+GROUP BY ROLLUP (warehouse, item_id);
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Grouping Sets: (), (warehouse), (warehouse, item_id)
+         Aggregates: COUNT(*), SUM(quantity)
+         ->  Table Scan on inventory
+               Access Method: iceberg
+               Filter: (quantity > 1000)
+               Pushed Filter: (quantity > 1000)
+(9 rows)
+
+SELECT warehouse, item_id, count(*) AS n, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level
+FROM inventory
+WHERE quantity > 1000
+GROUP BY ROLLUP (warehouse, item_id);
+ warehouse | item_id | n | quantity | level 
+-----------+---------+---+----------+-------
+           |         | 0 |          |     3
+(1 row)
+
 -- A ROLLUP in a subquery in FROM, read with a value computed over GROUPING.
 EXPLAIN (COSTS OFF)
 SELECT *
@@ -932,6 +962,22 @@ ORDER BY store_id NULLS LAST;
         2 | -1.6777216e+07
           |           0.75
 (3 rows)
+
+-- In serial execution the engine computes each of the two stages in one
+-- aggregate over its input, without a partial and a final step of its own.
+SELECT substring(ln FROM 'AggregateExec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, sum(units) AS units
+FROM real_sale
+GROUP BY ROLLUP (store_id)
+ORDER BY store_id NULLS LAST
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'AggregateExec: mode=';
+           stage            
+----------------------------
+ AggregateExec: mode=Single
+ AggregateExec: mode=Single
+(2 rows)
 
 DROP TABLE real_sale;
 -- ============================================================================

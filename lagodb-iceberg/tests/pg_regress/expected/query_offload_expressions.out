@@ -875,6 +875,40 @@ FROM expression_numeric;
 SELECT sum(wide * wide * wide) AS cubed
 FROM expression_numeric;
 ERROR:  value overflows numeric format
+-- Operands of two scales compute in the larger one, whichever side holds it
+-- and whether it is a column or a constant. Rows with a NULL operand stay
+-- NULL and never raise.
+EXPLAIN (COSTS OFF)
+SELECT sum(price - wide) AS below, sum(wide - price) AS above,
+       sum(wide + price) AS total, sum(0.005 - price) AS constant_left,
+       sum(price * discount - 1) AS constant_right,
+       sum(wide * discount) AS wide_product
+FROM expression_numeric;
+                                                                                                    QUERY PLAN                                                                                                    
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: SUM((price - wide)), SUM((wide - price)), SUM((wide + price)), SUM((runtime value::decimal(3, 3) - price)), SUM(((price * discount) - runtime value::decimal(1, 0))), SUM((wide * discount))
+         ->  Table Scan on expression_numeric
+               Access Method: iceberg
+(6 rows)
+
+SELECT sum(price - wide) AS below, sum(wide - price) AS above,
+       sum(wide + price) AS total, sum(0.005 - price) AS constant_left,
+       sum(price * discount - 1) AS constant_right,
+       sum(wide * discount) AS wide_product
+FROM expression_numeric;
+          below          |         above          |          total          | constant_left | constant_right |     wide_product      
+-------------------------+------------------------+-------------------------+---------------+----------------+-----------------------
+ -9999999999999998765.44 | 9999999999999998765.44 | 10000000000000001234.56 |     -1324.535 |        68.7270 | 500000000000000000.00
+(1 row)
+
+-- Bringing 10^38 to one fractional digit leaves 128-bit integers, which
+-- raises as the product above does.
+SELECT sum(wide * wide - 0.5) AS shifted
+FROM expression_numeric;
+ERROR:  value overflows numeric format
 -- Division keeps DataFusion's type, the dividend's scale plus 4, and
 -- truncates toward zero where PostgreSQL rounds to at least 16 significant
 -- digits; comparisons read the truncated quotient. Division by zero raises.

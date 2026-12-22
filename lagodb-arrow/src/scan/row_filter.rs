@@ -43,8 +43,8 @@ impl ScanRowFilter {
     /// # Safety
     ///
     /// Each entry's `input_schema` must point to an initialized
-    /// `FFI_ArrowSchema` for this call, and its `context` must remain live and
-    /// immutable until the returned stream's Arrow `release` callback
+    /// `FFI_ArrowSchema` for this call, and its `context` must remain live at a
+    /// stable address until the returned stream's Arrow `release` callback
     /// completes.
     pub(super) unsafe fn import_all(
         raw_filters: &[TableScanRowFilter<'_>],
@@ -97,10 +97,12 @@ impl ScanRowFilter {
     /// # Safety
     ///
     /// The caller must guarantee:
-    /// - this call executes on the owning PostgreSQL backend thread;
+    /// - this call executes on the owning PostgreSQL backend thread, and no
+    ///   other call of this filter is in progress: the engine may update the
+    ///   state behind `context` during a call;
     /// - the `TableScanStream` that imported this filter via `open_stream` has
     ///   not yet been dropped or released, so the engine's callback `context`
-    ///   is still live and immutable.
+    ///   is still live.
     pub unsafe fn evaluate(
         &self,
         batch: &RecordBatch,

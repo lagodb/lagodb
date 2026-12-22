@@ -195,8 +195,8 @@ pub struct TableScanStreamRequest<'a> {
     /// Optional stream-lifetime vectorized row filters (e.g. dynamic join
     /// membership lookups). The descriptor array, `columns`, and `input_schema`
     /// are borrowed for this synchronous `open_stream` call; each entry's
-    /// `context` stays valid and immutable until the Arrow stream release
-    /// callback returns.
+    /// `context` stays valid at a stable address until the Arrow stream release
+    /// callback returns, and only its `evaluate` callback accesses it.
     pub row_filters: AbiSlice<'a, TableScanRowFilter<'a>>,
 }
 

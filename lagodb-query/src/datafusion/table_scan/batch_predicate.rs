@@ -29,6 +29,7 @@ use lagodb_core::runtime_api::{
 };
 use pgrx::prelude::PgSqlErrorCode;
 
+use super::key_filter::KeyRangeFilter;
 use crate::datafusion::error::QueryExecutionError;
 
 /// Lock-free metric handles updated once per evaluated batch inside a
@@ -65,6 +66,9 @@ impl RowFilterCounters {
 
 struct BatchPredicateState {
     expr: Arc<dyn PhysicalExpr>,
+    /// Set when a bit per key replaces the test of `expr`
+    /// ([`KeyRangeFilter`]).
+    key_filter: Option<KeyRangeFilter>,
     input_schema: SchemaRef,
     counters: Option<RowFilterCounters>,
 }
@@ -87,11 +91,14 @@ impl BatchPredicateState {
         let struct_array = StructArray::from(data);
         let batch = RecordBatch::from(&struct_array);
         let num_rows = batch.num_rows();
-        let evaluated = self
-            .expr
-            .evaluate(&batch)
-            .and_then(|value| value.into_array(num_rows))
-            .map_err(|err| QueryExecutionError::DataFusion(err).into_report())?;
+        let evaluated = match &self.key_filter {
+            Some(filter) => filter.evaluate(&self.expr, &self.input_schema, &batch),
+            None => self
+                .expr
+                .evaluate(&batch)
+                .and_then(|value| value.into_array(num_rows)),
+        }
+        .map_err(|err| QueryExecutionError::DataFusion(err).into_report())?;
         let Some(mask) = evaluated.as_boolean_opt() else {
             return Err(PgReportError::from_message(
                 PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
@@ -111,8 +118,9 @@ impl BatchPredicateState {
 /// Stable-address owner of one cross-DSO [`TableScanRowFilter`].
 ///
 /// The owning stream drops its provider reader before dropping this slot,
-/// guaranteeing `state`, `columns`, and `ffi_schema` stay valid and immutable
-/// until the Arrow stream's `release` callback completes.
+/// guaranteeing `state`, `columns`, and `ffi_schema` stay valid at a stable
+/// address until the Arrow stream's `release` callback completes. `columns` and
+/// `ffi_schema` never change; `state` updates its key bits inside a callback.
 pub(in crate::datafusion) struct BatchPredicateSlot {
     state: Box<BatchPredicateState>,
     columns: Box<[usize]>,
@@ -120,16 +128,19 @@ pub(in crate::datafusion) struct BatchPredicateSlot {
     flags: u32,
 }
 
-// SAFETY: `state`, `columns`, and `ffi_schema` are immutable heap allocations
-// accessed only during serialized backend-thread Arrow stream polling.
+// SAFETY: `state`, `columns`, and `ffi_schema` are heap allocations accessed
+// only during serialized backend-thread Arrow stream polling, which also
+// serializes the key bits `state` builds in place.
 unsafe impl Send for BatchPredicateSlot {}
 
 impl BatchPredicateSlot {
     /// Compile `expr` against the scan's projected `output_schema`. Returns
-    /// `Ok(None)` when `expr` references no columns.
+    /// `Ok(None)` when `expr` references no columns. `key_filter` replaces the
+    /// test of `expr` over the range of its column.
     pub(in crate::datafusion) fn try_new(
         expr: &Arc<dyn PhysicalExpr>,
         output_schema: &Schema,
+        key_filter: Option<KeyRangeFilter>,
         keep_post_filter: bool,
         counters: Option<RowFilterCounters>,
     ) -> Result<Option<Self>> {
@@ -175,6 +186,7 @@ impl BatchPredicateSlot {
         Ok(Some(Self {
             state: Box::new(BatchPredicateState {
                 expr: remapped,
+                key_filter,
                 input_schema,
                 counters,
             }),

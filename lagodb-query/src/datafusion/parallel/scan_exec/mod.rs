@@ -420,13 +420,11 @@ impl ExecutionPlan for ParallelTableScanExec {
         })?;
         Ok(ParallelSourceContext::of(&context)?.schedule(
             ParallelTableScanStream::new(
-                Arc::clone(&self.schema),
+                self,
                 Arc::clone(work_ids),
-                self.maximum_batch_rows,
                 Arc::clone(source),
                 Arc::clone(host),
-                self.runtime_filters.clone(),
-                self.scan_metrics.clone(),
+                Arc::clone(context.memory_pool()),
             ),
         ))
     }

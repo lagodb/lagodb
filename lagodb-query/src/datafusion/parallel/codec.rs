@@ -25,6 +25,7 @@ use super::scalar::ScalarSlotUdf;
 use super::scan_exec::ParallelTableScanExec;
 use crate::HashJoinFallback;
 use crate::datafusion::ascii_case::PgAsciiCaseUdf;
+use crate::datafusion::decimal_arithmetic::PgDecimalArithmeticUdf;
 use crate::datafusion::decimal_bound::PgDecimalBoundUdf;
 use crate::datafusion::integer_abs::PgIntegerAbsUdf;
 use crate::datafusion::join_planning::{
@@ -422,7 +423,9 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
         if name == ScalarSlotUdf::NAME {
             return ScalarSlotUdf::decode(buf);
         }
-        if let Some(udf) = PgDecimalBoundUdf::from_codec_payload(name, buf) {
+        if let Some(udf) = PgDecimalBoundUdf::from_codec_payload(name, buf)
+            .or_else(|| PgDecimalArithmeticUdf::from_codec_payload(name, buf))
+        {
             return Ok(Arc::new(udf));
         }
         if buf.is_empty()
@@ -465,6 +468,10 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
             return slot.encode(buf);
         }
         if let Some(payload) = PgDecimalBoundUdf::codec_payload(node) {
+            buf.extend_from_slice(&payload);
+            return Ok(());
+        }
+        if let Some(payload) = PgDecimalArithmeticUdf::codec_payload(node) {
             buf.extend_from_slice(&payload);
             return Ok(());
         }

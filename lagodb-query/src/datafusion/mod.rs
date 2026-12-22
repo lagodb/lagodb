@@ -8,6 +8,7 @@ mod admission;
 mod ascii_case;
 mod average_combine;
 mod compiler;
+mod decimal_arithmetic;
 mod decimal_average;
 mod decimal_bound;
 mod decimal_sum;

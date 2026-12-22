@@ -109,9 +109,9 @@ finalization so its final byte count still reaches the progress counters.
 Shutdown takes the `QueryDesc` out of COPY state before invoking executor
 callbacks, following PostgreSQL's `PortalCleanup` in `commands/portalcmds.c`. A failed
 execution or shutdown does not run those callbacks again: COPY releases its
-snapshot and output workspace, while transaction abort releases remaining
-executor resources. The original error propagates to the utility boundary;
-the typed destination is aborted without committing its object.
+output workspace, while transaction abort releases the remaining executor
+resources and active snapshots. The original error propagates to the utility
+boundary; the typed destination is aborted without committing its object.
 Typed row views reuse `TupleSlotRow`: slot deformation happens once per row,
 and selected attributes are read through descriptor-bound array indexes.
 

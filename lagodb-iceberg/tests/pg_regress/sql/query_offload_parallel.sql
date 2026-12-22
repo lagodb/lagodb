@@ -196,13 +196,14 @@ FROM (
 ) AS g
 GROUP BY key ORDER BY key;
 
--- Integer and date arithmetic run as LagoDB UDFs, which every worker decodes
--- in the filter and in the partial aggregates.
+-- Integer, date and NUMERIC arithmetic run as LagoDB UDFs, which every worker
+-- decodes in the filter and in the partial aggregates.
 SELECT btrim(ln) AS plan_line
 FROM pg_temp.explain_text($$
 SELECT key,
        sum(value * 2 - id % 3) AS adjusted,
-       sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days
+       sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days,
+       sum(amount * 0.5 - 0.125 + amount) AS weighted
 FROM many_files
 WHERE id * 2 >= 2 AND DATE '2000-01-01' + id > DATE '2000-01-05'
 GROUP BY key ORDER BY key
@@ -211,7 +212,8 @@ WHERE ln ~ 'Execution Mode:|Launched Workers:';
 
 SELECT key,
        sum(value * 2 - id % 3) AS adjusted,
-       sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days
+       sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days,
+       sum(amount * 0.5 - 0.125 + amount) AS weighted
 FROM many_files
 WHERE id * 2 >= 2 AND DATE '2000-01-01' + id > DATE '2000-01-05'
 GROUP BY key ORDER BY key;
@@ -389,6 +391,113 @@ GROUP BY l.key
 ORDER BY l.key;
 
 DROP TABLE two_keys;
+
+-- Once a scan has tested as many rows as the build side's keys span, the
+-- membership row filter tests one bit per key of that span. The facts repeat
+-- 3000 keys, -1500 to 1499, and NULL; the build side holds every fourth key
+-- from -1000 to 996, and NULL. key_i8 doubles the key: DataFusion joins
+-- key_i4, which fills a quarter of its range, by an array indexed by key, and
+-- key_i8, which fills an eighth, by a hash table.
+CREATE TABLE range_facts (
+    id integer,
+    key_i4 integer,
+    key_i8 bigint
+) USING iceberg;
+CREATE TABLE range_dim (
+    key_i4 integer,
+    key_i8 bigint
+) USING iceberg;
+INSERT INTO range_facts
+SELECT g, k, 2 * k
+FROM generate_series(0, 29999) AS g,
+     LATERAL (SELECT CASE WHEN g % 7 <> 0 THEN g % 3000 - 1500 END) AS key(k);
+INSERT INTO range_dim
+SELECT k, 2 * k
+FROM generate_series(-1000, 996, 4) AS k
+UNION ALL
+SELECT NULL, NULL;
+ANALYZE range_facts;
+ANALYZE range_dim;
+
+SET max_parallel_workers_per_gather = 0;
+SET lagodb.query_batch_rows = 256;
+
+-- How many rows the filter reads depends on where the Parquet reader places
+-- it, so only that it prunes is shown.
+SELECT 'key_i4' AS key_type,
+       max(substring(ln FROM 'array_map_created_count: (\d+)')) AS array_maps,
+       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(f.id)
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i4 = f.key_i4
+$$, analyze_plan => true, verbose_plan => true) AS ln
+UNION ALL
+SELECT 'key_i8' AS key_type,
+       max(substring(ln FROM 'array_map_created_count: (\d+)')) AS array_maps,
+       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(f.id)
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i8 = f.key_i8
+$$, analyze_plan => true, verbose_plan => true) AS ln
+ORDER BY 1;
+SELECT 'key_i4' AS key_type, count(*) AS row_count, sum(f.id) AS id_sum
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i4 = f.key_i4
+UNION ALL
+SELECT 'key_i8' AS key_type, count(*) AS row_count, sum(f.id) AS id_sum
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i8 = f.key_i8
+ORDER BY 1;
+
+-- A split target below the size of the facts' one file gives the parallel run
+-- several scan tasks. A worker's scan filters the rows by its own build side.
+ALTER TABLE range_facts SET (
+    "read.split.target-size" = 16384,
+    "read.split.open-file-cost" = 0
+);
+SET max_parallel_workers_per_gather = 2;
+SELECT max(substring(ln FROM 'Execution Mode: (\w+)')) AS execution_mode,
+       max(substring(ln FROM 'Launched Workers: (\d+)')) AS launched_workers,
+       bool_or(ln ~ 'row_filter_rows_pruned: [1-9]') AS row_filter_pruned
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(f.id)
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i8 = f.key_i8
+$$, analyze_plan => true, verbose_plan => true) AS ln;
+SELECT 'key_i4' AS key_type, count(*) AS row_count, sum(f.id) AS id_sum
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i4 = f.key_i4
+UNION ALL
+SELECT 'key_i8' AS key_type, count(*) AS row_count, sum(f.id) AS id_sum
+FROM range_facts AS f JOIN range_dim AS d ON d.key_i8 = f.key_i8
+ORDER BY 1;
+
+-- The same rows by formula.
+SELECT count(*) AS row_count, sum(g) AS id_sum
+FROM generate_series(0, 29999) AS g
+WHERE g % 7 <> 0
+  AND g % 3000 - 1500 BETWEEN -1000 AND 996
+  AND g % 4 = 0;
+
+-- A join key computed from the column is evaluated only for keys rows hold:
+-- the build side spans 0, which no fact row selected here has.
+CREATE TABLE divisor_facts (id integer, key integer) USING iceberg;
+CREATE TABLE divisor_dim (key integer, quotient integer) USING iceberg;
+INSERT INTO divisor_facts
+SELECT g, CASE WHEN g % 200 = 100 THEN 1 ELSE g % 200 - 100 END
+FROM generate_series(1, 20000) AS g;
+INSERT INTO divisor_dim
+SELECT k, 1000 / k FROM generate_series(-90, 90, 4) AS k;
+ANALYZE divisor_facts;
+ANALYZE divisor_dim;
+
+SET max_parallel_workers_per_gather = 0;
+SELECT count(*) AS row_count, sum(f.id) AS id_sum
+FROM divisor_facts AS f
+JOIN divisor_dim AS d ON d.key = f.key AND d.quotient = 1000 / f.key;
+SET max_parallel_workers_per_gather = 2;
+SET lagodb.query_batch_rows = 2;
+
+DROP TABLE divisor_facts;
+DROP TABLE divisor_dim;
+DROP TABLE range_facts;
+DROP TABLE range_dim;
 
 -- Single-file multi-row table with a partial static filter and non-filter
 -- numeric payloads exercises compact Decimal32/Decimal64 decoding and

@@ -11,6 +11,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, DynamicFilterPhysicalExpr, Literal,
@@ -29,6 +30,7 @@ use lagodb_core::runtime_api::{
 };
 
 use super::batch_predicate::{BatchPredicateSlot, RowFilterCounters};
+use super::key_filter::{KeyRange, KeyRangeFilter};
 use super::predicate::PhysicalPredicateAdapter;
 use crate::datafusion::scan_callbacks::{
     BoundTableScanHandle, NegotiatedTableScanPredicate,
@@ -183,6 +185,7 @@ impl RuntimeFilterSet {
     pub(in crate::datafusion) fn activate_worker(
         &self,
         output_schema: &SchemaRef,
+        memory_pool: &Arc<dyn MemoryPool>,
         counters: Option<RowFilterCounters>,
     ) -> Result<WorkerFilterActivation> {
         let ClassifiedFilters { fixed, evolving } = self.classify()?;
@@ -208,6 +211,7 @@ impl RuntimeFilterSet {
             entries,
             PruningAbsorption::AdvisoryWorkerPruning,
             output_schema.as_ref(),
+            memory_pool,
             &counters,
         )?;
 
@@ -237,6 +241,7 @@ impl RuntimeFilterSet {
         source_position_by_output: &[usize],
         output_schema: SchemaRef,
         bound: &BoundTableScanHandle,
+        memory_pool: &Arc<dyn MemoryPool>,
         counters: Option<RowFilterCounters>,
     ) -> Result<ActiveRuntimeFilters> {
         let ClassifiedFilters { fixed, evolving } = self.classify()?;
@@ -246,6 +251,7 @@ impl RuntimeFilterSet {
             source_position_by_output,
             output_schema,
             bound,
+            memory_pool,
             counters,
         )
     }
@@ -420,31 +426,39 @@ fn compile_residual_slots(
     entries: Vec<PlannedFixedEntry>,
     absorption: PruningAbsorption,
     output_schema: &Schema,
+    memory_pool: &Arc<dyn MemoryPool>,
     counters: &Option<RowFilterCounters>,
 ) -> Result<CompiledResiduals> {
     let absorbs_bounds = absorption.absorbs_represented_bounds();
     let mut row_filter_slots = Vec::new();
     let mut unpushed_fixed = Vec::new();
     for entry in entries {
-        for conjunct in entry.conjuncts {
+        for conjunct in &entry.conjuncts {
             // Column-literal bounds stay cheap engine-side comparisons; only
             // other conjuncts the provider cannot express cross the provider
             // row-filter callback.
             match conjunct.route {
                 ConjunctRoute::ProviderBound => {
                     if !absorbs_bounds {
-                        unpushed_fixed.push(conjunct.expr);
+                        unpushed_fixed.push(Arc::clone(&conjunct.expr));
                     }
                 }
-                ConjunctRoute::EngineBound => unpushed_fixed.push(conjunct.expr),
+                ConjunctRoute::EngineBound => {
+                    unpushed_fixed.push(Arc::clone(&conjunct.expr));
+                }
                 ConjunctRoute::RowFilter => match BatchPredicateSlot::try_new(
                     &conjunct.expr,
                     output_schema,
+                    KeyRange::of_filter(
+                        &conjunct.expr,
+                        entry.conjuncts.iter().map(|conjunct| &conjunct.expr),
+                    )
+                    .map(|range| KeyRangeFilter::new(range, memory_pool)),
                     entry.keep_post,
                     counters.clone(),
                 )? {
                     Some(slot) => row_filter_slots.push(slot),
-                    None => unpushed_fixed.push(conjunct.expr),
+                    None => unpushed_fixed.push(Arc::clone(&conjunct.expr)),
                 },
             }
         }
@@ -778,6 +792,7 @@ impl ActiveRuntimeFilters {
         source_position_by_output: &[usize],
         output_schema: SchemaRef,
         bound: &BoundTableScanHandle,
+        memory_pool: &Arc<dyn MemoryPool>,
         counters: Option<RowFilterCounters>,
     ) -> Result<Self> {
         let FixedPruningPlan::Planned {
@@ -818,6 +833,7 @@ impl ActiveRuntimeFilters {
             entries,
             PruningAbsorption::Negotiated(support),
             output_schema.as_ref(),
+            memory_pool,
             &counters,
         )?;
 

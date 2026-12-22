@@ -206,6 +206,20 @@ FROM inventory
 GROUP BY ROLLUP (warehouse, item_id)
 ORDER BY level, warehouse, item_id;
 
+-- Over no rows, only the grand total's empty grouping set returns a row.
+EXPLAIN (COSTS OFF)
+SELECT warehouse, item_id, count(*) AS n, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level
+FROM inventory
+WHERE quantity > 1000
+GROUP BY ROLLUP (warehouse, item_id);
+
+SELECT warehouse, item_id, count(*) AS n, sum(quantity) AS quantity,
+       GROUPING(warehouse, item_id) AS level
+FROM inventory
+WHERE quantity > 1000
+GROUP BY ROLLUP (warehouse, item_id);
+
 -- A ROLLUP in a subquery in FROM, read with a value computed over GROUPING.
 EXPLAIN (COSTS OFF)
 SELECT *
@@ -473,6 +487,17 @@ SELECT store_id, sum(units) AS units
 FROM real_sale
 GROUP BY ROLLUP (store_id)
 ORDER BY store_id NULLS LAST;
+
+-- In serial execution the engine computes each of the two stages in one
+-- aggregate over its input, without a partial and a final step of its own.
+SELECT substring(ln FROM 'AggregateExec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, sum(units) AS units
+FROM real_sale
+GROUP BY ROLLUP (store_id)
+ORDER BY store_id NULLS LAST
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'AggregateExec: mode=';
 
 DROP TABLE real_sale;
 

@@ -7,12 +7,14 @@ use std::task::{Context, Poll};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_plan::RecordBatchStream;
 use futures::Stream;
 use lagodb_core::runtime_api::SourceWorkId;
 
 use super::super::host::{ParallelInterrupt, ParallelWorkerHost};
 use super::super::scan_metrics::ParallelScanMetrics;
+use super::ParallelTableScanExec;
 use crate::datafusion::error::QueryExecutionError;
 use crate::datafusion::scan_callbacks::{
     WorkerProviderStreamReader, WorkerTableScanSource,
@@ -33,31 +35,31 @@ pub(super) struct ParallelTableScanStream {
     pending_filters: Option<RuntimeFilterSet>,
     source: Arc<WorkerTableScanSource>,
     host: Arc<dyn ParallelWorkerHost>,
+    memory_pool: Arc<dyn MemoryPool>,
     finished: bool,
     metrics: Option<ParallelScanMetrics>,
 }
 
 impl ParallelTableScanStream {
     pub(super) fn new(
-        schema: SchemaRef,
+        plan: &ParallelTableScanExec,
         work_ids: Arc<[SourceWorkId]>,
-        maximum_batch_rows: u64,
         source: Arc<WorkerTableScanSource>,
         host: Arc<dyn ParallelWorkerHost>,
-        runtime_filters: RuntimeFilterSet,
-        metrics: Option<ParallelScanMetrics>,
+        memory_pool: Arc<dyn MemoryPool>,
     ) -> Self {
         Self {
-            schema,
+            schema: Arc::clone(&plan.schema),
             work_ids,
-            maximum_batch_rows,
+            maximum_batch_rows: plan.maximum_batch_rows,
             reader: None,
             runtime_filters: None,
-            pending_filters: Some(runtime_filters),
+            pending_filters: Some(plan.runtime_filters.clone()),
             source,
             host,
+            memory_pool,
             finished: false,
-            metrics,
+            metrics: plan.scan_metrics.clone(),
         }
     }
 
@@ -76,7 +78,7 @@ impl ParallelTableScanStream {
             .pending_filters
             .take()
             .expect("a lazy parallel table scan opens exactly once")
-            .activate_worker(&self.schema, counters)?
+            .activate_worker(&self.schema, &self.memory_pool, counters)?
         {
             WorkerFilterActivation::Empty => {
                 self.finished = true;

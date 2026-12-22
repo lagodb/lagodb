@@ -12,15 +12,19 @@
 //! brings the other to their common type first, as DataFusion's coercion
 //! does (`math_decimal_coercion`).
 //!
-//! Arrow derives `+ - * /` with the Hive rules capped at the width's maximum
-//! precision (`arrow-arith` `decimal_op`), computes in the width's checked
-//! integer and never validates the declared precision. A type below the cap
+//! `+ - * /` take Arrow's result types, the Hive rules capped at the width's
+//! maximum precision (`arrow-arith` `decimal_op`). They compute in the width's
+//! integer, `+ - *` over `Decimal128` in LagoDB's own kernels
+//! (`datafusion::decimal_arithmetic`) and the rest in Arrow's, and neither
+//! validates the declared precision. A type below the cap
 //! therefore bounds its values, while a 38-digit type may carry any i128
 //! coefficient and a 76-digit type any i256 coefficient, among which a
 //! runtime bound compared with it is placed
-//! ([`FixedDecimalType::value_domain`]). A result or scaled dividend outside
-//! the integer raises an error instead of wrapping, and division by zero
-//! raises.
+//! ([`FixedDecimalType::value_domain`]). A result outside the integer raises
+//! an error instead of wrapping, and division by zero raises. A dividend whose
+//! scaling leaves the integer is divided digit by digit (`arrow-arith`
+//! `scaled_div`), which raises where the magnitude of an operand or of the
+//! quotient leaves it: the integer's minimum has none.
 //!
 //! SUM and AVG keep DataFusion's native aggregates where their wrapping
 //! accumulator provably holds every sum of fewer than 2^64 values. Other SUMs

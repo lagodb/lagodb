@@ -706,39 +706,36 @@ lagodb_encode_copy_row(LagodbCopyRowEncoder *copy_state, TupleTableSlot *slot,
 
 	resetStringInfo(copy_state->fe_msgbuf);
 	MemoryContextReset(copy_state->rowcontext);
-	oldcontext = MemoryContextSwitchTo(copy_state->rowcontext);
-	PG_TRY();
-	{
-		/* TupleSlotRow has already populated the slot's Datum arrays. */
-		foreach(cur, copy_state->attnumlist)
-		{
-			int			attnum = lfirst_int(cur);
-			Datum		value = slot->tts_values[attnum - 1];
-			bool		isnull = slot->tts_isnull[attnum - 1];
 
-			if (need_delim)
-				lagodb_copy_send_char(copy_state, copy_state->opts.delim[0]);
-			need_delim = true;
-			if (isnull)
-				lagodb_copy_send_string(copy_state,
-										copy_state->opts.null_print_client);
+	/*
+	 * As in CopyOneRowTo, no PG_TRY restores the context after an ERROR: the
+	 * Rust FFI boundary that catches it restores its caller's.
+	 */
+	oldcontext = MemoryContextSwitchTo(copy_state->rowcontext);
+
+	/* TupleSlotRow has already populated the slot's Datum arrays. */
+	foreach(cur, copy_state->attnumlist)
+	{
+		int			attnum = lfirst_int(cur);
+		Datum		value = slot->tts_values[attnum - 1];
+		bool		isnull = slot->tts_isnull[attnum - 1];
+
+		if (need_delim)
+			lagodb_copy_send_char(copy_state, copy_state->opts.delim[0]);
+		need_delim = true;
+		if (isnull)
+			lagodb_copy_send_string(copy_state,
+									copy_state->opts.null_print_client);
+		else
+		{
+			string = OutputFunctionCall(&out_functions[attnum - 1], value);
+			if (copy_state->opts.csv_mode)
+				lagodb_copy_attribute_out_csv(copy_state, string,
+											  copy_state->opts.force_quote_flags[attnum - 1]);
 			else
-			{
-				string = OutputFunctionCall(&out_functions[attnum - 1], value);
-				if (copy_state->opts.csv_mode)
-					lagodb_copy_attribute_out_csv(copy_state, string,
-												  copy_state->opts.force_quote_flags[attnum - 1]);
-				else
-					lagodb_copy_attribute_out_text(copy_state, string);
-			}
+				lagodb_copy_attribute_out_text(copy_state, string);
 		}
 	}
-	PG_CATCH();
-	{
-		MemoryContextSwitchTo(oldcontext);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
 	MemoryContextSwitchTo(oldcontext);
 	*data = copy_state->fe_msgbuf->data;
 	*len = copy_state->fe_msgbuf->len;

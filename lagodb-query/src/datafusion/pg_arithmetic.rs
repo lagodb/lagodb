@@ -204,8 +204,9 @@ const fn smallint(value: i32) -> (i32, bool) {
 /// `+ - *` without a branch per value: every slot takes its wrapping result
 /// and one flag decides the batch, as the checked SUM accumulates
 /// (`decimal_sum.rs`). A scalar operand stays unbroadcast, as in Arrow's own
-/// kernels.
-fn flagged_kernel<T: ArrowPrimitiveType>(
+/// kernels. The NUMERIC operators compute in the same pass
+/// (`decimal_arithmetic.rs`).
+pub(super) fn flagged_kernel<T: ArrowPrimitiveType>(
     left: &dyn Datum,
     right: &dyn Datum,
     operation: impl Fn(T::Native, T::Native) -> (T::Native, bool),

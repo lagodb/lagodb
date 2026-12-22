@@ -1,6 +1,7 @@
 //! Provider-neutral DataFusion table scan backed by Arrow C Stream.
 
 mod batch_predicate;
+mod key_filter;
 mod metrics;
 mod predicate;
 mod runtime_filters;
@@ -378,14 +379,17 @@ impl ExecutionPlan for ExternalTableScanExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         if partition != 0 {
             return Err(DataFusionError::Internal(format!(
                 "ExternalTableScanExec partition {partition} is outside its single partition"
             )));
         }
-        Ok(Box::pin(ExternalTableScanStream::new(self)))
+        Ok(Box::pin(ExternalTableScanStream::new(
+            self,
+            Arc::clone(context.memory_pool()),
+        )))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

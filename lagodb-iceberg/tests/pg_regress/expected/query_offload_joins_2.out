@@ -415,6 +415,48 @@ JOIN join_right AS r
        6
 (1 row)
 
+-- An empty build side ends the upper join before it reads its probe side, a
+-- join of its own, which must still release its scans.
+SET join_collapse_limit = 1;
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows, sum(l.measure + r.measure) AS total
+FROM join_left AS l
+JOIN join_right AS r ON r.key_i4 = l.key_i4
+JOIN join_aux AS a ON a.key_i4 = l.key_i4
+WHERE a.label = 'none';
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(*), SUM((l.measure + r.measure))
+         ->  Hash Join
+               Join Type: Inner
+               Hash Cond: a.key_i4 = r.key_i4
+               ->  Table Scan on join_aux a
+                     Access Method: iceberg
+                     Filter: (label = 'none'::text)
+                     Pushed Filter: (label = 'none'::text)
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: l.key_i4 = r.key_i4
+                     ->  Table Scan on join_left l
+                           Access Method: iceberg
+                     ->  Table Scan on join_right r
+                           Access Method: iceberg
+(18 rows)
+
+SELECT count(*) AS rows, sum(l.measure + r.measure) AS total
+FROM join_left AS l
+JOIN join_right AS r ON r.key_i4 = l.key_i4
+JOIN join_aux AS a ON a.key_i4 = l.key_i4
+WHERE a.label = 'none';
+ rows | total 
+------+-------
+    0 |      
+(1 row)
+
+RESET join_collapse_limit;
 -- ============================================================================
 -- Outer, semi, anti, and NULL-aware join semantics.
 -- ============================================================================

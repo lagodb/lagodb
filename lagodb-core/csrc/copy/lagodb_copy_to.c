@@ -783,26 +783,18 @@ lagodb_finish_routed_copy_to(CopyToState cstate)
 	if (cstate->queryDesc != NULL)
 	{
 		QueryDesc  *queryDesc = cstate->queryDesc;
-		MemoryContext oldcontext = CurrentMemoryContext;
 
 		/*
 		 * PortalCleanup takes the descriptor before calling the executor:
 		 * failed shutdown must never run ExecutorFinish/ExecutorEnd again.
-		 * Transaction abort owns any executor resources left by an ERROR.
+		 * Transaction abort owns the executor resources and the active
+		 * snapshots left by an ERROR.
 		 */
 		cstate->queryDesc = NULL;
-		PG_TRY();
-		{
-			ExecutorFinish(queryDesc);
-			ExecutorEnd(queryDesc);
-			FreeQueryDesc(queryDesc);
-		}
-		PG_FINALLY();
-		{
-			MemoryContextSwitchTo(oldcontext);
-			PopActiveSnapshot();
-		}
-		PG_END_TRY();
+		ExecutorFinish(queryDesc);
+		ExecutorEnd(queryDesc);
+		FreeQueryDesc(queryDesc);
+		PopActiveSnapshot();
 	}
 }
 
@@ -1430,15 +1422,12 @@ void
 lagodb_end_routed_copy_to(CopyToState state, bool is_error)
 {
 	/*
-	 * As in PortalCleanup(PORTAL_FAILED), leave a failed executor to
-	 * transaction abort rather than invoking further executor callbacks. The
-	 * COPY-owned snapshot and output workspace still need releasing.
+	 * As in PortalCleanup(PORTAL_FAILED), leave a failed executor and the
+	 * active snapshots to transaction abort rather than invoking further
+	 * executor callbacks. The output workspace still needs releasing.
 	 */
-	if (is_error && state->queryDesc != NULL)
-	{
+	if (is_error)
 		state->queryDesc = NULL;
-		PopActiveSnapshot();
-	}
 	EndCopyTo(state);
 }
 

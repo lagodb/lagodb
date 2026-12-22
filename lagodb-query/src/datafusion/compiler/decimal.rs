@@ -1,8 +1,10 @@
 //! Fixed decimal expressions lowered with explicit Arrow types.
 //!
 //! Planning proved one fixed decimal type for every NUMERIC engine value,
-//! equal to the type DataFusion derives for it. Each arithmetic result is still
-//! fixed to its planned type: DataFusion's simplifier replaces a non-NULL
+//! equal to the type DataFusion derives for it. Decimal128 `+ - *` compute in
+//! LagoDB's kernel over those types (`decimal_arithmetic`); division and
+//! Decimal256 operands take DataFusion's operators, whose results are still
+//! fixed to their planned type: DataFusion's simplifier replaces a non-NULL
 //! `A * 0` with the bare zero literal and its narrower type. A cast to the
 //! type the expression already has is removed by physical planning.
 
@@ -14,6 +16,7 @@ use lagodb_core::datum::{NumericRounding, NumericScaledValue};
 use lagodb_core::expr::{RuntimeValue, RuntimeValueId, RuntimeValueSource};
 use pgrx::pg_sys;
 
+use crate::datafusion::decimal_arithmetic::PgDecimalArithmeticUdf;
 use crate::datafusion::decimal_bound::{
     DecimalBoundPlacement, PgDecimalBoundUdf, PlacedBound, decimal_scalar,
 };
@@ -70,8 +73,13 @@ impl DataFusionExpressionCompiler<'_> {
         right: &ExecutionExpr,
         result_type: FixedDecimalType,
     ) -> Result<Expr, DataFusionPlanError> {
-        let left = self.decimal_operand(left)?;
-        let right = self.decimal_operand(right)?;
+        let (left, left_type) = self.decimal_operand(left)?;
+        let (right, right_type) = self.decimal_operand(right)?;
+        if let Some(udf) =
+            PgDecimalArithmeticUdf::for_operands(operator, left_type, right_type)
+        {
+            return Ok(udf.call(vec![left, right]));
+        }
         let operator = match operator {
             DecimalOperator::Add => Operator::Plus,
             DecimalOperator::Subtract => Operator::Minus,
@@ -228,15 +236,15 @@ impl DataFusionExpressionCompiler<'_> {
         })
     }
 
-    /// Compile an operand planning proved a fixed decimal.
+    /// Compile an operand planning proved a fixed decimal, with its type.
     fn decimal_operand(
         &self,
         operand: &ExecutionExpr,
-    ) -> Result<Expr, DataFusionPlanError> {
-        operand
+    ) -> Result<(Expr, FixedDecimalType), DataFusionPlanError> {
+        let decimal_type = operand
             .decimal_type()
             .ok_or(DataFusionPlanError::UntypedDecimalOperand)?;
-        self.compile(operand)
+        Ok((self.compile(operand)?, decimal_type))
     }
 
     fn invalid_numeric(value: RuntimeValue) -> impl Fn() -> DataFusionPlanError {

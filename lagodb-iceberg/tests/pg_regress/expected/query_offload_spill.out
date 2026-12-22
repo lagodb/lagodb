@@ -879,6 +879,54 @@ SET work_mem = '64kB';
 -- ============================================================================
 -- Aggregate spilling, overdraft, spill toggle, temp_file_limit and recovery.
 -- ============================================================================
+-- Groups that collect strings spill their lists and merge them again.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AggregateExec"
+                   && @."Metric: spill_count" > 0)')
+           AS aggregate_spilled
+FROM pg_temp.explain_json($$
+SELECT key,
+       array_agg(payload ORDER BY id) AS payloads,
+       string_agg(payload, ',' ORDER BY id DESC) AS joined
+FROM fact
+WHERE key < 4000
+GROUP BY key
+$$) AS document(plan);
+ aggregate_spilled 
+-------------------
+ t
+(1 row)
+
+CREATE TEMP TABLE spill_result AS
+SELECT key,
+       array_agg(payload ORDER BY id) AS payloads,
+       string_agg(payload, ',' ORDER BY id DESC) AS joined
+FROM fact
+WHERE key < 4000
+GROUP BY key;
+WITH expected(key, payloads, joined) AS (
+    SELECT g % 20000,
+           array_agg(repeat('x', 40) || g ORDER BY g),
+           string_agg(repeat('x', 40) || g, ',' ORDER BY g DESC)
+    FROM generate_series(1, 39600) AS g
+    WHERE g % 20000 < 4000
+    GROUP BY 1
+)
+SELECT 'extra' AS kind, * FROM (TABLE spill_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) AS m
+ORDER BY 1, 2;
+ kind | key | payloads | joined 
+------+-----+----------+--------
+(0 rows)
+
+SELECT count(*) AS group_count FROM spill_result;
+ group_count 
+-------------
+        4000
+(1 row)
+
+DROP TABLE spill_result;
 -- An ungrouped aggregate has no spill path in DataFusion; AggregateStream
 -- overdrafts work_mem without failing while reading all 39600 rows.
 SELECT length(joined) AS len, md5(joined) AS digest
@@ -1001,6 +1049,54 @@ SELECT count(*) AS groups FROM spill_result;
 --------
   39600
 (1 row)
+
+DROP TABLE spill_result;
+-- ROLLUP spills the groups of every set and merges each set's own again: a
+-- key's total and the grand total keep their GROUPING level.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AggregateExec"
+                   && @."Metric: spill_count" > 0)')
+           AS rollup_spilled
+FROM pg_temp.explain_json($$
+SELECT key, id, GROUPING(key, id) AS level, count(*) AS n, sum(id) AS total
+FROM fact
+GROUP BY ROLLUP (key, id)
+$$) AS document(plan);
+ rollup_spilled 
+----------------
+ t
+(1 row)
+
+CREATE TEMP TABLE spill_result AS
+SELECT key, id, GROUPING(key, id) AS level, count(*) AS n, sum(id) AS total
+FROM fact
+GROUP BY ROLLUP (key, id);
+WITH expected(key, id, level, n, total) AS (
+    SELECT g % 20000, g, 0, 1::bigint, g::bigint
+    FROM generate_series(1, 39600) AS g
+    UNION ALL
+    SELECT g % 20000, NULL, 1, count(*), sum(g)
+    FROM generate_series(1, 39600) AS g
+    GROUP BY g % 20000
+    UNION ALL
+    SELECT NULL, NULL, 3, count(*), sum(g)
+    FROM generate_series(1, 39600) AS g
+)
+SELECT 'extra' AS kind, * FROM (TABLE spill_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) AS m
+ORDER BY 1, 2, 3;
+ kind | key | id | level | n | total 
+------+-----+----+-------+---+-------
+(0 rows)
+
+SELECT level, count(*) AS groups FROM spill_result GROUP BY level ORDER BY level;
+ level | groups 
+-------+--------
+     0 |  39600
+     1 |  20000
+     3 |      1
+(3 rows)
 
 DROP TABLE spill_result;
 -- ============================================================================

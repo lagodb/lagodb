@@ -8,9 +8,11 @@
 //!
 //! The descriptor slice (`columns`, `input_schema`, and the `TableScanRowFilter`
 //! array itself) is borrowed only for the synchronous `open_stream` callback,
-//! which imports them once. Each filter's opaque `context` stays valid and
-//! immutable until the returned Arrow C Stream's `release` callback completes,
-//! matching [`super::TableScanStreamRequest::evolving_predicate`].
+//! which imports them once. Each filter's opaque `context` stays valid at a
+//! stable address until the returned Arrow C Stream's `release` callback
+//! completes, matching [`super::TableScanStreamRequest::evolving_predicate`].
+//! A provider only passes it to `evaluate`, one call at a time on the backend
+//! thread, because the engine may update the state behind it during a call.
 
 use std::ffi::c_void;
 

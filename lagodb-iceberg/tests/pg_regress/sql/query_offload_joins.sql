@@ -215,6 +215,23 @@ FROM join_left AS l
 JOIN join_right AS r
   ON l.key_i4 < r.key_i4;
 
+-- An empty build side ends the upper join before it reads its probe side, a
+-- join of its own, which must still release its scans.
+SET join_collapse_limit = 1;
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows, sum(l.measure + r.measure) AS total
+FROM join_left AS l
+JOIN join_right AS r ON r.key_i4 = l.key_i4
+JOIN join_aux AS a ON a.key_i4 = l.key_i4
+WHERE a.label = 'none';
+
+SELECT count(*) AS rows, sum(l.measure + r.measure) AS total
+FROM join_left AS l
+JOIN join_right AS r ON r.key_i4 = l.key_i4
+JOIN join_aux AS a ON a.key_i4 = l.key_i4
+WHERE a.label = 'none';
+RESET join_collapse_limit;
+
 -- ============================================================================
 -- Outer, semi, anti, and NULL-aware join semantics.
 -- ============================================================================

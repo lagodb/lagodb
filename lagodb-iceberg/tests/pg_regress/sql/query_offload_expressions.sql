@@ -496,6 +496,27 @@ FROM expression_numeric;
 SELECT sum(wide * wide * wide) AS cubed
 FROM expression_numeric;
 
+-- Operands of two scales compute in the larger one, whichever side holds it
+-- and whether it is a column or a constant. Rows with a NULL operand stay
+-- NULL and never raise.
+EXPLAIN (COSTS OFF)
+SELECT sum(price - wide) AS below, sum(wide - price) AS above,
+       sum(wide + price) AS total, sum(0.005 - price) AS constant_left,
+       sum(price * discount - 1) AS constant_right,
+       sum(wide * discount) AS wide_product
+FROM expression_numeric;
+
+SELECT sum(price - wide) AS below, sum(wide - price) AS above,
+       sum(wide + price) AS total, sum(0.005 - price) AS constant_left,
+       sum(price * discount - 1) AS constant_right,
+       sum(wide * discount) AS wide_product
+FROM expression_numeric;
+
+-- Bringing 10^38 to one fractional digit leaves 128-bit integers, which
+-- raises as the product above does.
+SELECT sum(wide * wide - 0.5) AS shifted
+FROM expression_numeric;
+
 -- Division keeps DataFusion's type, the dividend's scale plus 4, and
 -- truncates toward zero where PostgreSQL rounds to at least 16 significant
 -- digits; comparisons read the truncated quotient. Division by zero raises.

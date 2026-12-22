@@ -146,10 +146,10 @@ impl<'a> QuerySessionRules<'a> {
     /// stage gains nothing in one task, as no exchange carries its output.
     /// Merged first, the single stage hashes each input row once, and
     /// EnsureRequirements coalesces its input instead. The rule keeps its own
-    /// conditions: grouping sets, which only a raw-input stage expands, and
-    /// a filter or limit that differ between the stages keep both stages.
-    /// [`CombineSerialAggregates`] also keeps a partial stage that produces a
-    /// dynamic filter. It replaces the default rule, which ran after
+    /// conditions: a filter or limit that differ between the stages keep both
+    /// stages. [`CombineSerialAggregates`] also merges the stages of grouping
+    /// sets and keeps a partial stage that produces a dynamic filter. It
+    /// replaces the default rule, which ran after
     /// EnsureRequirements: once the stages are merged, a second run finds
     /// nothing to merge.
     fn combine_serial_aggregates(
@@ -174,8 +174,16 @@ impl<'a> QuerySessionRules<'a> {
     }
 }
 
-/// `CombinePartialFinalAggregate`, except for a partial stage that produces a
-/// dynamic filter.
+/// `CombinePartialFinalAggregate`, except for the stages of grouping sets and
+/// for a partial stage that produces a dynamic filter.
+///
+/// DataFusion merges two stages only when both list the same grouping sets.
+/// The partial stage expands each row into the sets and tags it with the
+/// grouping id; the final stage groups by the expanded keys and that id as a
+/// plain `GROUP BY` (`PhysicalGroupBy::as_final`), so the two never list the
+/// same sets, and a serial ROLLUP hashes every partial group a second time.
+/// A `Single` stage reads raw input as the partial stage does and expands the
+/// sets itself, so [`Self::merge_grouping_sets`] merges that pair.
 ///
 /// DataFusion builds the MIN/MAX dynamic filter of an ungrouped aggregate
 /// only on its `Partial` stage, deciding once when the node is built
@@ -187,6 +195,40 @@ impl<'a> QuerySessionRules<'a> {
 struct CombineSerialAggregates;
 
 impl CombineSerialAggregates {
+    /// The single stage over raw input that `plan`, the final stage of a
+    /// grouping-set aggregate directly over its partial stage, computes.
+    fn merge_grouping_sets(
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(final_stage) = plan.downcast_ref::<AggregateExec>() else {
+            return Ok(None);
+        };
+        let Some(partial) = final_stage.input().downcast_ref::<AggregateExec>()
+        else {
+            return Ok(None);
+        };
+        // The conditions of `AggregateExec::try_combine_partial_final`, with
+        // `as_final` relating the two GROUP BYs. Stages with a DISTINCT limit
+        // stay apart: the new stage would lose it.
+        if !partial.group_expr().has_grouping_set()
+            || !final_stage.matches_partial(partial)
+            || final_stage.limit_options().is_some()
+            || partial.limit_options().is_some()
+            || final_stage.aggr_expr() != partial.aggr_expr()
+            || final_stage.filter_expr() != partial.filter_expr()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            partial.group_expr().clone(),
+            partial.aggr_expr().to_vec(),
+            partial.filter_expr().to_vec(),
+            Arc::clone(partial.input()),
+            partial.input_schema(),
+        )?)))
+    }
+
     /// A final stage directly over a partial stage that produces a dynamic
     /// filter, DataFusion's own decision as `dynamic_expressions_produced`
     /// reports it.
@@ -222,6 +264,9 @@ impl PhysicalOptimizerRule for CombineSerialAggregates {
         plan.transform_down(|plan| {
             if keep_filters && Self::keeps_partial_stage(&plan) {
                 return Ok(Transformed::no(plan));
+            }
+            if let Some(merged) = Self::merge_grouping_sets(&plan)? {
+                return Ok(Transformed::yes(merged));
             }
             // The function `CombinePartialFinalAggregate` applies to each node.
             AggregateExec::try_combine_partial_final(plan)
