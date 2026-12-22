@@ -18,6 +18,7 @@ use datafusion::common::DataFusionError;
 use pgrx::pg_sys;
 
 pub(super) use cte::{CteScanInstance, CteSegmentScan, CteWrite};
+pub(super) use expression::DataFusionExpressionCompiler;
 pub(super) use logical::DataFusionLogicalPlanCompiler;
 pub(super) use null_sensitive::NullSensitiveAntiJoin;
 pub(super) use plan::{

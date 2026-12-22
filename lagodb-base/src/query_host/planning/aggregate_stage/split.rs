@@ -78,8 +78,8 @@ impl AggregateParts {
     /// a division only by a constant `nonzero` proves non-zero), and a
     /// SUM(numeric) must accumulate in native SUM's wrapping sum, which
     /// holds every sum of its input, not in the checked SUM, which raises on
-    /// a sum beyond its type. The joins then emit one row per first-stage
-    /// group, so a volatile key, evaluated once per joined row, would be
+    /// a sum beyond its type. The joins then emit a row per row of the first
+    /// stage, so a volatile key, evaluated once per joined row, would be
     /// evaluated fewer times than PostgreSQL does.
     pub(in crate::query_host::planning) fn eager_safe(
         &self,
@@ -138,9 +138,10 @@ impl AggregateParts {
     /// ([`AggCall::decompose`](lagodb_query::plan::AggCall::decompose)) with outputs from `allocate`; the second
     /// groups the joined rows by this node's keys, with each key that is a
     /// column of `keys` read from the first stage's output, combining the
-    /// partial results. Each row the joins emit from a first-stage group
+    /// partial results. Each row the joins emit from a first-stage row
     /// carries the partial results of the input rows it stands for, so the
-    /// combined results are those of the joined input rows. Returns both
+    /// combined results are those of the joined input rows, in however many
+    /// rows the first stage emits a group. Returns both
     /// stages and the reference to each key's first-stage output; `None`
     /// when an aggregate does not decompose or a key cannot be grouped.
     pub(in crate::query_host::planning) fn split_eager(

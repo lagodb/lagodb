@@ -27,6 +27,7 @@ use crate::datafusion::error::QueryExecutionError;
 use crate::datafusion::memory::{
     ParticipantMemoryRecorder, QueryExecutionLimits, TaskMemoryPool,
 };
+use crate::datafusion::pg_ranking;
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
 use crate::datafusion::spill::SharedFiles;
 use crate::{ExecutionProfile, HashJoinFallback};
@@ -258,6 +259,13 @@ impl WorkerSessionBuilder for TaskSessionBuilder {
             .limits
             .apply_session_policy(config, self.target_partitions)
             .with_extension(Arc::clone(&self.source_context));
+        // Window functions resolve from this registry and not from the codec:
+        // DataFusion's ComposedPhysicalExtensionCodec does not forward the UDWF
+        // methods to the codecs it composes (apache/datafusion#24829).
+        ctx.builder
+            .window_functions()
+            .get_or_insert_default()
+            .extend(pg_ranking::all());
         Ok(ctx
             .builder
             .with_config(config)

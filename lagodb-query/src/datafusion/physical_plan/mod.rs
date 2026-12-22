@@ -2,6 +2,7 @@
 
 mod cte;
 mod cte_scan;
+mod eager_aggregate;
 mod metrics_accumulator;
 
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 
 pub(super) use cte::{SerialCteExec, SerialCteRule};
 pub(super) use cte_scan::{CteScanInstanceExec, CteScanInstancePlanner};
+pub(super) use eager_aggregate::EagerAggregateRule;
 pub(super) use metrics_accumulator::PhysicalPlanMetricsAccumulator;
 
 /// Statement-scoped executable plan and current-instance metrics source.

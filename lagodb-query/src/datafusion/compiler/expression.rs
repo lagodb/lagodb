@@ -526,7 +526,8 @@ impl<'a> DataFusionExpressionCompiler<'a> {
         ))
     }
 
-    pub(super) fn output_name(output: OutputId) -> String {
+    /// The name of `output`'s column, in logical and physical plans alike.
+    pub(in crate::datafusion) fn output_name(output: OutputId) -> String {
         format!("__lagodb_output_{}", output.index())
     }
 

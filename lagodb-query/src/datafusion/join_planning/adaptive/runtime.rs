@@ -131,7 +131,7 @@ impl SharedJoinRuntime {
     /// and return a cloneable shared future that stages (and, on multi-partition
     /// overflow, spills) that build input exactly once.
     pub(super) fn prepare_collect_left(
-        self: &Arc<Self>,
+        &self,
         context: &Arc<TaskContext>,
         metrics: &ExecutionPlanMetricsSet,
         hash_memory_bytes: usize,
@@ -146,12 +146,15 @@ impl SharedJoinRuntime {
                 .left()
                 .execute(0, Arc::clone(context))
                 .map_err(Arc::new)?;
-            let runtime = Arc::clone(self);
+            let staging = CollectLeftStaging {
+                planned_join: Arc::clone(&self.planned_join),
+                build_slots: Arc::clone(&self.build_slots),
+            };
             let context = Arc::clone(context);
             let metrics = metrics.clone();
             let future = async move {
-                runtime
-                    .stage_collect_left(
+                staging
+                    .stage(
                         build,
                         context,
                         metrics,
@@ -178,9 +181,23 @@ impl SharedJoinRuntime {
         self.probe_slots.put(partition, probe)?;
         self.shared_join.execute(partition, Arc::clone(context))
     }
+}
 
-    async fn stage_collect_left(
-        &self,
+/// What the shared `CollectLeft` future needs to stage the build.
+///
+/// The future owns these instead of the [`SharedJoinRuntime`]: the runtime
+/// keeps the future in `collect_left`, so a future holding the runtime would
+/// keep both, with the open build stream and its `TaskContext`, alive forever
+/// whenever no partition drives it to completion, as when an enclosing join
+/// with an empty build never polls this join's output.
+struct CollectLeftStaging {
+    planned_join: Arc<dyn ExecutionPlan>,
+    build_slots: Arc<StagedInputExec>,
+}
+
+impl CollectLeftStaging {
+    async fn stage(
+        self,
         build: SendableRecordBatchStream,
         context: Arc<TaskContext>,
         metrics: ExecutionPlanMetricsSet,

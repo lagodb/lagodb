@@ -2276,6 +2276,285 @@ ORDER BY 1;
 DROP TABLE eager_wide;
 DROP TABLE eager_item;
 DROP TABLE eager_fact;
+-- The first 100000 fact rows are groups of their own and the last 20000 repeat
+-- the first groups, but PostgreSQL estimates at most a tenth of the rows as
+-- groups of two columns, an average group of 10, so the fact side is
+-- aggregated below the joins. The engine stops grouping there once 100000 rows
+-- have not reduced, and passes the rest on as partial results, so the
+-- aggregation above combines several partial results of one group. One
+-- partition must read all rows, and work_mem must hold the first 100000
+-- groups.
+CREATE TABLE eager_probe (
+    item_id integer,
+    day_id integer,
+    quantity integer,
+    total bigint,
+    amount numeric(7, 2),
+    price double precision
+) USING iceberg;
+CREATE TABLE eager_probe_item (
+    item_id integer,
+    category text COLLATE "C"
+) USING iceberg;
+CREATE TABLE eager_probe_day (
+    day_id integer,
+    season integer
+) USING iceberg;
+INSERT INTO eager_probe
+SELECT g % 400, g % 100000 / 400, nullif(g % 11, 0), g, (g % 13) * 0.75,
+       (g % 8) * 0.25
+FROM generate_series(0, 119999) AS g;
+-- Items 0 and 1 have two rows each, so the join repeats their partial results.
+INSERT INTO eager_probe_item
+SELECT g % 400, 'category-' || g % 3 FROM generate_series(0, 401) AS g;
+INSERT INTO eager_probe_day
+SELECT g, g % 4 FROM generate_series(0, 299) AS g;
+ANALYZE eager_probe;
+ANALYZE eager_probe_item;
+ANALYZE eager_probe_day;
+\i include/explain_text.sql
+-- Text EXPLAIN helper that preserves plan shape while masking unstable
+-- PostgreSQL and LagoDB metrics and pure PG15-PG18 EXPLAIN wording
+-- differences (InitPlan returns/$N references, EXISTS(SubPlan N) vs.
+-- (SubPlan N), and PG18 named WindowAgg lines).
+CREATE FUNCTION pg_temp.explain_text(
+    query text,
+    analyze_plan boolean DEFAULT false,
+    verbose_plan boolean DEFAULT false,
+    costs boolean DEFAULT false,
+    timing boolean DEFAULT false,
+    mask_local_memory boolean DEFAULT false
+) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    lines text[] := ARRAY[]::text[];
+    ln text;
+    m text[];
+    initplan_vars text[] := ARRAY[]::text[];
+    initplan_refs text[] := ARRAY[]::text[];
+    offload_indent int := NULL;
+    indent int;
+    i int;
+BEGIN
+    SET LOCAL jit = off;
+    FOR ln IN
+        EXECUTE format(
+            'EXPLAIN (ANALYZE %s, VERBOSE %s, COSTS %s, TIMING %s, SUMMARY OFF, BUFFERS OFF) %s',
+            analyze_plan::text, verbose_plan::text, costs::text, timing::text, query)
+    LOOP
+        lines := array_append(lines, ln);
+        m := regexp_match(ln, 'InitPlan (\d+) \(returns (\$[0-9]+)\)');
+        IF m IS NOT NULL THEN
+            initplan_vars := array_append(initplan_vars, m[2]);
+            initplan_refs := array_append(initplan_refs, format('(InitPlan %s).col1', m[1]));
+        END IF;
+    END LOOP;
+
+    FOREACH ln IN ARRAY lines LOOP
+        IF ln ~ '^\s*Window: w\d+ AS \(' THEN
+            CONTINUE;
+        END IF;
+        ln := regexp_replace(ln, '\mOVER w\d+\M', 'OVER (?)', 'g');
+        ln := regexp_replace(ln, '(InitPlan \d+) \(returns [^)]+\)', '\1');
+        ln := regexp_replace(ln, 'EXISTS\(SubPlan (\d+)\)', '(SubPlan \1)', 'g');
+
+        indent := length(ln) - length(ltrim(ln, ' '));
+        IF ln ~ '^\s*(->  )?Custom Scan \(LagoDB Query Offload\)' THEN
+            offload_indent := indent;
+        ELSIF offload_indent IS NOT NULL
+          AND (indent <= offload_indent OR ln ~ '^\s*(InitPlan|SubPlan|CTE) ') THEN
+            offload_indent := NULL;
+        END IF;
+
+        IF offload_indent IS NULL AND array_length(initplan_vars, 1) IS NOT NULL THEN
+            FOR i IN 1..array_length(initplan_vars, 1) LOOP
+                ln := regexp_replace(
+                    ln,
+                    '\' || initplan_vars[i] || '(?![0-9])',
+                    initplan_refs[i],
+                    'g');
+            END LOOP;
+        END IF;
+
+        IF costs THEN
+            ln := regexp_replace(ln, 'cost=\d+\.\d\d\.\.\d+\.\d\d', 'cost=N..N');
+            ln := regexp_replace(ln, 'width=\d+', 'width=N');
+            ln := regexp_replace(ln, '(Estimated Bytes Read): [1-9][0-9]* bytes', '\1: N bytes');
+            ln := regexp_replace(ln, '(Provider Startup Cost): \d+\.\d\d', '\1: N');
+        END IF;
+        IF analyze_plan THEN
+            ln := regexp_replace(ln, 'actual rows=\d+(?:\.\d+)? loops=\d+',
+                                 'actual rows=N loops=N');
+            ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
+            ln := regexp_replace(ln, '(Worker \w+ Peak Memory Bytes): [1-9][0-9]*', '\1: N');
+            IF mask_local_memory THEN
+                ln := regexp_replace(ln, '(Local Engine Peak Memory Bytes): [1-9][0-9]*',
+                                     '\1: N');
+            END IF;
+            IF timing THEN
+                ln := regexp_replace(ln, '\d+\.\d+ ms', 'N ms', 'g');
+            END IF;
+        END IF;
+        RETURN NEXT ln;
+    END LOOP;
+END;
+$$;
+-- JSON EXPLAIN helper (as in PostgreSQL join_hash.sql) for physical operator
+-- runtime metrics or exact cost comparisons where text EXPLAIN would bloat or
+-- mask the asserted properties.
+CREATE FUNCTION pg_temp.explain_json(
+    query text,
+    options text DEFAULT 'ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF'
+) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+    plan jsonb;
+    option_list text;
+BEGIN
+    option_list := CASE
+        WHEN options IS NULL OR btrim(options) = '' THEN 'FORMAT JSON'
+        ELSE options || ', FORMAT JSON'
+    END;
+    EXECUTE format('EXPLAIN (%s) %s', option_list, query) INTO plan;
+    RETURN plan;
+END;
+$$;
+RESET lagodb.query_batch_rows;
+SET max_parallel_workers_per_gather = 0;
+SET work_mem = '64MB';
+-- AVG shares its partial sum and count with the other two calls, so the
+-- engine computes each aggregate of the first stage once for both.
+EXPLAIN (COSTS OFF)
+SELECT i.category, sum(f.price) AS price, avg(f.price) AS avg_price,
+       count(f.price) AS n
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1;
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: i.category ASC NULLS LAST
+         ->  Aggregate
+               Group Key: i.category
+               Aggregates: SUM(SUM(f.price)), SUM(SUM(f.price)) / SUM(COUNT(f.price)), SUM(COUNT(f.price))
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: f.item_id = i.item_id
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: f.day_id = d.day_id
+                           ->  Aggregate
+                                 Group Key: f.item_id, f.day_id
+                                 Aggregates: SUM(f.price), SUM(f.price), COUNT(f.price), COUNT(f.price)
+                                 ->  Table Scan on eager_probe f
+                                       Access Method: iceberg
+                           ->  Table Scan on eager_probe_day d
+                                 Access Method: iceberg
+                     ->  Table Scan on eager_probe_item i
+                           Access Method: iceberg
+(22 rows)
+
+SELECT i.category, sum(f.price) AS price, avg(f.price) AS avg_price,
+       count(f.price) AS n
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1;
+  category  | price |     avg_price      |   n   
+------------+-------+--------------------+-------
+ category-0 | 35175 |              0.875 | 40200
+ category-1 | 35025 |  0.871268656716418 | 40200
+ category-2 | 34875 | 0.8675373134328358 | 40200
+(3 rows)
+
+-- Each kind of partial result passed on without grouping, over NULL and
+-- filtered arguments.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AggregateExec"
+                   && @."Metric: skipped_aggregation_rows" > 0)')
+           AS stopped_grouping
+FROM pg_temp.explain_json($$
+SELECT i.category, count(*) AS n, count(f.quantity) AS quantities,
+       count(*) FILTER (WHERE f.quantity > 5) AS large,
+       sum(f.quantity) AS quantity, sum(f.total) AS total,
+       sum(f.amount) FILTER (WHERE f.quantity > 5) AS amount,
+       min(f.amount) AS low, max(f.total) AS high,
+       avg(f.quantity) AS avg_qty
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1
+$$) AS document(plan);
+ stopped_grouping 
+------------------
+ t
+(1 row)
+
+SELECT i.category, count(*) AS n, count(f.quantity) AS quantities,
+       count(*) FILTER (WHERE f.quantity > 5) AS large,
+       sum(f.quantity) AS quantity, sum(f.total) AS total,
+       sum(f.amount) FILTER (WHERE f.quantity > 5) AS amount,
+       min(f.amount) AS low, max(f.total) AS high,
+       avg(f.quantity) AS avg_qty
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1;
+  category  |   n   | quantities | large | quantity |   total    |  amount  | low  |  high  |      avg_qty      
+------------+-------+------------+-------+----------+------------+----------+------+--------+-------------------
+ category-0 | 40200 |      36544 | 18272 |   200992 | 2411979900 | 82227.00 | 0.00 | 119999 |               5.5
+ category-1 | 40200 |      36545 | 18272 |   200997 | 2411900100 | 82227.00 | 0.00 | 119997 | 5.499986318237789
+ category-2 | 40200 |      36546 | 18273 |   201003 | 2411940300 | 82230.75 | 0.00 | 119998 |               5.5
+(3 rows)
+
+-- A work_mem too small for the groups makes the first stage emit the partial
+-- results it holds and start over, instead of spilling.
+SET work_mem = '256kB';
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AggregateExec"
+                   && @."Metric: early_emit_count" > 0)')
+           AS emitted_early
+FROM pg_temp.explain_json($$
+SELECT i.category, count(*) AS n, count(f.quantity) AS quantities,
+       sum(f.total) AS total, avg(f.quantity) AS avg_qty
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1
+$$) AS document(plan);
+ emitted_early 
+---------------
+ t
+(1 row)
+
+SELECT i.category, count(*) AS n, count(f.quantity) AS quantities,
+       sum(f.total) AS total, avg(f.quantity) AS avg_qty
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1;
+  category  |   n   | quantities |   total    |      avg_qty      
+------------+-------+------------+------------+-------------------
+ category-0 | 40200 |      36544 | 2411979900 |               5.5
+ category-1 | 40200 |      36545 | 2411900100 | 5.499986318237789
+ category-2 | 40200 |      36546 | 2411940300 |               5.5
+(3 rows)
+
+RESET work_mem;
+RESET max_parallel_workers_per_gather;
+SET lagodb.query_batch_rows = 2;
+DROP TABLE eager_probe_day;
+DROP TABLE eager_probe_item;
+DROP TABLE eager_probe;
 -- ============================================================================
 -- PARAM_EXTERN is bound when each query-offload execution begins.
 -- ============================================================================

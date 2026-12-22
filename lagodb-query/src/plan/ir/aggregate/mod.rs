@@ -7,6 +7,7 @@ use lagodb_core::query_contract::OutputId;
 use pgrx::pg_sys;
 
 mod combine;
+mod eager;
 mod grouping_sets;
 mod row_count;
 mod semantics;

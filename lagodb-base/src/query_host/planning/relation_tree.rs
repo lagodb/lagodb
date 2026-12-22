@@ -81,8 +81,9 @@ pub(super) struct RelationTreePlanner {
     scan_origins: Vec<ScanOrigin>,
     expressions: QueryExpressionPlanner,
     /// The first output identity the tree has not defined. Outputs a join
-    /// or a window passes through must be disjoint, so every node defining
-    /// outputs numbers them from here.
+    /// or a window passes through must be disjoint, and an aggregate's keys
+    /// name it in the fragment (`QueryFragment::eager_stage_keys`), so every
+    /// node defining outputs numbers them from here.
     next_output: usize,
     ctes: CteCatalog,
     /// The plan id of each scalar InitPlan the tree computes for a HAVING,

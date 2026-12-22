@@ -15,7 +15,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 
 use super::join_planning::JoinSessionRules;
 use super::memory::QueryExecutionLimits;
-use super::physical_plan::SerialCteRule;
+use super::physical_plan::{EagerAggregateRule, SerialCteRule};
 use crate::plan::QueryFragment;
 
 /// Query-specific session rules shared by serial and parallel planning.
@@ -98,6 +98,11 @@ impl<'a> QuerySessionRules<'a> {
         if let Some(joins) = &joins {
             joins.install(&mut physical_rules);
         }
+        // Before the serial rule below, which would merge the partial stage
+        // this rule keeps into its final one.
+        if let Some(eager) = EagerAggregateRule::for_fragment(self.fragment) {
+            Self::insert_before_requirements(&mut physical_rules, Arc::new(eager));
+        }
         if state.config().target_partitions() == 1 {
             Self::combine_serial_aggregates(&mut physical_rules);
         }
@@ -152,11 +157,20 @@ impl<'a> QuerySessionRules<'a> {
     ) {
         let default_rule = CombinePartialFinalAggregate::new();
         rules.retain(|rule| rule.name() != default_rule.name());
+        Self::insert_before_requirements(rules, Arc::new(CombineSerialAggregates));
+    }
+
+    /// Add `rule` to run directly before EnsureRequirements, after the rules
+    /// already added there.
+    fn insert_before_requirements(
+        rules: &mut Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+        rule: Arc<dyn PhysicalOptimizerRule + Send + Sync>,
+    ) {
         let ensure_requirements = rules
             .iter()
             .position(|rule| rule.name() == "EnsureRequirements")
             .expect("the default physical optimizer includes EnsureRequirements");
-        rules.insert(ensure_requirements, Arc::new(CombineSerialAggregates));
+        rules.insert(ensure_requirements, rule);
     }
 }
 

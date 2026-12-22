@@ -1290,6 +1290,140 @@ DROP TABLE eager_wide;
 DROP TABLE eager_item;
 DROP TABLE eager_fact;
 
+-- The first 100000 fact rows are groups of their own and the last 20000 repeat
+-- the first groups, but PostgreSQL estimates at most a tenth of the rows as
+-- groups of two columns, an average group of 10, so the fact side is
+-- aggregated below the joins. The engine stops grouping there once 100000 rows
+-- have not reduced, and passes the rest on as partial results, so the
+-- aggregation above combines several partial results of one group. One
+-- partition must read all rows, and work_mem must hold the first 100000
+-- groups.
+CREATE TABLE eager_probe (
+    item_id integer,
+    day_id integer,
+    quantity integer,
+    total bigint,
+    amount numeric(7, 2),
+    price double precision
+) USING iceberg;
+
+CREATE TABLE eager_probe_item (
+    item_id integer,
+    category text COLLATE "C"
+) USING iceberg;
+
+CREATE TABLE eager_probe_day (
+    day_id integer,
+    season integer
+) USING iceberg;
+
+INSERT INTO eager_probe
+SELECT g % 400, g % 100000 / 400, nullif(g % 11, 0), g, (g % 13) * 0.75,
+       (g % 8) * 0.25
+FROM generate_series(0, 119999) AS g;
+
+-- Items 0 and 1 have two rows each, so the join repeats their partial results.
+INSERT INTO eager_probe_item
+SELECT g % 400, 'category-' || g % 3 FROM generate_series(0, 401) AS g;
+
+INSERT INTO eager_probe_day
+SELECT g, g % 4 FROM generate_series(0, 299) AS g;
+
+ANALYZE eager_probe;
+ANALYZE eager_probe_item;
+ANALYZE eager_probe_day;
+
+\i include/explain_text.sql
+
+RESET lagodb.query_batch_rows;
+SET max_parallel_workers_per_gather = 0;
+SET work_mem = '64MB';
+
+-- AVG shares its partial sum and count with the other two calls, so the
+-- engine computes each aggregate of the first stage once for both.
+EXPLAIN (COSTS OFF)
+SELECT i.category, sum(f.price) AS price, avg(f.price) AS avg_price,
+       count(f.price) AS n
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1;
+
+SELECT i.category, sum(f.price) AS price, avg(f.price) AS avg_price,
+       count(f.price) AS n
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1;
+
+-- Each kind of partial result passed on without grouping, over NULL and
+-- filtered arguments.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AggregateExec"
+                   && @."Metric: skipped_aggregation_rows" > 0)')
+           AS stopped_grouping
+FROM pg_temp.explain_json($$
+SELECT i.category, count(*) AS n, count(f.quantity) AS quantities,
+       count(*) FILTER (WHERE f.quantity > 5) AS large,
+       sum(f.quantity) AS quantity, sum(f.total) AS total,
+       sum(f.amount) FILTER (WHERE f.quantity > 5) AS amount,
+       min(f.amount) AS low, max(f.total) AS high,
+       avg(f.quantity) AS avg_qty
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1
+$$) AS document(plan);
+
+SELECT i.category, count(*) AS n, count(f.quantity) AS quantities,
+       count(*) FILTER (WHERE f.quantity > 5) AS large,
+       sum(f.quantity) AS quantity, sum(f.total) AS total,
+       sum(f.amount) FILTER (WHERE f.quantity > 5) AS amount,
+       min(f.amount) AS low, max(f.total) AS high,
+       avg(f.quantity) AS avg_qty
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1;
+
+-- A work_mem too small for the groups makes the first stage emit the partial
+-- results it holds and start over, instead of spilling.
+SET work_mem = '256kB';
+
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AggregateExec"
+                   && @."Metric: early_emit_count" > 0)')
+           AS emitted_early
+FROM pg_temp.explain_json($$
+SELECT i.category, count(*) AS n, count(f.quantity) AS quantities,
+       sum(f.total) AS total, avg(f.quantity) AS avg_qty
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1
+$$) AS document(plan);
+
+SELECT i.category, count(*) AS n, count(f.quantity) AS quantities,
+       sum(f.total) AS total, avg(f.quantity) AS avg_qty
+FROM eager_probe AS f
+JOIN eager_probe_item AS i ON i.item_id = f.item_id
+JOIN eager_probe_day AS d ON d.day_id = f.day_id
+GROUP BY i.category
+ORDER BY 1;
+
+RESET work_mem;
+RESET max_parallel_workers_per_gather;
+SET lagodb.query_batch_rows = 2;
+
+DROP TABLE eager_probe_day;
+DROP TABLE eager_probe_item;
+DROP TABLE eager_probe;
+
 -- ============================================================================
 -- PARAM_EXTERN is bound when each query-offload execution begins.
 -- ============================================================================

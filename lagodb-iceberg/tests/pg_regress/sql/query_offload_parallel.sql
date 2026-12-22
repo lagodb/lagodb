@@ -5,8 +5,9 @@
 -- Iceberg tables: serial/parallel negotiation, distribution of source work
 -- groups, worker plan reconstruction through the physical codec (LagoDB
 -- UDFs, UDAFs and the pushed scan filters bound into planned tasks), parallel
--- joins, scan task splitting, hash-join dynamic filters, and the scan filters
--- each scan operator negotiates, asserted in serial and parallel mode.
+-- joins, scan task splitting, hash-join dynamic filters, the scan filters each
+-- scan operator negotiates, asserted in serial and parallel mode, and
+-- aggregation below a join.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_parallel.sql covers parallel admission, worker plan
@@ -213,6 +214,35 @@ SELECT key,
        sum((DATE '2000-01-01' + id - key) - DATE '2000-01-01') AS days
 FROM many_files
 WHERE id * 2 >= 2 AND DATE '2000-01-01' + id > DATE '2000-01-05'
+GROUP BY key ORDER BY key;
+
+-- The ranking functions run as LagoDB window UDFs, which every worker resolves
+-- by name for the window it computes over its partitions of key. Ordering by
+-- id % 3 leaves ties, so the three functions return different counts.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT key, sum(position) AS positions, sum(ranked) AS ranks,
+       sum(dense_ranked) AS dense_ranks
+FROM (
+    SELECT key,
+           row_number() OVER (PARTITION BY key ORDER BY id) AS position,
+           rank() OVER (PARTITION BY key ORDER BY id % 3) AS ranked,
+           dense_rank() OVER (PARTITION BY key ORDER BY id % 3) AS dense_ranked
+    FROM many_files
+) AS w
+GROUP BY key ORDER BY key
+$$, analyze_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Launched Workers:';
+
+SELECT key, sum(position) AS positions, sum(ranked) AS ranks,
+       sum(dense_ranked) AS dense_ranks
+FROM (
+    SELECT key,
+           row_number() OVER (PARTITION BY key ORDER BY id) AS position,
+           rank() OVER (PARTITION BY key ORDER BY id % 3) AS ranked,
+           dense_rank() OVER (PARTITION BY key ORDER BY id % 3) AS dense_ranked
+    FROM many_files
+) AS w
 GROUP BY key ORDER BY key;
 
 -- ============================================================================
@@ -491,6 +521,31 @@ WHERE ln ~ 'Execution Mode:|FilterExec:|TableScanExec:';
 SELECT count(*) AS rows, count(l.id) AS matched, sum(l.id) AS id_sum
 FROM one_file AS r
 LEFT JOIN many_files AS l ON l.key = r.key AND r.key <= 3;
+
+-- ============================================================================
+-- Aggregation below a join: the first stage is a partial aggregate each
+-- partition of many_files runs on its own, so one key leaves it in several
+-- rows, which the aggregation above the join combines. Each key of one_file
+-- has several rows, so the join repeats those partial results.
+-- ============================================================================
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT r.value > 1500 AS large, sum(l.id) AS id_sum, count(l.value) AS n,
+       avg(l.value) AS avg_value, max(l.amount) AS high
+FROM many_files AS l
+JOIN one_file AS r ON r.key = l.key
+GROUP BY 1
+ORDER BY 1
+$$, analyze_plan => true, verbose_plan => true, mask_local_memory => true) AS ln
+WHERE ln ~ 'Execution Mode:|AggregateExec: mode=';
+
+SELECT r.value > 1500 AS large, sum(l.id) AS id_sum, count(l.value) AS n,
+       avg(l.value) AS avg_value, max(l.amount) AS high
+FROM many_files AS l
+JOIN one_file AS r ON r.key = l.key
+GROUP BY 1
+ORDER BY 1;
 
 -- ============================================================================
 -- Cleanup

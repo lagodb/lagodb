@@ -3,12 +3,21 @@
 //! A level grouping the rows of joins can first aggregate the input of a
 //! join that every aggregate reads, by the columns the joins above it and
 //! the level's keys read, and finish the aggregation once the inputs are
-//! joined (`AggregateParts::split_eager`). Each joined row then stands for a
-//! group of input rows and carries their partial results, so the joins emit
-//! one row per group instead of one per input row. PostgreSQL's own eager
-//! aggregation does the same, and considers it only when the estimated
-//! average group is at least `min_eager_agg_group_size` rows, 8 by default
-//! (`runtime-config-query`); the tree uses that bound.
+//! joined (`AggregateParts::split_eager`). Each joined row then stands for
+//! input rows of one group and carries their partial results, so the joins
+//! emit a row per partial result instead of one per input row. PostgreSQL's
+//! own eager aggregation does the same, and considers it only when the
+//! estimated average group is at least `min_eager_agg_group_size` rows, 8 by
+//! default (`runtime-config-query`); the tree uses that bound.
+//!
+//! PostgreSQL then lets the costs of the paths decide; the tree does not
+//! compare them. The bound says little about several keys of one relation:
+//! without extended statistics, `estimate_num_groups` caps their groups at a
+//! tenth of its rows unless one key alone has more, so an unfiltered
+//! relation passes even when every row is a group of its own.
+//! The engine therefore decides while it runs: the first stage may emit a
+//! group in several rows, and stops grouping once its input proves not to
+//! reduce (`EagerAggregateRule`).
 //!
 //! The tree keeps PostgreSQL's join order. The aggregated input is the
 //! smallest subtree under the level's joins that emits every column the

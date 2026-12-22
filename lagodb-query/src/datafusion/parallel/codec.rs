@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_schema::Schema;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{AggregateUDF, ScalarUDF, WindowUDF};
+use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::DistributedConfig;
 use datafusion_proto::physical_plan::{
@@ -33,7 +33,6 @@ use crate::datafusion::join_planning::{
 use crate::datafusion::pg_arithmetic::{
     PgArithmeticOperator, PgDateArithmeticUdf, PgIntegerArithmeticUdf,
 };
-use crate::datafusion::pg_ranking;
 use crate::datafusion::physical_plan::CteScanInstanceExec;
 use crate::datafusion::table_scan::static_filters::{
     PushedFilterExplain, StaticFilterSummary,
@@ -495,24 +494,6 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
         }
         Err(DataFusionError::NotImplemented(format!(
             "LagoDB UDAF codec does not encode {}",
-            node.name(),
-        )))
-    }
-
-    fn try_decode_udwf(&self, name: &str, _buf: &[u8]) -> Result<Arc<WindowUDF>> {
-        pg_ranking::by_name(name).ok_or_else(|| {
-            DataFusionError::NotImplemented(format!(
-                "LagoDB UDWF {name:?} has no physical codec",
-            ))
-        })
-    }
-
-    fn try_encode_udwf(&self, node: &WindowUDF, _buf: &mut Vec<u8>) -> Result<()> {
-        if pg_ranking::by_name(node.name()).is_some() {
-            return Ok(());
-        }
-        Err(DataFusionError::NotImplemented(format!(
-            "LagoDB UDWF codec does not encode {}",
             node.name(),
         )))
     }

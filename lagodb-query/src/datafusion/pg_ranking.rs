@@ -62,14 +62,10 @@ pub(super) fn dense_rank() -> Arc<WindowUDF> {
     Arc::clone(&DENSE_RANK_UDWF)
 }
 
-/// The function a parallel plan names, for its physical codec.
-pub(super) fn by_name(name: &str) -> Option<Arc<WindowUDF>> {
-    match name {
-        ROW_NUMBER => Some(row_number()),
-        RANK => Some(rank()),
-        DENSE_RANK => Some(dense_rank()),
-        _ => None,
-    }
+/// Every ranking function, for the function registry of a session that
+/// decodes plans: a serialized plan carries only a function's name.
+pub(super) fn all() -> [Arc<WindowUDF>; 3] {
+    [row_number(), rank(), dense_rank()]
 }
 
 /// A DataFusion ranking function whose UInt64 counts are read as Int64.
