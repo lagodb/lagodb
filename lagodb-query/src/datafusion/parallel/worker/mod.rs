@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::SessionState;
 use datafusion_distributed::{
-    ChannelResolver, DistributedExt, Worker, WorkerQueryContext, WorkerSessionBuilder,
+    ChannelResolver, DistributedExt, Worker, WorkerPlanRewriteEvent,
+    WorkerPlanRewriteEventResponse, WorkerPlanRewriteHandler, WorkerQueryContext,
+    WorkerSessionBuilder,
 };
 use lagodb_core::query_contract::{TableScanRoute, TableScanRouteKind};
 use prost::Message;
@@ -28,6 +30,7 @@ use crate::datafusion::memory::{
     ParticipantMemoryRecorder, QueryExecutionLimits, TaskMemoryPool,
 };
 use crate::datafusion::pg_ranking;
+use crate::datafusion::physical_plan::RunningWindowRule;
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
 use crate::datafusion::spill::SharedFiles;
 use crate::datafusion::table_scan::PublishedBuildKeys;
@@ -244,6 +247,18 @@ struct TaskSessionBuilder {
     participant: Option<Arc<ParticipantMemoryRecorder>>,
 }
 
+/// The leader's plan crosses to a worker with DataFusion's window nodes, and no
+/// optimizer rule runs on the plan a worker decodes.
+#[async_trait::async_trait]
+impl WorkerPlanRewriteHandler for RunningWindowRule {
+    async fn handle(
+        &self,
+        ev: WorkerPlanRewriteEvent<'_>,
+    ) -> DataFusionResult<WorkerPlanRewriteEventResponse> {
+        Self::replace_windows(ev.plan).map(WorkerPlanRewriteEventResponse::new)
+    }
+}
+
 #[async_trait::async_trait]
 impl WorkerSessionBuilder for TaskSessionBuilder {
     async fn build_session_state(
@@ -277,6 +292,7 @@ impl WorkerSessionBuilder for TaskSessionBuilder {
                 self.sources.clone(),
                 self.ctes.clone(),
             ))
+            .with_distributed_worker_plan_rewrite_handler(RunningWindowRule)
             // The plan arrives after the session exists: the rewrite hook publishes
             // the task's memory limit, the finished hook reports its peaks.
             .with_distributed_worker_plan_rewrite_handler(memory.clone())

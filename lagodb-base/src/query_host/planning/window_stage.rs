@@ -12,8 +12,8 @@ use std::ffi::{c_int, c_void};
 use lagodb_core::expr::{ExprType, PgOrderingDirection};
 use lagodb_core::query_contract::OutputId;
 use lagodb_query::plan::{
-    AggCall, AggregateArguments, ScalarSemantics, WindowCall, WindowFrame,
-    WindowFunction, WindowOrderExpr,
+    AggCall, AggregateArguments, ExecutionExpr, ScalarSemantics, WindowCall,
+    WindowFrame, WindowFunction, WindowOrderExpr,
 };
 use pgrx::pg_sys;
 
@@ -407,14 +407,24 @@ impl<'a> WindowStageBuilder<'a> {
                 .ok()?,
             );
         }
-        WindowCall::try_new(
+        let call = WindowCall::try_new(
             window_function,
             partition_by.into_boxed_slice(),
             order_by.into_boxed_slice(),
             frame,
             output,
         )
-        .ok()
+        .ok()?;
+        // PostgreSQL computes a window's keys once, below its sort
+        // (`make_window_input_target`), and an argument once per row, in the
+        // window's order, for each of equal calls (`ExecInitWindowAgg`). The
+        // engine evaluates keys in the sort and again in the window, may
+        // evaluate an argument again for a later batch, and shares equal
+        // calls, so a window with a volatile one stays PostgreSQL's.
+        if call.expressions().any(ExecutionExpr::is_volatile) {
+            return None;
+        }
+        Some(call)
     }
 
     /// The admitted frame of `options`: from the partition's first row

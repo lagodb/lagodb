@@ -31,7 +31,7 @@ use datafusion::physical_plan::sorts::partitioned_topk::{
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 
 use crate::datafusion::compiler::DataFusionExpressionCompiler;
-use crate::plan::{QueryFragment, WindowFunction, WindowInputEstimate};
+use crate::plan::{WindowFunction, WindowInputEstimate, WindowNode};
 
 /// A filter's requirement that the input column at `column` be at most `rank`.
 #[derive(Debug, Clone, Copy)]
@@ -135,13 +135,13 @@ pub(in crate::datafusion) struct WindowTopNRule {
 }
 
 impl WindowTopNRule {
-    /// The rule for `fragment`, or `None` when it limits no rank.
-    pub(in crate::datafusion) fn for_fragment(
-        fragment: &QueryFragment,
+    /// The rule for a fragment with `windows`, or `None` when it limits no rank.
+    pub(in crate::datafusion) fn for_windows(
+        windows: &[&WindowNode],
         work_mem_bytes: usize,
     ) -> Option<Self> {
         let mut rankings = HashMap::new();
-        for window in fragment.windows() {
+        for window in windows {
             for call in window.calls() {
                 let kind = match call.function() {
                     WindowFunction::RowNumber => Some(WindowFnKind::RowNumber),

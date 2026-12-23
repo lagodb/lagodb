@@ -248,6 +248,19 @@ impl WindowCall {
         &self.order_by
     }
 
+    /// Every expression the call evaluates: the aggregate's argument and the
+    /// window's keys.
+    pub fn expressions(&self) -> impl Iterator<Item = &ExecutionExpr> {
+        let argument = match &self.function {
+            WindowFunction::Aggregate(call) => call.argument(),
+            _ => None,
+        };
+        argument
+            .into_iter()
+            .chain(self.partition_by.iter())
+            .chain(self.order_by.iter().map(WindowOrderExpr::expression))
+    }
+
     #[inline]
     pub const fn frame(&self) -> WindowFrame {
         self.frame

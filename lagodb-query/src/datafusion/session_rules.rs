@@ -15,7 +15,9 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 
 use super::join_planning::JoinSessionRules;
 use super::memory::QueryExecutionLimits;
-use super::physical_plan::{EagerAggregateRule, SerialCteRule, WindowTopNRule};
+use super::physical_plan::{
+    EagerAggregateRule, RunningWindowRule, SerialCteRule, WindowTopNRule,
+};
 use super::table_scan::PublishedBuildKeys;
 use crate::plan::QueryFragment;
 
@@ -108,13 +110,18 @@ impl<'a> QuerySessionRules<'a> {
         if let Some(eager) = EagerAggregateRule::for_fragment(self.fragment) {
             Self::insert_before_requirements(&mut physical_rules, Arc::new(eager));
         }
+        let windows = self.fragment.windows();
         if let Some(top_n) =
-            WindowTopNRule::for_fragment(self.fragment, self.limits.work_mem_bytes())
+            WindowTopNRule::for_windows(&windows, self.limits.work_mem_bytes())
         {
             Self::insert_before_requirements(&mut physical_rules, Arc::new(top_n));
         }
         if state.config().target_partitions() == 1 {
             Self::combine_serial_aggregates(&mut physical_rules);
+        }
+        // After the rules that plan DataFusion's window node.
+        if let Some(running) = RunningWindowRule::for_windows(&windows) {
+            physical_rules.push(Arc::new(running));
         }
         if self.fragment.has_ctes() {
             physical_rules

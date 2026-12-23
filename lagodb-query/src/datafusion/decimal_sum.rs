@@ -69,7 +69,7 @@ pub(super) fn numeric_overflow() -> DataFusionError {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct DecimalSum {
+pub(super) struct DecimalSum {
     signature: Signature,
 }
 

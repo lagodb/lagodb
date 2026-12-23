@@ -1,16 +1,18 @@
 --
 -- QUERY_OFFLOAD_WINDOWS
 --
--- Window aggregates, frames, window run conditions, bigint ranking functions
--- (row_number, rank, dense_rank), limits on a rank, ordering by NUMERIC
--- aggregates, and DISTINCT over windows for managed Iceberg query offload.
+-- Window aggregates, frames, running aggregates across batches, window run
+-- conditions, bigint ranking functions (row_number, rank, dense_rank), limits
+-- on a rank, ordering by NUMERIC aggregates, and DISTINCT over windows for
+-- managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_windows.sql covers window functions, frames, run
 --     conditions, limits on a rank, and DISTINCT-over-window on managed
 --     Iceberg tables.
 --   * query_offload_spill.sql covers rank limits against work_mem, and
---     query_offload_parallel.sql covers them in workers.
+--     query_offload_parallel.sql covers them and running aggregates in
+--     workers.
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING and derived
 --     grouped subqueries.
 --   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
@@ -307,6 +309,136 @@ ORDER BY warehouse;
 SELECT DISTINCT warehouse, sum(quantity) OVER (PARTITION BY warehouse) AS total
 FROM inventory
 ORDER BY warehouse;
+
+-- ============================================================================
+-- Running aggregates (ROWS UNBOUNDED PRECEDING) over batches of a few rows.
+-- ============================================================================
+
+-- Sensor 1 fills two batches, so sensor 2 starts with a batch; the NULL
+-- sensor starts within one. Sensor 1's amounts start with a NULL and have
+-- another in between, and sensor 2 has none.
+CREATE TABLE reading (
+    id integer,
+    sensor integer,
+    steps bigint,
+    amount numeric(7, 2),
+    level double precision
+) USING iceberg;
+INSERT INTO reading VALUES
+    (1, 1, NULL, NULL, NULL),
+    (2, 1, 9223372036854775807, 5.00, 0),
+    (3, 1, NULL, NULL, '-0'),
+    (4, 1, 1, -2.00, -1.5),
+    (5, 2, NULL, NULL, NULL),
+    (6, 2, NULL, NULL, 2.25),
+    (7, 2, NULL, NULL, 'NaN'),
+    (8, NULL, 10, 1.50, 1),
+    (9, NULL, -3, 0.25, NULL),
+    (10, NULL, NULL, NULL, 'NaN');
+SET lagodb.query_batch_rows = 2;
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT sensor, id,
+       count(*) OVER w AS n, count(amount) OVER w AS amounts,
+       sum(steps) OVER w AS steps, sum(amount) OVER w AS total,
+       min(amount) OVER w AS lowest, max(amount) OVER w AS highest
+FROM reading
+WINDOW w AS (PARTITION BY sensor ORDER BY id ROWS UNBOUNDED PRECEDING)
+ORDER BY sensor, id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (RunningWindowExec|BoundedWindowAggExec)';
+
+SELECT sensor, id,
+       count(*) OVER w AS n, count(amount) OVER w AS amounts,
+       sum(steps) OVER w AS steps, sum(amount) OVER w AS total,
+       min(amount) OVER w AS lowest, max(amount) OVER w AS highest
+FROM reading
+WINDOW w AS (PARTITION BY sensor ORDER BY id ROWS UNBOUNDED PRECEDING)
+ORDER BY sensor, id;
+
+-- One partition of all rows. NaN is the highest level, and makes every later
+-- sum NaN.
+SELECT id, level,
+       sum(level) OVER w AS total,
+       min(level) OVER w AS lowest, max(level) OVER w AS highest
+FROM reading
+WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING)
+ORDER BY id;
+
+-- A float key's partitions are those of equal bits: -0 ends the first batch
+-- and 0 starts the next, while the NaNs and the NULLs span two batches each.
+SELECT id, level, count(*) OVER (PARTITION BY level ORDER BY id
+                                 ROWS UNBOUNDED PRECEDING) AS n
+FROM reading
+ORDER BY id;
+
+-- In batches of four, -0 and 0 share the first batch and the NaNs the second.
+SET lagodb.query_batch_rows = 4;
+SELECT id, level, count(*) OVER (PARTITION BY level ORDER BY id
+                                 ROWS UNBOUNDED PRECEDING) AS n
+FROM reading
+ORDER BY id;
+SET lagodb.query_batch_rows = 2;
+
+-- A running sum of a grouped level's sums, in the wider type of those.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT sensor, id / 2 AS pair, sum(amount) AS amount,
+       sum(sum(amount)) OVER (PARTITION BY sensor ORDER BY id / 2
+                              ROWS UNBOUNDED PRECEDING) AS total
+FROM reading
+GROUP BY sensor, id / 2
+ORDER BY sensor, pair
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (RunningWindowExec|BoundedWindowAggExec)';
+
+SELECT sensor, id / 2 AS pair, sum(amount) AS amount,
+       sum(sum(amount)) OVER (PARTITION BY sensor ORDER BY id / 2
+                              ROWS UNBOUNDED PRECEDING) AS total
+FROM reading
+GROUP BY sensor, id / 2
+ORDER BY sensor, pair;
+
+-- PostgreSQL draws a value for each row once, in the window's order, so the
+-- window stays there.
+CREATE SEQUENCE reading_draw;
+SELECT pg_temp.explain_text($$
+SELECT id, sum(nextval('reading_draw')) OVER (ORDER BY id
+                                              ROWS UNBOUNDED PRECEDING) AS drawn
+FROM reading
+ORDER BY id
+$$);
+
+SELECT id, sum(nextval('reading_draw')) OVER (ORDER BY id
+                                              ROWS UNBOUNDED PRECEDING) AS drawn
+FROM reading
+ORDER BY id;
+DROP SEQUENCE reading_draw;
+
+-- An average in the same window leaves all of it to DataFusion's operator.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT sensor, id, sum(amount) OVER w AS total, avg(amount) OVER w AS average
+FROM reading
+WINDOW w AS (PARTITION BY sensor ORDER BY id ROWS UNBOUNDED PRECEDING)
+ORDER BY sensor, id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (RunningWindowExec|BoundedWindowAggExec)';
+DROP TABLE reading;
+
+-- A sum(numeric) that leaves 128 bits in the second batch, by the sum of the
+-- first, raises as the plain aggregate does.
+CREATE TABLE wide_reading (id integer, value numeric(38, 0)) USING iceberg;
+INSERT INTO wide_reading VALUES
+    (1, 90000000000000000000000000000000000000),
+    (2, 1),
+    (3, 90000000000000000000000000000000000000);
+SELECT id, sum(value) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS total
+FROM wide_reading
+ORDER BY id;
+DROP TABLE wide_reading;
+RESET lagodb.query_batch_rows;
 
 -- ============================================================================
 -- Ordering by a NUMERIC aggregate.

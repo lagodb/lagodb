@@ -4,6 +4,7 @@ mod cte;
 mod cte_scan;
 mod eager_aggregate;
 mod metrics_accumulator;
+mod running_window;
 mod window_topn;
 
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub(super) use cte::{SerialCteExec, SerialCteRule};
 pub(super) use cte_scan::{CteScanInstanceExec, CteScanInstancePlanner};
 pub(super) use eager_aggregate::EagerAggregateRule;
 pub(super) use metrics_accumulator::PhysicalPlanMetricsAccumulator;
+pub(super) use running_window::RunningWindowRule;
 pub(super) use window_topn::WindowTopNRule;
 
 /// Statement-scoped executable plan and current-instance metrics source.

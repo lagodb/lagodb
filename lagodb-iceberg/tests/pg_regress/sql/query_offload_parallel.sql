@@ -7,7 +7,7 @@
 -- UDFs, UDAFs and the pushed scan filters bound into planned tasks), parallel
 -- joins, scan task splitting, hash-join dynamic filters, the scan filters each
 -- scan operator negotiates, asserted in serial and parallel mode, limits on a
--- window's rank, and aggregation below a join.
+-- window's rank, running window aggregates, and aggregation below a join.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_parallel.sql covers parallel admission, worker plan
@@ -245,6 +245,28 @@ FROM (
            dense_rank() OVER (PARTITION BY key ORDER BY id % 3) AS dense_ranked
     FROM many_files
 ) AS w
+GROUP BY key ORDER BY key;
+
+-- Running aggregates: a worker computes DataFusion's maximum and LagoDB's
+-- checked sum over its partitions of key.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT key, sum(highest) AS highest, sum(total) AS totals
+FROM (
+    SELECT key, max(value) OVER w AS highest, sum(id::bigint) OVER w AS total
+    FROM many_files
+    WINDOW w AS (PARTITION BY key ORDER BY id ROWS UNBOUNDED PRECEDING)
+) AS running
+GROUP BY key ORDER BY key
+$$, analyze_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Launched Workers:';
+
+SELECT key, sum(highest) AS highest, sum(total) AS totals
+FROM (
+    SELECT key, max(value) OVER w AS highest, sum(id::bigint) OVER w AS total
+    FROM many_files
+    WINDOW w AS (PARTITION BY key ORDER BY id ROWS UNBOUNDED PRECEDING)
+) AS running
 GROUP BY key ORDER BY key;
 
 -- ============================================================================

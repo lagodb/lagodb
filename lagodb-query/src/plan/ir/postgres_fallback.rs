@@ -1,7 +1,7 @@
 //! PostgreSQL evaluator boundaries used by query-offload policy and EXPLAIN,
 //! and the volatile functions among them.
 
-use super::{ExecutionExpr, QueryFragment, QueryNode, WindowFunction};
+use super::{ExecutionExpr, QueryFragment, QueryNode};
 
 impl QueryFragment {
     /// Count PostgreSQL evaluator boundaries in the validated fragment.
@@ -79,17 +79,7 @@ impl QueryFragment {
             }
             QueryNode::Window(window) => {
                 for call in window.calls() {
-                    if let WindowFunction::Aggregate(aggregate) = call.function()
-                        && let Some(argument) = aggregate.argument()
-                    {
-                        visit(argument);
-                    }
-                    for expression in call.partition_by() {
-                        visit(expression);
-                    }
-                    for order in call.order_by() {
-                        visit(order.expression());
-                    }
+                    call.expressions().for_each(&mut *visit);
                 }
             }
             QueryNode::SetOperation(_)
