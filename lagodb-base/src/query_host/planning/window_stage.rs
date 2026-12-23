@@ -19,6 +19,7 @@ use pgrx::pg_sys;
 
 use super::expression::{ExpressionScope, OutputValue, QueryExpressionPlanner};
 use super::upper_catalog::UpperOutputCatalog;
+use super::window_input::WindowInputEstimator;
 
 pub(super) struct WindowStageBuilder<'a> {
     root: *mut pg_sys::PlannerInfo,
@@ -104,7 +105,10 @@ impl<'a> WindowStageBuilder<'a> {
     /// subquery and may remove those quals there
     /// (`find_window_run_conditions`, allpaths.c), so the level's rows are
     /// only those every condition passes; a monotonic condition that stops a
-    /// WindowAgg early filters exactly those rows.
+    /// WindowAgg early filters exactly those rows. The ranking calls of a level
+    /// with run conditions also get an estimate of the level's `input_rows`
+    /// window input rows, by which execution decides whether to keep only
+    /// those the conditions can pass.
     ///
     /// # Safety
     ///
@@ -112,12 +116,32 @@ impl<'a> WindowStageBuilder<'a> {
     pub(super) unsafe fn add_run_conditions(
         &mut self,
         expressions: &mut QueryExpressionPlanner,
+        input_rows: f64,
     ) -> Option<Vec<*mut pg_sys::Expr>> {
         let conditions = unsafe { Self::run_conditions(self.root) };
         for &condition in &conditions {
             unsafe { self.add_referenced_windows(expressions, condition.cast()) }?;
         }
+        if !conditions.is_empty() {
+            unsafe { self.estimate_ranking_inputs(input_rows) };
+        }
         Some(conditions)
+    }
+
+    unsafe fn estimate_ranking_inputs(&mut self, input_rows: f64) {
+        let parse = unsafe { &*(*self.root).parse };
+        let estimator = WindowInputEstimator::new(self.root, input_rows);
+        for (expression, call) in &mut self.calls {
+            let winref = unsafe { (*expression.cast::<pg_sys::WindowFunc>()).winref };
+            if let Some(estimate) = unsafe { Self::clauses(parse) }
+                .find(|clause| clause.winref == winref)
+                .and_then(|clause| unsafe {
+                    estimator.estimate(clause, call.function())
+                })
+            {
+                call.set_input_estimate(estimate);
+            }
+        }
     }
 
     /// PostgreSQL 15 and 16 keep each window clause's conditions as

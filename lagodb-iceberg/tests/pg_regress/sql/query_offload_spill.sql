@@ -8,8 +8,9 @@
 -- bucket resplitting, hot-key sort-merge fallback, CollectLeft broadcast
 -- overflow, and batched-hash toggle), admission and overdraft of hash join
 -- builds close to hash_mem, materialized CTE spilling, grouped and
--- ungrouped aggregates, cross joins, lagodb.query_offload_spill, and
--- temp_file_limit enforcement with session recovery.
+-- ungrouped aggregates, cross joins, limits on a window's rank,
+-- lagodb.query_offload_spill, and temp_file_limit enforcement with session
+-- recovery.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_spill.sql covers work_mem/hash_mem spilling, overdrafts,
@@ -804,8 +805,8 @@ FROM (SELECT n, total FROM totals
 SET work_mem = '64kB';
 
 -- ============================================================================
--- Aggregate spilling, aggregate and cross join overdraft, spill toggle,
--- temp_file_limit and recovery.
+-- Aggregate spilling, aggregate, cross join and ranked row overdraft, spill
+-- toggle, temp_file_limit and recovery.
 -- ============================================================================
 
 -- Groups that collect strings spill their lists and merge them again.
@@ -869,6 +870,40 @@ SELECT count(*), sum(length(a.payload || b.payload))
 FROM resplit AS a
 CROSS JOIN resplit AS b
 WHERE a.key <= 8 AND b.key > 248;
+
+-- The rows a rank limit keeps have no spill path either, so they replace the
+-- window's sort only when they are estimated to fit in work_mem: 300 rows of
+-- each note do, 2500 do not. Holding the 300 takes more than work_mem for the
+-- batches they arrive in.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT note, count(*), count(key) AS keys
+FROM (SELECT *, row_number() OVER (PARTITION BY note
+                                   ORDER BY key NULLS FIRST) AS position
+      FROM skew) AS ranked
+WHERE position <= 300
+GROUP BY note
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (PartitionedTopKExec|SortExec)';
+
+SELECT note, count(*), count(key) AS keys
+FROM (SELECT *, row_number() OVER (PARTITION BY note
+                                   ORDER BY key NULLS FIRST) AS position
+      FROM skew) AS ranked
+WHERE position <= 300
+GROUP BY note
+ORDER BY note COLLATE "C";
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT note, count(*), count(key) AS keys
+FROM (SELECT *, row_number() OVER (PARTITION BY note
+                                   ORDER BY key NULLS FIRST) AS position
+      FROM skew) AS ranked
+WHERE position <= 2500
+GROUP BY note
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (PartitionedTopKExec|SortExec)';
 
 -- Each spill run of this aggregate holds fewer groups than one batch of rows,
 -- so its batches are bounded by bytes, and reading them back stays within

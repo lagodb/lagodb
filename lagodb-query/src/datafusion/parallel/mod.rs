@@ -7,6 +7,7 @@ mod cte;
 mod host;
 mod lifecycle;
 mod metrics;
+mod partitioned_topk;
 mod provider;
 mod run;
 mod scalar;

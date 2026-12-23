@@ -36,38 +36,10 @@ impl QueryFragment {
 
 impl EagerStages {
     fn collect(&mut self, node: &QueryNode) {
-        match node {
-            QueryNode::Aggregate(aggregate) => {
-                self.aggregate(aggregate);
-                self.collect(aggregate.input());
-            }
-            QueryNode::Join(join) => {
-                self.collect(join.left());
-                self.collect(join.right());
-            }
-            QueryNode::Filter(filter) => {
-                for scalar in filter.scalars() {
-                    self.collect(scalar.input());
-                }
-                self.collect(filter.input());
-            }
-            QueryNode::Project(project) => self.collect(project.input()),
-            QueryNode::Window(window) => self.collect(window.input()),
-            QueryNode::Sort(sort) => self.collect(sort.input()),
-            QueryNode::Limit(limit) => self.collect(limit.input()),
-            QueryNode::SetOperation(operation) => {
-                for input in operation.inputs() {
-                    self.collect(input);
-                }
-            }
-            QueryNode::Cte(cte) => {
-                for definition in cte.definitions() {
-                    self.collect(definition.body());
-                }
-                self.collect(cte.input());
-            }
-            QueryNode::Scan(_) | QueryNode::CteScan(_) => {}
+        if let QueryNode::Aggregate(aggregate) = node {
+            self.aggregate(aggregate);
         }
+        node.for_each_input(&mut |input| self.collect(input));
     }
 
     fn aggregate(&mut self, aggregate: &AggregateNode) {

@@ -570,8 +570,9 @@ impl RelationTreePlanner {
                     .add_referenced_windows(&mut self.expressions, expression.cast())
             }?;
         }
+        let rows = input.node.estimated_rows();
         let run_conditions =
-            unsafe { windows.add_run_conditions(&mut self.expressions) }?;
+            unsafe { windows.add_run_conditions(&mut self.expressions, rows) }?;
         self.next_output = first_output + windows.output_count();
         let (calls, entries) = windows.into_parts();
         let catalog = UpperOutputCatalog::over(entries, input.catalog);
@@ -588,7 +589,6 @@ impl RelationTreePlanner {
                     return None;
                 }
             }
-            let rows = node.estimated_rows();
             node = RelationNode::Window {
                 input: Box::new(node),
                 calls,

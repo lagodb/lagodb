@@ -25,6 +25,7 @@ mod table_scan_filter;
 mod upper_candidate;
 mod upper_catalog;
 mod upper_plan;
+mod window_input;
 mod window_slot_labels;
 mod window_stage;
 

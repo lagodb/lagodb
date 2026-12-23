@@ -15,6 +15,7 @@ use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec,
 };
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
@@ -242,6 +243,7 @@ impl QueryExecutionLimits {
             // Both buffer their whole left input once for every partition.
             (self.work_mem_bytes, 1)
         } else if node.is::<SortExec>()
+            || node.is::<PartitionedTopKExec>()
             || node.is::<SortMergeJoinExec>()
             || node.is::<RepartitionExec>()
         {

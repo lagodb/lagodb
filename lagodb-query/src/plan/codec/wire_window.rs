@@ -9,7 +9,8 @@ use lagodb_core::query_contract::OutputId;
 use super::expression::ExecutionExprCodec;
 use super::{QueryPlanData, QueryPlanDataError};
 use crate::plan::ir::{
-    QueryNode, SortDirection, WindowCall, WindowFunction, WindowNode, WindowOrderExpr,
+    QueryNode, SortDirection, WindowCall, WindowFunction, WindowInputEstimate,
+    WindowNode, WindowOrderExpr,
 };
 
 const FUNCTION_ROW_NUMBER: i32 = 1;
@@ -68,6 +69,14 @@ impl QueryPlanData {
                     ))
                     .append_bool(order.nulls_first());
             });
+        }
+        let estimate = call.input_estimate();
+        writer.append_bool(estimate.is_some());
+        if let Some(estimate) = estimate {
+            writer
+                .append_i64(estimate.partitions().to_bits() as i64)
+                .append_i64(estimate.peers().to_bits() as i64)
+                .append_i32(estimate.width());
         }
     }
 
@@ -144,12 +153,21 @@ impl QueryPlanData {
                 .map_err(QueryPlanDataError::from)
             })?);
         }
-        Ok(WindowCall::try_new(
+        let mut call = WindowCall::try_new(
             function,
             partition_by.into_boxed_slice(),
             order_by.into_boxed_slice(),
             frame,
             output,
-        )?)
+        )?;
+        if reader.read_bool()? {
+            let partitions = f64::from_bits(reader.read_i64()? as u64);
+            let peers = f64::from_bits(reader.read_i64()? as u64);
+            let width = reader.read_i32()?;
+            call.set_input_estimate(WindowInputEstimate::try_new(
+                partitions, peers, width,
+            )?);
+        }
+        Ok(call)
     }
 }

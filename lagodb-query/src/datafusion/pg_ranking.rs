@@ -8,15 +8,9 @@
 //! unsigned bits are the same signed value, and each result is
 //! reinterpreted in place.
 //!
-//! DataFusion's `WindowTopN` rule (`enable_window_topn`, off by default and
-//! not enabled here) could serve a rank compared with a constant (`rk <= k`)
-//! with a per-partition heap (`PartitionedTopKExec`) instead of a sort of
-//! every row. It recognizes only DataFusion's own three functions
-//! (`supported_window_fn`, datafusion-physical-optimizer `window_topn.rs`),
-//! so it skips these, and when it emits the rank column itself it builds
-//! UInt64 values (`topk/mod.rs`), not the Int64 these declare. Enabling it
-//! needs both: a way for the rule to recognize a ranking kind, best added
-//! to DataFusion rather than copied into lagodb, and an Int64 rank column.
+//! DataFusion's `WindowTopN` rule (`enable_window_topn`, off by default)
+//! recognizes only DataFusion's own three functions, so LagoDB limits the
+//! input of a window under `rk <= k` by its own rule (`WindowTopNRule`).
 
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};

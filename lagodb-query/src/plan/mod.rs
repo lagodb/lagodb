@@ -29,7 +29,7 @@ pub use ir::{
     ScalarFunctionNotation, ScalarSemantics, ScalarSubquery, ScanNode,
     SetOperationKind, SetOperationNode, SortComparison, SortDirection, SortExpr,
     SortFamily, SortNode, SortOperator, WindowCall, WindowFrame, WindowFunction,
-    WindowNode, WindowOrderExpr,
+    WindowInputEstimate, WindowNode, WindowOrderExpr,
 };
 pub use lagodb_core::query_contract::OutputId;
 pub use layout::{QueryTupleLayout, QueryTupleSlot};

@@ -54,8 +54,6 @@ impl QueryFragment {
                 if let Some(expression) = join.on_filter() {
                     visit(expression);
                 }
-                Self::visit_node_expressions(join.left(), visit);
-                Self::visit_node_expressions(join.right(), visit);
             }
             QueryNode::Aggregate(aggregate) => {
                 for group in aggregate.groups() {
@@ -72,24 +70,11 @@ impl QueryFragment {
                         visit(order.expression());
                     }
                 }
-                Self::visit_node_expressions(aggregate.input(), visit);
             }
-            QueryNode::Filter(filter) => {
-                visit(filter.predicate());
-                for scalar in filter.scalars() {
-                    Self::visit_node_expressions(scalar.input(), visit);
-                }
-                Self::visit_node_expressions(filter.input(), visit);
-            }
+            QueryNode::Filter(filter) => visit(filter.predicate()),
             QueryNode::Project(project) => {
                 for expression in project.expressions() {
                     visit(expression.expression());
-                }
-                Self::visit_node_expressions(project.input(), visit);
-            }
-            QueryNode::SetOperation(operation) => {
-                for input in operation.inputs() {
-                    Self::visit_node_expressions(input, visit);
                 }
             }
             QueryNode::Window(window) => {
@@ -106,21 +91,13 @@ impl QueryFragment {
                         visit(order.expression());
                     }
                 }
-                Self::visit_node_expressions(window.input(), visit);
             }
-            QueryNode::Cte(cte) => {
-                for definition in cte.definitions() {
-                    Self::visit_node_expressions(definition.body(), visit);
-                }
-                Self::visit_node_expressions(cte.input(), visit);
-            }
-            QueryNode::CteScan(_) => {}
-            QueryNode::Sort(sort) => {
-                Self::visit_node_expressions(sort.input(), visit)
-            }
-            QueryNode::Limit(limit) => {
-                Self::visit_node_expressions(limit.input(), visit);
-            }
+            QueryNode::SetOperation(_)
+            | QueryNode::Cte(_)
+            | QueryNode::CteScan(_)
+            | QueryNode::Sort(_)
+            | QueryNode::Limit(_) => {}
         }
+        node.for_each_input(&mut |input| Self::visit_node_expressions(input, visit));
     }
 }

@@ -6,8 +6,8 @@
 -- groups, worker plan reconstruction through the physical codec (LagoDB
 -- UDFs, UDAFs and the pushed scan filters bound into planned tasks), parallel
 -- joins, scan task splitting, hash-join dynamic filters, the scan filters each
--- scan operator negotiates, asserted in serial and parallel mode, and
--- aggregation below a join.
+-- scan operator negotiates, asserted in serial and parallel mode, limits on a
+-- window's rank, and aggregation below a join.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_parallel.sql covers parallel admission, worker plan
@@ -654,6 +654,31 @@ WHERE ln ~ 'Execution Mode:|FilterExec:|TableScanExec:';
 SELECT count(*) AS rows, count(l.id) AS matched, sum(l.id) AS id_sum
 FROM one_file AS r
 LEFT JOIN many_files AS l ON l.key = r.key AND r.key <= 3;
+
+-- ============================================================================
+-- Limits on a rank: each worker keeps the best rows of its partitions by an
+-- operator it decodes from the physical codec. The planner chooses it by the
+-- statistics of many_files gathered above.
+-- ============================================================================
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT key, id, ranked
+FROM (
+    SELECT key, id, rank() OVER (PARTITION BY key ORDER BY id % 3, id DESC) AS ranked
+    FROM many_files
+) AS w
+WHERE ranked <= 2
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Launched Workers:|Details: PartitionedTopKExec';
+
+SELECT key, id, ranked
+FROM (
+    SELECT key, id, rank() OVER (PARTITION BY key ORDER BY id % 3, id DESC) AS ranked
+    FROM many_files
+) AS w
+WHERE ranked <= 2
+ORDER BY key, ranked;
 
 -- ============================================================================
 -- Aggregation below a join: the first stage is a partial aggregate each

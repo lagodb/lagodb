@@ -8,6 +8,7 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
 use datafusion_distributed::DistributedConfig;
 use datafusion_proto::physical_plan::{
     PhysicalExtensionCodec, PhysicalPlanDecodeContext,
@@ -21,6 +22,7 @@ use super::cte::{
     CteScanExec, CteScanInstanceProto, CteScanProto, CteStore, CteWriteExec,
     CteWriteProto,
 };
+use super::partitioned_topk::PartitionedTopKProto;
 use super::scalar::ScalarSlotUdf;
 use super::scan_exec::ParallelTableScanExec;
 use crate::HashJoinFallback;
@@ -44,11 +46,11 @@ use crate::plan::NullSensitiveAntiMode;
 use lagodb_core::query_contract::ScanId;
 
 /// Every plan node this codec owns, tagged by kind: the adaptive join, the
-/// NULL-sensitive anti join, a CTE write and a CTE reference each have one
-/// child.
+/// NULL-sensitive anti join, a CTE write, a CTE reference and a partitioned
+/// top-N each have one child.
 #[derive(Clone, PartialEq, Message)]
 struct LagoPlanProto {
-    #[prost(oneof = "lago_plan::Node", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "lago_plan::Node", tags = "1, 2, 3, 4, 5, 6, 7")]
     node: Option<lago_plan::Node>,
 }
 
@@ -67,6 +69,8 @@ mod lago_plan {
         CteScan(super::CteScanProto),
         #[prost(message, tag = "6")]
         CteScanInstance(super::CteScanInstanceProto),
+        #[prost(message, tag = "7")]
+        PartitionedTopK(super::PartitionedTopKProto),
     }
 }
 
@@ -369,6 +373,12 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
             (Some(lago_plan::Node::CteScanInstance(scan)), [input]) => {
                 Ok(scan.decode_plan(input))
             }
+            (Some(lago_plan::Node::PartitionedTopK(topk)), [input]) => topk
+                .decode_plan(
+                    input,
+                    &PhysicalPlanDecodeContext::new(ctx, self),
+                    proto_converter,
+                ),
             (None, _) => Err(proto_error("LagoDB plan node is empty")),
             _ => Err(proto_error(format!(
                 "LagoDB plan node does not take {} inputs",
@@ -403,6 +413,12 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
             lago_plan::Node::CteScan(CteScanProto::encode_plan(scan)?)
         } else if let Some(scan) = node.downcast_ref::<CteScanInstanceExec>() {
             lago_plan::Node::CteScanInstance(CteScanInstanceProto::encode_plan(scan))
+        } else if let Some(topk) = node.downcast_ref::<PartitionedTopKExec>() {
+            lago_plan::Node::PartitionedTopK(PartitionedTopKProto::encode_plan(
+                topk,
+                self,
+                proto_converter,
+            )?)
         } else {
             return Err(DataFusionError::NotImplemented(format!(
                 "LagoDB physical codec does not encode {}",

@@ -6,7 +6,8 @@ use pgrx::pg_sys;
 
 use super::ordering::{OrderingSemantics, SortDirection};
 use super::{
-    AggCall, AggregateKind, ExecutionExpr, QueryNode, QueryPlanError, RowEstimate,
+    AggCall, AggregateKind, ExecutionExpr, QueryFragment, QueryNode, QueryPlanError,
+    RowEstimate,
 };
 
 /// A window function: a ranking function, or an aggregate over the frame.
@@ -127,6 +128,49 @@ impl WindowFrame {
     }
 }
 
+/// PostgreSQL's estimate of the rows a ranking window reads, as far as a limit
+/// on the rank depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowInputEstimate {
+    partitions: RowEstimate,
+    peers: RowEstimate,
+    width: i32,
+}
+
+impl WindowInputEstimate {
+    /// Rows of `width` bytes in `partitions` partitions, of which `peers` on
+    /// average rank equal: one for ROW_NUMBER, and for RANK those sharing the
+    /// value of the window's ORDER BY.
+    pub fn try_new(
+        partitions: f64,
+        peers: f64,
+        width: i32,
+    ) -> Result<Self, QueryPlanError> {
+        Ok(Self {
+            partitions: RowEstimate::try_new(partitions)?,
+            peers: RowEstimate::try_new(peers)?,
+            width,
+        })
+    }
+
+    #[inline]
+    pub const fn partitions(&self) -> f64 {
+        self.partitions.get()
+    }
+
+    #[inline]
+    pub const fn peers(&self) -> f64 {
+        self.peers.get()
+    }
+
+    /// The width with every key the window reads, which the node's output may
+    /// not have.
+    #[inline]
+    pub const fn width(&self) -> i32 {
+        self.width
+    }
+}
+
 /// One window function call with its window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowCall {
@@ -135,6 +179,8 @@ pub struct WindowCall {
     order_by: Box<[WindowOrderExpr]>,
     frame: WindowFrame,
     output: OutputId,
+    /// Known for a ROW_NUMBER or RANK whose query limits a rank.
+    input_estimate: Option<WindowInputEstimate>,
 }
 
 impl WindowCall {
@@ -174,7 +220,17 @@ impl WindowCall {
             order_by,
             frame,
             output,
+            input_estimate: None,
         })
+    }
+
+    pub const fn set_input_estimate(&mut self, estimate: WindowInputEstimate) {
+        self.input_estimate = Some(estimate);
+    }
+
+    #[inline]
+    pub const fn input_estimate(&self) -> Option<WindowInputEstimate> {
+        self.input_estimate
     }
 
     #[inline]
@@ -281,5 +337,21 @@ impl WindowNode {
     #[inline]
     pub const fn estimated_width(&self) -> i32 {
         self.estimated_width
+    }
+}
+
+impl QueryFragment {
+    /// Every window node of the fragment.
+    pub(crate) fn windows(&self) -> Vec<&WindowNode> {
+        let mut windows = Vec::new();
+        Self::collect_windows(self.root(), &mut windows);
+        windows
+    }
+
+    fn collect_windows<'a>(node: &'a QueryNode, windows: &mut Vec<&'a WindowNode>) {
+        if let QueryNode::Window(window) = node {
+            windows.push(window);
+        }
+        node.for_each_input(&mut |input| Self::collect_windows(input, windows));
     }
 }

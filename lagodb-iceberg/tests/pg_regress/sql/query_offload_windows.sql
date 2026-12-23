@@ -2,12 +2,15 @@
 -- QUERY_OFFLOAD_WINDOWS
 --
 -- Window aggregates, frames, window run conditions, bigint ranking functions
--- (row_number, rank, dense_rank), ordering by NUMERIC aggregates, and DISTINCT
--- over windows for managed Iceberg query offload.
+-- (row_number, rank, dense_rank), limits on a rank, ordering by NUMERIC
+-- aggregates, and DISTINCT over windows for managed Iceberg query offload.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_windows.sql covers window functions, frames, run
---     conditions, and DISTINCT-over-window on managed Iceberg tables.
+--     conditions, limits on a rank, and DISTINCT-over-window on managed
+--     Iceberg tables.
+--   * query_offload_spill.sql covers rank limits against work_mem, and
+--     query_offload_parallel.sql covers them in workers.
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING and derived
 --     grouped subqueries.
 --   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
@@ -89,6 +92,134 @@ FROM (
 ) AS ranked
 WHERE rk = 1
 ORDER BY warehouse, item_id;
+
+-- ============================================================================
+-- Limits on a rank: only the rows that can pass are kept of each partition,
+-- instead of sorting all of them.
+-- ============================================================================
+
+-- Five partitions of 80 rows, one of them NULL. Ten consecutive ids share a
+-- score, two of them in each partition, and all rows share the round.
+CREATE TABLE score (
+    id integer,
+    grp integer,
+    score integer,
+    round integer
+) USING iceberg;
+INSERT INTO score
+SELECT g, NULLIF(g % 5, 0), g / 10, 1
+FROM generate_series(1, 400) AS g;
+ANALYZE score;
+
+-- RANK keeps the peers of the last row within the limit: the third and fourth
+-- row of a partition both rank third.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT grp, id, score, rk
+FROM (SELECT *, rank() OVER (PARTITION BY grp ORDER BY score DESC) AS rk
+      FROM score) AS ranked
+WHERE rk <= 3
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (PartitionedTopKExec|SortExec)';
+
+SELECT grp, id, score, rk
+FROM (SELECT *, rank() OVER (PARTITION BY grp ORDER BY score DESC) AS rk
+      FROM score) AS ranked
+WHERE rk <= 3
+ORDER BY grp, id;
+
+-- A row number limit with the other ranking functions of the same window: the
+-- rows kept determine their values too.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT *
+FROM (SELECT grp, score,
+             row_number() OVER w AS position,
+             rank() OVER w AS rk,
+             dense_rank() OVER w AS drk
+      FROM score
+      WINDOW w AS (PARTITION BY grp ORDER BY score)) AS ranked
+WHERE 4 > position
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (PartitionedTopKExec|SortExec)';
+
+SELECT *
+FROM (SELECT grp, score,
+             row_number() OVER w AS position,
+             rank() OVER w AS rk,
+             dense_rank() OVER w AS drk
+      FROM score
+      WINDOW w AS (PARTITION BY grp ORDER BY score)) AS ranked
+WHERE 4 > position
+ORDER BY grp, position;
+
+-- The partition key is a grouping key of ROLLUP, whose number of values
+-- PostgreSQL does not see through the subquery. A group's total ranks first and
+-- two of its ids share the second rank. The grand total falls into the
+-- partition of the NULL key, whose own total then ranks second.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT grp, id, total, rk
+FROM (SELECT *, rank() OVER (PARTITION BY grp ORDER BY total DESC) AS rk
+      FROM (SELECT grp, id, sum(score) AS total
+            FROM score
+            GROUP BY ROLLUP (grp, id)) AS totals) AS ranked
+WHERE rk <= 2
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (PartitionedTopKExec|SortExec)';
+
+SELECT grp, id, total, rk
+FROM (SELECT *, rank() OVER (PARTITION BY grp ORDER BY total DESC) AS rk
+      FROM (SELECT grp, id, sum(score) AS total
+            FROM score
+            GROUP BY ROLLUP (grp, id)) AS totals) AS ranked
+WHERE rk <= 2
+ORDER BY grp, rk, id;
+
+-- Limits that keep most rows, though PostgreSQL's estimate of the window's keys
+-- says otherwise, leave the sort in place. PostgreSQL takes an aggregate
+-- without arguments for one value, so the number of partitions is unknown.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT size, score
+FROM (SELECT score, count(*) AS size,
+             row_number() OVER (PARTITION BY count(*) ORDER BY score) AS position
+      FROM score
+      GROUP BY score) AS ranked
+WHERE position <= 1
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (PartitionedTopKExec|SortExec)';
+
+-- The partition key comes first in ORDER BY too, and the key after it is the
+-- same in all rows, so each partition is one group of peers.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT grp, id
+FROM (SELECT grp, id, rank() OVER (PARTITION BY grp ORDER BY grp, round) AS rk
+      FROM score) AS ranked
+WHERE rk <= 1
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: (PartitionedTopKExec|SortExec)';
+
+-- Windows that need every row: another function of the window reads rows after
+-- the current one, and ordering by the partition key makes all rows peers.
+SELECT grp, id, highest
+FROM (SELECT grp, id,
+             row_number() OVER (PARTITION BY grp ORDER BY id) AS position,
+             max(id) OVER (PARTITION BY grp ORDER BY id
+                           ROWS BETWEEN UNBOUNDED PRECEDING
+                                    AND UNBOUNDED FOLLOWING) AS highest
+      FROM score) AS ranked
+WHERE position <= 1
+ORDER BY grp;
+
+SELECT grp, count(*)
+FROM (SELECT grp, rank() OVER (PARTITION BY grp ORDER BY grp) AS rk
+      FROM score) AS ranked
+WHERE rk <= 1
+GROUP BY grp
+ORDER BY grp;
+DROP TABLE score;
 
 -- ============================================================================
 -- Top-level, ungrouped-subquery, and non-run-condition window queries.

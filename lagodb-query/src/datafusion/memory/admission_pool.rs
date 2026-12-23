@@ -149,6 +149,8 @@ impl ConsumerPolicy {
         // to a whole batch of rows.
         if name.starts_with("AggregateStream[")
             || name.starts_with("TopK[")
+            || name.starts_with("PartitionedTopK[")
+            || name.starts_with("PartitionedTopKRank[")
             || name == "CrossJoinExec"
         {
             return Self::VerifiedUnspillable {

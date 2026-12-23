@@ -42,7 +42,8 @@ pub use semantics::{
 pub use set_operation::{SetOperationKind, SetOperationNode};
 pub use sort::{SortExpr, SortNode};
 pub use window::{
-    WindowCall, WindowFrame, WindowFunction, WindowNode, WindowOrderExpr,
+    WindowCall, WindowFrame, WindowFunction, WindowInputEstimate, WindowNode,
+    WindowOrderExpr,
 };
 
 use lagodb_core::expr::ColumnRef;
@@ -285,6 +286,42 @@ pub enum QueryNode {
     Limit(LimitNode),
 }
 
+impl QueryNode {
+    /// Call `visit` with each node directly below this one: a Filter's scalar
+    /// subqueries and a Cte's definitions before the input reading them.
+    pub(crate) fn for_each_input<'a>(&'a self, visit: &mut dyn FnMut(&'a Self)) {
+        match self {
+            Self::Scan(_) | Self::CteScan(_) => {}
+            Self::Join(join) => {
+                visit(join.left());
+                visit(join.right());
+            }
+            Self::Aggregate(aggregate) => visit(aggregate.input()),
+            Self::Filter(filter) => {
+                for scalar in filter.scalars() {
+                    visit(scalar.input());
+                }
+                visit(filter.input());
+            }
+            Self::Project(project) => visit(project.input()),
+            Self::SetOperation(operation) => {
+                for input in operation.inputs() {
+                    visit(input);
+                }
+            }
+            Self::Window(window) => visit(window.input()),
+            Self::Cte(cte) => {
+                for definition in cte.definitions() {
+                    visit(definition.body());
+                }
+                visit(cte.input());
+            }
+            Self::Sort(sort) => visit(sort.input()),
+            Self::Limit(limit) => visit(limit.input()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryFragment {
     root: QueryNode,
@@ -336,35 +373,12 @@ impl QueryFragment {
     }
 
     fn contains_having_filter(node: &QueryNode) -> bool {
-        match node {
-            QueryNode::Scan(_) => false,
-            QueryNode::Filter(filter) => {
-                filter.is_having() || Self::contains_having_filter(filter.input())
-            }
-            QueryNode::Join(join) => {
-                Self::contains_having_filter(join.left())
-                    || Self::contains_having_filter(join.right())
-            }
-            QueryNode::Aggregate(aggregate) => {
-                Self::contains_having_filter(aggregate.input())
-            }
-            QueryNode::Sort(sort) => Self::contains_having_filter(sort.input()),
-            QueryNode::Limit(limit) => Self::contains_having_filter(limit.input()),
-            QueryNode::Project(project) => {
-                Self::contains_having_filter(project.input())
-            }
-            QueryNode::SetOperation(operation) => {
-                operation.inputs().iter().any(Self::contains_having_filter)
-            }
-            QueryNode::Window(window) => Self::contains_having_filter(window.input()),
-            QueryNode::Cte(cte) => {
-                cte.definitions()
-                    .iter()
-                    .any(|definition| Self::contains_having_filter(definition.body()))
-                    || Self::contains_having_filter(cte.input())
-            }
-            QueryNode::CteScan(_) => false,
-        }
+        let mut found =
+            matches!(node, QueryNode::Filter(filter) if filter.is_having());
+        node.for_each_input(&mut |input| {
+            found = found || Self::contains_having_filter(input);
+        });
+        found
     }
 
     pub fn scan(&self, scan: ScanId) -> Option<&ScanNode> {
@@ -372,30 +386,15 @@ impl QueryFragment {
     }
 
     fn find_scan(node: &QueryNode, scan: ScanId) -> Option<&ScanNode> {
-        match node {
-            QueryNode::Scan(node) => (node.scan() == scan).then_some(node),
-            QueryNode::Join(node) => Self::find_scan(node.left(), scan)
-                .or_else(|| Self::find_scan(node.right(), scan)),
-            QueryNode::Aggregate(node) => Self::find_scan(node.input(), scan),
-            QueryNode::Filter(node) => node
-                .scalars()
-                .iter()
-                .find_map(|scalar| Self::find_scan(scalar.input(), scan))
-                .or_else(|| Self::find_scan(node.input(), scan)),
-            QueryNode::Project(node) => Self::find_scan(node.input(), scan),
-            QueryNode::Sort(node) => Self::find_scan(node.input(), scan),
-            QueryNode::Limit(node) => Self::find_scan(node.input(), scan),
-            QueryNode::SetOperation(node) => node
-                .inputs()
-                .iter()
-                .find_map(|input| Self::find_scan(input, scan)),
-            QueryNode::Window(node) => Self::find_scan(node.input(), scan),
-            QueryNode::Cte(node) => node
-                .definitions()
-                .iter()
-                .find_map(|definition| Self::find_scan(definition.body(), scan))
-                .or_else(|| Self::find_scan(node.input(), scan)),
-            QueryNode::CteScan(_) => None,
+        if let QueryNode::Scan(node) = node {
+            return (node.scan() == scan).then_some(node);
         }
+        let mut found = None;
+        node.for_each_input(&mut |input| {
+            if found.is_none() {
+                found = Self::find_scan(input, scan);
+            }
+        });
+        found
     }
 }
