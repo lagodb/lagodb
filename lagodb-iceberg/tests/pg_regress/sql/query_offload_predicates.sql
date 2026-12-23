@@ -4,7 +4,8 @@
 -- Query-offload runtime predicate adapters, Iceberg reader row filtering
 -- (Actual Input Rows before DataFusion residual evaluation), Arrow
 -- representation admission boundaries (LargeBinary vs. FixedSizeBinary and
--- V3 Timestamp(Nanosecond)), and date comparisons with folded timestamp bounds.
+-- V3 Timestamp(Nanosecond)), string filters on dictionary-encoded columns, and
+-- date comparisons with folded timestamp bounds.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_predicates.sql covers both foreign (fdw_predicates,
@@ -218,6 +219,45 @@ SELECT count(*) FROM nanos
 WHERE (CASE WHEN id = 6 THEN ts ELSE TIMESTAMP '1600-01-01' END) IS NOT NULL;
 SELECT count(*) FROM nanos
 WHERE (CASE WHEN id = 6 THEN ts ELSE TIMESTAMP '1600-01-01' END) IS NOT NULL;
+
+--
+-- String filters on dictionary-encoded columns
+--
+
+-- Every file has its own dictionary and NULLs in the filtered columns.
+CREATE TABLE shipments (id integer, mode char(10), status text) USING iceberg;
+INSERT INTO shipments VALUES
+    (1, 'MAIL', 'open'), (2, 'SHIP', 'closed'), (3, 'AIR', NULL),
+    (4, NULL, 'open'), (5, 'RAIL', 'opened');
+INSERT INTO shipments VALUES
+    (6, 'TRUCK', NULL), (7, 'SHIP', 'lost'), (8, 'MAIL', 'open'),
+    (9, NULL, NULL), (10, 'AIR', 'closed');
+
+-- The reader returns only matching rows, and the filtered column as a string.
+SELECT pg_temp.explain_text(
+    'SELECT mode, count(*) FROM shipments WHERE mode IN (''MAIL'', ''SHIP'') GROUP BY mode ORDER BY mode',
+    analyze_plan => true, mask_local_memory => true
+);
+SELECT mode, count(*) FROM shipments
+WHERE mode IN ('MAIL', 'SHIP') GROUP BY mode ORDER BY mode;
+
+-- NULL rows match an explicit NULL test.
+SELECT pg_temp.explain_text(
+    'SELECT status, sum(id) FROM shipments WHERE status IS NULL OR status = ''closed'' GROUP BY status ORDER BY status',
+    analyze_plan => true, mask_local_memory => true
+);
+SELECT status, sum(id) FROM shipments
+WHERE status IS NULL OR status = 'closed' GROUP BY status ORDER BY status;
+
+-- Two filtered columns: the prefix also matches 'opened', and a NULL mode does
+-- not satisfy the inequality.
+SELECT pg_temp.explain_text(
+    'SELECT mode, status, sum(id) FROM shipments WHERE status LIKE ''open%'' AND mode <> ''MAIL'' GROUP BY mode, status ORDER BY mode, status',
+    analyze_plan => true, mask_local_memory => true
+);
+SELECT mode, status, sum(id) FROM shipments
+WHERE status LIKE 'open%' AND mode <> 'MAIL'
+GROUP BY mode, status ORDER BY mode, status;
 
 --
 -- Date comparisons with folded timestamp bounds
