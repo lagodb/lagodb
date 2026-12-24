@@ -44,12 +44,19 @@
 //! A conjunct reaching a table scan joins the scan's own filter, so the
 //! provider prunes by it too; EXPLAIN shows it as the scan's Derived Filter.
 //! The estimates stay PostgreSQL's for the unfiltered CTE.
+//!
+//! The joins above the references imply a condition too, which filters the
+//! body with a semijoin (`join_keys`).
+
+mod join_keys;
 
 use lagodb_core::query_contract::{CteId, OutputId};
 use lagodb_query::plan::{ExecutionExpr, SetOperationKind};
 use pgrx::pg_sys;
 
 use super::node::RelationNode;
+
+pub(super) use join_keys::ReferenceJoins;
 
 /// The leaf filters of the references to one CTE, each by CTE column
 /// position: the conjuncts that read only that column, rebound to the CTE
@@ -147,26 +154,12 @@ impl ReferenceFilters {
     fn derived_conjuncts(&self) -> Vec<Conjunct> {
         let mut conjuncts = Vec::new();
         for (position, column) in self.columns.iter().enumerate() {
-            let mut disjuncts: Vec<ExecutionExpr> = Vec::new();
-            for reference in &self.references {
-                let restriction = match reference[position].as_slice() {
-                    [] => {
-                        disjuncts.clear();
-                        break;
-                    }
-                    [single] => single.clone(),
-                    several => {
-                        ExecutionExpr::And(several.to_vec().into_boxed_slice())
-                    }
-                };
-                if !disjuncts.contains(&restriction) {
-                    disjuncts.push(restriction);
-                }
-            }
-            let predicate = match disjuncts.len() {
-                0 => continue,
-                1 => disjuncts.remove(0),
-                _ => ExecutionExpr::Or(disjuncts.into_boxed_slice()),
+            let Some(predicate) = any_reference(
+                self.references
+                    .iter()
+                    .map(|reference| reference[position].clone()),
+            ) else {
+                continue;
             };
             conjuncts.push(Conjunct {
                 predicate,
@@ -174,6 +167,29 @@ impl ReferenceFilters {
             });
         }
         conjuncts
+    }
+}
+
+/// The disjunction over `references` of the conjunction of each one's
+/// conjuncts, with equal disjuncts kept once. `None` when a reference has no
+/// conjunct.
+fn any_reference(
+    references: impl IntoIterator<Item = Vec<ExecutionExpr>>,
+) -> Option<ExecutionExpr> {
+    let mut disjuncts: Vec<ExecutionExpr> = Vec::new();
+    for mut conjuncts in references {
+        let restriction = match conjuncts.len() {
+            0 => return None,
+            1 => conjuncts.remove(0),
+            _ => ExecutionExpr::And(conjuncts.into_boxed_slice()),
+        };
+        if !disjuncts.contains(&restriction) {
+            disjuncts.push(restriction);
+        }
+    }
+    match disjuncts.len() {
+        0 | 1 => disjuncts.pop(),
+        _ => Some(ExecutionExpr::Or(disjuncts.into_boxed_slice())),
     }
 }
 

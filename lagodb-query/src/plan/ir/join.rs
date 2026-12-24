@@ -369,6 +369,7 @@ pub struct JoinNode {
     null_aware: bool,
     mark_filter: Option<MarkFilter>,
     mark_output: Option<OutputId>,
+    prefers_right_build: bool,
     estimated_key_rows: RowEstimate,
     estimated_rows: RowEstimate,
 }
@@ -400,6 +401,7 @@ impl JoinNode {
             null_aware: false,
             mark_filter: None,
             mark_output: None,
+            prefers_right_build: false,
             estimated_key_rows: RowEstimate::try_new(estimated_key_rows)?,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
         })
@@ -421,6 +423,7 @@ impl JoinNode {
             null_aware: true,
             mark_filter: None,
             mark_output: None,
+            prefers_right_build: false,
             estimated_key_rows: RowEstimate::try_new(estimated_key_rows)?,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
         })
@@ -453,6 +456,7 @@ impl JoinNode {
             null_aware: false,
             mark_filter: Some(filter),
             mark_output: None,
+            prefers_right_build: false,
             estimated_key_rows: RowEstimate::try_new(estimated_key_rows)?,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
         })
@@ -483,9 +487,25 @@ impl JoinNode {
             null_aware: false,
             mark_filter: None,
             mark_output: Some(mark_output),
+            prefers_right_build: false,
             estimated_key_rows: RowEstimate::try_new(estimated_key_rows)?,
             estimated_rows: RowEstimate::try_new(estimated_rows)?,
         })
+    }
+
+    /// This join with its right input as the preferred hash join build input.
+    #[must_use]
+    pub const fn with_right_build_preference(mut self, prefers: bool) -> Self {
+        self.prefers_right_build = prefers;
+        self
+    }
+
+    /// Whether a hash join should build the right input even where it is the
+    /// larger one, because PostgreSQL chose to hash it. Without the preference
+    /// the engine builds the smaller input.
+    #[inline]
+    pub const fn prefers_right_build(&self) -> bool {
+        self.prefers_right_build
     }
 
     #[inline]

@@ -15,10 +15,11 @@ use crate::plan::ir::JoinNode;
 /// places that input in the first/left build role. JoinSelection compares
 /// `total_byte_size`, which `PlanStatisticsProvider` derives from these same IR
 /// sizes, so a pruning projection above a nested join is the only input it can
-/// see as narrower. A NULL-sensitive anti join always builds its subquery,
-/// the right input: LagoDB restores that side after JoinSelection.
+/// see as narrower. After it, LagoDB builds the right input of a join that
+/// prefers it (`JoinNode::prefers_right_build`), and of a NULL-sensitive anti
+/// join, which always builds its subquery.
 ///
-/// Both choices rest on PostgreSQL's row estimates. For a multi-key
+/// These choices rest on PostgreSQL's row estimates. For a multi-key
 /// equijoin PostgreSQL multiplies the keys' selectivities, because extended
 /// statistics do not apply to join clauses, and corrects that only through a
 /// foreign key, which Iceberg relations cannot declare. Correlated keys can
@@ -40,6 +41,7 @@ struct OverflowCost {
 impl JoinCostInputs {
     fn select(join: &JoinNode, left: PlanEstimate, right: PlanEstimate) -> Self {
         if join.null_sensitive_anti_mode().is_some()
+            || join.prefers_right_build()
             || right.byte_size() < left.byte_size()
         {
             Self {

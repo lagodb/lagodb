@@ -83,6 +83,7 @@ impl QueryPlanData {
                     .append_i32(NODE_JOIN)
                     .append_i32(join.join_type().wire_id())
                     .append_bool(join.null_aware())
+                    .append_bool(join.prefers_right_build())
                     .append_i64(join.estimated_key_rows().to_bits() as i64)
                     .append_i64(join.estimated_rows().to_bits() as i64)
                     .append_nested(|input| Self::encode_node(join.left(), input))
@@ -291,6 +292,7 @@ impl QueryPlanData {
                 let join_type = JoinType::from_wire_id(raw_type)
                     .ok_or(QueryPlanDataError::UnknownJoinType { found: raw_type })?;
                 let null_aware = reader.read_bool()?;
+                let prefers_right_build = reader.read_bool()?;
                 let estimated_key_rows = f64::from_bits(reader.read_i64()? as u64);
                 let estimated_rows = f64::from_bits(reader.read_i64()? as u64);
                 let left = reader.read_nested(|record| {
@@ -393,7 +395,9 @@ impl QueryPlanData {
                     )?,
                     _ => return Err(QueryPlanError::UnsupportedTopology.into()),
                 };
-                Ok(QueryNode::Join(join))
+                Ok(QueryNode::Join(
+                    join.with_right_build_preference(prefers_right_build),
+                ))
             }
             NODE_FILTER => {
                 let estimated_rows = f64::from_bits(reader.read_i64()? as u64);

@@ -77,10 +77,12 @@ impl AggregateParts {
             .map(GroupExpr::expression)
     }
 
-    /// The number of grouping sets, when the node has them.
-    pub(super) fn grouping_set_count(&self) -> Option<usize> {
+    /// The number of grouping sets the engine groups every input row by, `None`
+    /// when it groups each input row once.
+    pub(super) fn grouping_set_passes(&self) -> Option<usize> {
         self.grouping_sets
             .as_ref()
+            .filter(|grouping_sets| grouping_sets.cascade(&self.aggregates).is_none())
             .map(|grouping_sets| grouping_sets.sets().len())
     }
 

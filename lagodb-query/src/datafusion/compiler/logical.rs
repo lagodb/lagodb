@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use datafusion::common::{Column, DataFusionError};
 use datafusion::functions::string::expr_fn::rtrim;
+use datafusion::logical_expr::utils::split_conjunction_owned;
 use datafusion::logical_expr::{
     Expr, JoinType as DataFusionJoinType, LogicalPlan, LogicalPlanBuilder, lit,
 };
@@ -196,7 +197,20 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                     );
                 }
                 if let Some(filter) = join.on_filter() {
-                    on.push(expressions.compile(filter)?);
+                    // DataFusion makes any equality between the two sides a
+                    // hash key, which it evaluates once per input row. As a
+                    // truth test, a volatile condition stays a join filter,
+                    // which runs on pairs of rows. The other conditions can
+                    // still become keys.
+                    let conditions =
+                        split_conjunction_owned(expressions.compile(filter)?);
+                    on.extend(conditions.into_iter().map(|condition| {
+                        if condition.is_volatile() {
+                            condition.is_true()
+                        } else {
+                            condition
+                        }
+                    }));
                 }
                 // A keyless inner join with no filter is a cross product.
                 // DataFusion rejects a non-inner join with no condition.

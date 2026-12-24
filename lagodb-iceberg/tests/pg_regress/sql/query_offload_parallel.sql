@@ -7,7 +7,8 @@
 -- UDFs, UDAFs and the pushed scan filters bound into planned tasks), parallel
 -- joins, scan task splitting, hash-join dynamic filters, the scan filters each
 -- scan operator negotiates, asserted in serial and parallel mode, limits on a
--- window's rank, running window aggregates, and aggregation below a join.
+-- window's rank, running window aggregates, grouping sets computed from each
+-- other, and aggregation below a join.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_parallel.sql covers parallel admission, worker plan
@@ -269,6 +270,29 @@ FROM (
 ) AS running
 GROUP BY key ORDER BY key;
 
+-- Grouping sets: each worker computes the sets of its own rows from each other,
+-- and the final aggregate merges the workers' groups of every set.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT key, id % 3 AS part, GROUPING(key, id % 3) AS g, count(*) AS n,
+       sum(amount) AS amount, max(value) AS high
+FROM many_files
+GROUP BY ROLLUP (key, id % 3)
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|(AggregateExec|GroupingCascadeExec): mode=';
+
+SELECT key, id % 3 AS part, GROUPING(key, id % 3) AS g, count(*) AS n,
+       sum(amount) AS amount, max(value) AS high
+FROM many_files
+GROUP BY ROLLUP (key, id % 3)
+ORDER BY g, key, part;
+
+-- Over no rows, the workers' empty grand totals merge into one row.
+SELECT key, count(*) AS n, sum(value) AS total
+FROM many_files
+WHERE id % 2 = 5
+GROUP BY ROLLUP (key);
+
 -- ============================================================================
 -- Parallel joins.
 -- ============================================================================
@@ -312,6 +336,69 @@ JOIN one_file AS r USING (key)
 GROUP BY l.key
 HAVING count(*) > 60
 ORDER BY l.key;
+
+-- PostgreSQL hashes product, whose keys are unique, rather than the smaller
+-- purchase, and the engine builds it too: the inner join broadcasts it. These
+-- tables are larger than the others, so they are read in larger batches.
+CREATE TABLE purchase (id integer, product_id integer) USING iceberg;
+CREATE TABLE product (id integer) USING iceberg;
+INSERT INTO purchase SELECT g, g % 10 FROM generate_series(1, 6000) AS g;
+INSERT INTO product SELECT g FROM generate_series(1, 40000) AS g;
+ALTER TABLE purchase SET (
+    "read.split.target-size" = 4096,
+    "read.split.open-file-cost" = 0
+);
+ALTER TABLE product SET (
+    "read.split.target-size" = 16384,
+    "read.split.open-file-cost" = 0
+);
+ANALYZE purchase;
+ANALYZE product;
+SET lagodb.query_batch_rows = 1024;
+
+PREPARE purchased_products AS
+SELECT count(*) AS rows, sum(b.id) AS id_sum
+FROM purchase AS b JOIN product AS p ON p.id = b.product_id;
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text('EXECUTE purchased_products',
+                          analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Details: HashJoinExec';
+
+EXECUTE purchased_products;
+
+-- The cached plan keeps the inputs PostgreSQL hashed when it was planned. Run
+-- with a hash_mem that product no longer fits, it builds purchase and does not
+-- broadcast product.
+SET work_mem = '64kB';
+SET hash_mem_multiplier = 1;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text('EXECUTE purchased_products',
+                          analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Details: HashJoinExec';
+
+EXECUTE purchased_products;
+RESET hash_mem_multiplier;
+RESET work_mem;
+DEALLOCATE purchased_products;
+
+-- A RIGHT JOIN keeps every product, which each worker would emit again from a
+-- broadcast one, so that join partitions both inputs.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*) AS rows, count(b.id) AS purchases, count(p.id) AS products,
+       sum(p.id) AS product_id_sum
+FROM purchase AS b RIGHT JOIN product AS p ON p.id = b.product_id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Details: HashJoinExec';
+
+SELECT count(*) AS rows, count(b.id) AS purchases, count(p.id) AS products,
+       sum(p.id) AS product_id_sum
+FROM purchase AS b RIGHT JOIN product AS p ON p.id = b.product_id;
+
+SET lagodb.query_batch_rows = 2;
+DROP TABLE purchase;
+DROP TABLE product;
 
 -- ============================================================================
 -- Scan task splitting.

@@ -533,17 +533,18 @@ impl RelationTreePlanner {
     /// The level's grouping-set aggregate `parts` over `rows` input rows in
     /// two stages ([`AggregateParts::split_grouping_sets`]), with the first
     /// stage's `finest_groups` estimated groups, when they hash fewer rows.
-    /// The engine's grouping-set aggregate hashes each input row once per
-    /// set, `K * N` for `K` sets; the two stages hash each input row once
-    /// into the finest groups, and each of their `G` groups once per set,
-    /// `N + K * G`.
+    /// The engine computes most grouping sets from each other
+    /// (`GroupingCascade`) and hashes each input row once. For the others, such
+    /// as sets under an AVG, it hashes each input row once per set, `K * N` for
+    /// `K` sets; the two stages hash each input row once into the finest
+    /// groups, and each of their `G` groups once per set, `N + K * G`.
     fn split_grouping_sets(
         &mut self,
         parts: &AggregateParts,
         rows: f64,
         finest_groups: f64,
     ) -> Option<(AggregateParts, AggregateParts, f64)> {
-        let sets = parts.grouping_set_count()? as f64;
+        let sets = parts.grouping_set_passes()? as f64;
         if rows + sets * finest_groups >= sets * rows {
             return None;
         }

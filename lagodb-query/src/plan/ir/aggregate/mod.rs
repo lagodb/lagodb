@@ -12,7 +12,7 @@ mod grouping_sets;
 mod row_count;
 mod semantics;
 
-pub use grouping_sets::{GroupingCall, GroupingSets};
+pub use grouping_sets::{GroupingCall, GroupingCascade, GroupingSets};
 
 use super::ordering::{OrderingSemantics, SortDirection};
 use super::semantics::ScalarSemantics;
@@ -289,6 +289,24 @@ impl AggCall {
                     | AggregateKind::BoolAnd
                     | AggregateKind::BoolOr
             )
+    }
+
+    /// Whether the engine's partial state of this call is the result it
+    /// computes over the same rows, so that a coarser grouping can combine the
+    /// results of a finer one. An ARRAY_AGG or STRING_AGG state is one too, but
+    /// holds every input value, which combining would only copy again.
+    pub fn state_is_result(&self) -> bool {
+        matches!(
+            self.kind,
+            AggregateKind::Count
+                | AggregateKind::Min
+                | AggregateKind::Max
+                | AggregateKind::Sum
+                | AggregateKind::NumericSum
+                | AggregateKind::BoolAnd
+                | AggregateKind::BoolOr
+        ) && !self.uses_distinct_state()
+            && self.order_by.is_empty()
     }
 
     #[inline]

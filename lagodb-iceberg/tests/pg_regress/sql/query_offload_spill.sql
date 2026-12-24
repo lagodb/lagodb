@@ -990,10 +990,11 @@ ORDER BY 1, 2;
 SELECT count(*) AS groups FROM spill_result;
 DROP TABLE spill_result;
 
--- ROLLUP spills the groups of every set and merges each set's own again: a
--- key's total and the grand total keep their GROUPING level.
+-- ROLLUP spills the groups of its finest set and of the sets combining them,
+-- and merges each set's own again: a key's total and the grand total keep their
+-- GROUPING level.
 SELECT jsonb_path_exists(plan,
-           '$.** ? (@."Node Type" == "AggregateExec"
+           '$.** ? (@."Node Type" == "GroupingCascadeExec"
                    && @."Metric: spill_count" > 0)')
            AS rollup_spilled
 FROM pg_temp.explain_json($$

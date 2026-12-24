@@ -2,8 +2,9 @@
 -- QUERY_OFFLOAD_JOINS
 --
 -- Serial join semantics, key-type admission, parameterized inner-join rescans,
--- correlated scalar subquery decorrelation, grouped FROM subqueries, and
--- PostgreSQL physical join normalization for managed Iceberg query offload.
+-- correlated scalar subquery decorrelation, grouped FROM subqueries, PostgreSQL
+-- physical join normalization, and hash join build sides for managed Iceberg
+-- query offload.
 --
 -- PostgreSQL 18 chooses Hash Right Semi Join and Hash Right Anti Join;
 -- _1.out is the PostgreSQL 16-17 output (no right semi join). _2.out is the
@@ -12,8 +13,8 @@
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_joins.sql covers join types, key representations,
---     correlated scalar subqueries, grouped FROM subqueries, and physical join
---     normalization on managed Iceberg tables.
+--     correlated scalar subqueries, grouped FROM subqueries, physical join
+--     normalization, and hash join build sides on managed Iceberg tables.
 --   * query_offload_composition.sql covers multi-operator join + aggregate +
 --     ORDER BY/LIMIT composition, self joins, and character(n)/name keys.
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, keyless cross
@@ -231,6 +232,45 @@ JOIN join_right AS r ON r.key_i4 = l.key_i4
 JOIN join_aux AS a ON a.key_i4 = l.key_i4
 WHERE a.label = 'none';
 RESET join_collapse_limit;
+
+-- A volatile join condition runs for each of the five pairs with equal keys,
+-- whether it reads no column or compares the two sides.
+CREATE SEQUENCE draws;
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r ON l.key_i4 = r.key_i4 AND nextval('draws') <= 3;
+
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r ON l.key_i4 = r.key_i4 AND nextval('draws') <= 3;
+SELECT currval('draws');
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r
+  ON l.key_i4 = r.key_i4 AND l.id - l.id + nextval('draws') = r.id - r.id + 8;
+
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r
+  ON l.key_i4 = r.key_i4 AND l.id - l.id + nextval('draws') = r.id - r.id + 8;
+SELECT currval('draws');
+
+-- An equality of expressions beside a volatile condition is still a hash key.
+SELECT substring(ln FROM ' (HashJoinExec: .* on=\[[^]]*\])') AS join_keys
+FROM pg_temp.explain_text($$
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r ON l.id + 100 = r.id AND nextval('draws') > 0
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r ON l.id + 100 = r.id AND nextval('draws') > 0;
+DROP SEQUENCE draws;
 
 -- ============================================================================
 -- Outer, semi, anti, and NULL-aware join semantics.
@@ -852,10 +892,9 @@ ANALYZE join_left;
 ANALYZE join_right;
 
 -- Right-oriented semi and anti join normalization through SelectedJoinPath:
--- the upper aggregate forces reconstruction from PostgreSQL's cheapest
--- HashPath rather than JoinCandidate's direct hook path. On PG18 the native
--- plan chooses Hash Right Semi Join; on PG16-18 it chooses Hash Right Anti
--- Join.
+-- the offloaded join is reconstructed from PostgreSQL's cheapest HashPath. On
+-- PG18 the native plan chooses Hash Right Semi Join; on PG16-18 it chooses Hash
+-- Right Anti Join.
 SET enable_nestloop = off;
 SET enable_mergejoin = off;
 SET lagodb.query_offload_mode = 'off';
@@ -987,6 +1026,119 @@ WHERE l.key_i4 IN (SELECT r.key_i4 FROM join_right AS r);
 
 RESET enable_hashjoin;
 RESET enable_mergejoin;
+
+-- ============================================================================
+-- Hash join build sides: the engine builds the input PostgreSQL hashes when it
+-- fits hash_mem and is at most eight times the other one by PostgreSQL's
+-- estimated bytes, and otherwise the smaller input.
+-- ============================================================================
+
+-- purchase has nine product_id values on 50 rows each and 50 rows without one;
+-- the keys of the two product tables are unique, so PostgreSQL hashes them
+-- although they are larger.
+CREATE TABLE purchase (id integer, product_id integer) USING iceberg;
+CREATE TABLE product (id integer, price integer) USING iceberg;
+CREATE TABLE large_product (id integer) USING iceberg;
+INSERT INTO purchase
+SELECT g, nullif(g % 10, 0) FROM generate_series(1, 500) AS g;
+INSERT INTO product SELECT g, g * 2 FROM generate_series(1, 1000) AS g;
+INSERT INTO large_product SELECT g FROM generate_series(1, 20000) AS g;
+ANALYZE purchase;
+ANALYZE product;
+ANALYZE large_product;
+
+SET lagodb.query_offload_mode = 'off';
+EXPLAIN (COSTS OFF)
+SELECT b.id, b.product_id, p.id AS matched_id, p.price
+FROM purchase AS b LEFT JOIN product AS p ON p.id = b.product_id;
+EXPLAIN (COSTS OFF)
+SELECT count(*), count(b.id), count(p.id), sum(p.id)
+FROM purchase AS b JOIN large_product AS p ON p.id = b.product_id;
+SET lagodb.query_offload_mode = 'force';
+
+-- product is twice as large as purchase, so the engine builds it too. The first
+-- key of each pair is the build side's.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT 'left' AS join_type, count(*) AS n, count(b.id) AS purchases,
+       count(p.id) AS products, sum(p.price) AS price
+FROM purchase AS b LEFT JOIN product AS p ON p.id = b.product_id
+UNION ALL
+SELECT 'right', count(*), count(b.id), count(p.id), sum(p.price)
+FROM purchase AS b RIGHT JOIN product AS p ON p.id = b.product_id
+UNION ALL
+SELECT 'full', count(*), count(b.id), count(p.id), sum(p.price)
+FROM purchase AS b FULL JOIN product AS p ON p.id = b.product_id
+ORDER BY 1
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+
+-- The purchases without a product and the 991 products without a purchase stay
+-- where the join preserves their side.
+SELECT 'left' AS join_type, count(*) AS n, count(b.id) AS purchases,
+       count(p.id) AS products, sum(p.price) AS price
+FROM purchase AS b LEFT JOIN product AS p ON p.id = b.product_id
+UNION ALL
+SELECT 'right', count(*), count(b.id), count(p.id), sum(p.price)
+FROM purchase AS b RIGHT JOIN product AS p ON p.id = b.product_id
+UNION ALL
+SELECT 'full', count(*), count(b.id), count(p.id), sum(p.price)
+FROM purchase AS b FULL JOIN product AS p ON p.id = b.product_id
+ORDER BY 1;
+
+-- The joined columns keep their order.
+SELECT b.id, b.product_id, p.id AS matched_id, p.price
+FROM purchase AS b LEFT JOIN product AS p ON p.id = b.product_id
+ORDER BY b.id
+LIMIT 12;
+
+-- large_product is 20 times as large as purchase, so the engine builds
+-- purchase.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*), count(b.id), count(p.id), sum(p.id)
+FROM purchase AS b JOIN large_product AS p ON p.id = b.product_id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+
+-- medium_product is three times as large as purchase, so the engine builds it
+-- as PostgreSQL does. With a hash_mem that only purchase fits, PostgreSQL still
+-- hashes medium_product, in batches, and the engine builds purchase.
+CREATE TABLE medium_product (id integer) USING iceberg;
+INSERT INTO medium_product SELECT g FROM generate_series(1, 3000) AS g;
+ANALYZE medium_product;
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(b.id), sum(p.id)
+FROM purchase AS b JOIN medium_product AS p ON p.id = b.product_id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+
+SET work_mem = '64kB';
+SET hash_mem_multiplier = 1;
+SET lagodb.query_offload_mode = 'off';
+EXPLAIN (COSTS OFF)
+SELECT count(*), sum(b.id), sum(p.id)
+FROM purchase AS b JOIN medium_product AS p ON p.id = b.product_id;
+SET lagodb.query_offload_mode = 'force';
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(b.id) AS purchase_ids, sum(p.id) AS product_ids
+FROM purchase AS b JOIN medium_product AS p ON p.id = b.product_id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+
+SELECT count(*), sum(b.id) AS purchase_ids, sum(p.id) AS product_ids
+FROM purchase AS b JOIN medium_product AS p ON p.id = b.product_id;
+RESET hash_mem_multiplier;
+RESET work_mem;
+
+DROP TABLE purchase;
+DROP TABLE product;
+DROP TABLE medium_product;
+DROP TABLE large_product;
 
 -- ============================================================================
 -- Cleanup

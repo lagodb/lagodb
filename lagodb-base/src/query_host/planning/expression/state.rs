@@ -282,7 +282,7 @@ impl QueryExpressionPlanner {
         result
     }
 
-    pub(super) fn record_column(
+    pub(in crate::query_host::planning) fn record_column(
         &mut self,
         column: ColumnRef,
     ) -> ExpressionPlanResult<()> {

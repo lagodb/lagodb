@@ -3,9 +3,9 @@
 --
 -- GROUPING SETS / ROLLUP / GROUPING(...) bitmasks, derived grouped subqueries,
 -- keyless joins with NUMERIC rounding and ASCII upper/lower under C collation,
--- DISTINCT composed with grouping, and grouping sets aggregated in two stages
--- (partial results by every key, combined per set) for managed Iceberg query
--- offload.
+-- DISTINCT composed with grouping, grouping sets computed from each other, and
+-- grouping sets aggregated in two stages (partial results by every key,
+-- combined per set) for managed Iceberg query offload.
 --
 -- PostgreSQL 18 wraps pulled-up Vars under GROUPING SETS in PlaceHolderVars
 -- (REPLACE_WRAP_ALL), keeping Left Semi in the region_sale IN subquery and
@@ -14,8 +14,8 @@
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, derived grouped
---     subqueries, DISTINCT-over-grouping, and two-stage grouping sets on
---     managed Iceberg tables.
+--     subqueries, DISTINCT-over-grouping, grouping sets computed from each
+--     other, and two-stage grouping sets on managed Iceberg tables.
 --   * query_offload_windows.sql covers window aggregates, frames, and run
 --     conditions.
 --   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
@@ -289,12 +289,12 @@ ORDER BY i.item_id, v.warehouse;
          ->  Projection
                ->  Nested Loop
                      Join Type: Inner
-                     ->  Table Scan on item i
-                           Access Method: iceberg
                      ->  Table Scan on inventory v
                            Access Method: iceberg
                            Filter: (stock_date = '02-15-2000'::date) AND (item_id = 1)
                            Pushed Filter: ((stock_date = '02-15-2000'::date) AND (item_id = 1))
+                     ->  Table Scan on item i
+                           Access Method: iceberg
 (13 rows)
 
 SELECT i.item_id, v.warehouse,
@@ -830,10 +830,11 @@ DROP TABLE region_sale;
 -- ============================================================================
 -- Grouping sets in two stages over many rows per finest group.
 -- ============================================================================
--- 400 rows in 8 (store, day) groups: ROLLUP's three sets hash 1200 rows in one
--- stage, and 400 + 3 * 8 in two, so the engine first groups by both keys and
--- then combines the partial results per set. Store 2 has no ratio on day 4,
--- so that group's count(ratio) is 0 and its avg(ratio) NULL.
+-- An average is not computed from finer averages. 400 rows in 8 (store, day)
+-- groups: ROLLUP's three sets hash 1200 rows in one stage, and 400 + 3 * 8 in
+-- two, so the engine first groups by both keys and then combines the partial
+-- results per set. Store 2 has no ratio on day 4, so that group's count(ratio)
+-- is 0 and its avg(ratio) NULL.
 CREATE TABLE daily_sale (
     store_id integer,
     day integer,
@@ -914,13 +915,223 @@ ORDER BY store_id NULLS LAST, day NULLS LAST;
                      Access Method: iceberg
 (10 rows)
 
+-- In serial execution the engine computes each of the two stages in one
+-- aggregate over its input, without a partial and a final step of its own.
+SELECT substring(ln FROM 'AggregateExec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, avg(units) AS avg_units
+FROM daily_sale
+GROUP BY ROLLUP (store_id)
+ORDER BY store_id NULLS LAST
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'AggregateExec: mode=';
+           stage            
+----------------------------
+ AggregateExec: mode=Single
+ AggregateExec: mode=Single
+(2 rows)
+
+-- ============================================================================
+-- Grouping sets computed from each other: the engine groups the input by every
+-- key, and each other set combines the groups of a finer one.
+-- ============================================================================
+-- CUBE over a key that is NULL in some rows: the group of rows without a ratio
+-- stays apart from the rows of the sets without the key.
+SELECT substring(ln FROM 'Details: (GroupingCascadeExec.*)') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, ratio, GROUPING(store_id, day, ratio) AS g,
+       count(*) AS n, sum(amount) AS amount
+FROM daily_sale
+WHERE day >= 3
+GROUP BY CUBE (store_id, day, ratio)
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: GroupingCascadeExec';
+                                                                                                                                                                   stage                                                                                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupingCascadeExec: mode=Single, sets=[(), (__lagodb_output_0), (__lagodb_output_1), (__lagodb_output_2), (__lagodb_output_0, __lagodb_output_1), (__lagodb_output_0, __lagodb_output_2), (__lagodb_output_1, __lagodb_output_2), (__lagodb_output_0, __lagodb_output_1, __lagodb_output_2)], aggr=[__lagodb_output_4, __lagodb_output_5]
+(1 row)
+
+SELECT store_id, day, ratio, GROUPING(store_id, day, ratio) AS g,
+       count(*) AS n, sum(amount) AS amount
+FROM daily_sale
+WHERE day >= 3
+GROUP BY CUBE (store_id, day, ratio)
+ORDER BY g, store_id, day, ratio;
+ store_id | day | ratio | g |  n  | amount  
+----------+-----+-------+---+-----+---------
+        1 |   3 |     0 | 0 |  10 |   66.25
+        1 |   3 |   0.5 | 0 |  10 |   60.00
+        1 |   3 |     1 | 0 |  10 |   62.50
+        1 |   3 |   1.5 | 0 |  10 |   56.25
+        1 |   3 |     2 | 0 |  10 |   58.75
+        1 |   4 |     0 | 0 |  10 |   67.50
+        1 |   4 |   0.5 | 0 |  10 |   56.25
+        1 |   4 |     1 | 0 |  10 |   63.75
+        1 |   4 |   1.5 | 0 |  10 |   57.50
+        1 |   4 |     2 | 0 |  10 |   60.00
+        2 |   3 |     0 | 0 |  10 |   57.50
+        2 |   3 |   0.5 | 0 |  10 |   65.00
+        2 |   3 |     1 | 0 |  10 |   58.75
+        2 |   3 |   1.5 | 0 |  10 |   61.25
+        2 |   3 |     2 | 0 |  10 |   68.75
+        2 |   4 |       | 0 |  50 |  312.50
+        1 |   3 |       | 1 |  50 |  303.75
+        1 |   4 |       | 1 |  50 |  305.00
+        2 |   3 |       | 1 |  50 |  311.25
+        2 |   4 |       | 1 |  50 |  312.50
+        1 |     |     0 | 2 |  20 |  133.75
+        1 |     |   0.5 | 2 |  20 |  116.25
+        1 |     |     1 | 2 |  20 |  126.25
+        1 |     |   1.5 | 2 |  20 |  113.75
+        1 |     |     2 | 2 |  20 |  118.75
+        2 |     |     0 | 2 |  10 |   57.50
+        2 |     |   0.5 | 2 |  10 |   65.00
+        2 |     |     1 | 2 |  10 |   58.75
+        2 |     |   1.5 | 2 |  10 |   61.25
+        2 |     |     2 | 2 |  10 |   68.75
+        2 |     |       | 2 |  50 |  312.50
+        1 |     |       | 3 | 100 |  608.75
+        2 |     |       | 3 | 100 |  623.75
+          |   3 |     0 | 4 |  20 |  123.75
+          |   3 |   0.5 | 4 |  20 |  125.00
+          |   3 |     1 | 4 |  20 |  121.25
+          |   3 |   1.5 | 4 |  20 |  117.50
+          |   3 |     2 | 4 |  20 |  127.50
+          |   4 |     0 | 4 |  10 |   67.50
+          |   4 |   0.5 | 4 |  10 |   56.25
+          |   4 |     1 | 4 |  10 |   63.75
+          |   4 |   1.5 | 4 |  10 |   57.50
+          |   4 |     2 | 4 |  10 |   60.00
+          |   4 |       | 4 |  50 |  312.50
+          |   3 |       | 5 | 100 |  615.00
+          |   4 |       | 5 | 100 |  617.50
+          |     |     0 | 6 |  30 |  191.25
+          |     |   0.5 | 6 |  30 |  181.25
+          |     |     1 | 6 |  30 |  185.00
+          |     |   1.5 | 6 |  30 |  175.00
+          |     |     2 | 6 |  30 |  187.50
+          |     |       | 6 |  50 |  312.50
+          |     |       | 7 | 200 | 1232.50
+(53 rows)
+
+-- The finest set applies each aggregate's FILTER, once per input row. A group
+-- whose rows all fail it counts 0 and has no minimum, sum or boolean result.
+SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, GROUPING(store_id, day) AS g,
+       count(*) FILTER (WHERE day < 4) AS n,
+       min(amount) FILTER (WHERE day < 4) AS low,
+       sum(units) FILTER (WHERE day < 4) AS units,
+       bool_and(units < 6) FILTER (WHERE day < 4) AS all_small,
+       bool_or(units = 0) FILTER (WHERE day < 4) AS any_zero
+FROM daily_sale
+GROUP BY GROUPING SETS ((day), (store_id, day), ())
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Exec: mode=';
+              stage               
+----------------------------------
+ GroupingCascadeExec: mode=Single
+(1 row)
+
+SELECT store_id, day, GROUPING(store_id, day) AS g,
+       count(*) FILTER (WHERE day < 4) AS n,
+       min(amount) FILTER (WHERE day < 4) AS low,
+       sum(units) FILTER (WHERE day < 4) AS units,
+       bool_and(units < 6) FILTER (WHERE day < 4) AS all_small,
+       bool_or(units = 0) FILTER (WHERE day < 4) AS any_zero
+FROM daily_sale
+GROUP BY GROUPING SETS ((day), (store_id, day), ())
+ORDER BY g, store_id, day;
+ store_id | day | g |  n  | low  | units | all_small | any_zero 
+----------+-----+---+-----+------+-------+-----------+----------
+        1 |   1 | 0 |  50 | 0.00 |   148 | f         | t
+        1 |   2 | 0 |  50 | 0.00 |   149 | f         | t
+        1 |   3 | 0 |  50 | 0.00 |   151 | f         | t
+        1 |   4 | 0 |   0 |      |       |           | 
+        2 |   1 | 0 |  50 | 0.00 |   148 | f         | t
+        2 |   2 | 0 |  50 | 0.00 |   150 | f         | t
+        2 |   3 | 0 |  50 | 0.00 |   152 | f         | t
+        2 |   4 | 0 |   0 |      |       |           | 
+          |   1 | 2 | 100 | 0.00 |   296 | f         | t
+          |   2 | 2 | 100 | 0.00 |   299 | f         | t
+          |   3 | 2 | 100 | 0.00 |   303 | f         | t
+          |   4 | 2 |   0 |      |       |           | 
+          |     | 3 | 300 | 0.00 |   898 | f         | t
+(13 rows)
+
+-- Without a set of every key, the sets are not computed from each other: with
+-- so few groups the engine takes the two stages above.
+SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, count(*) AS n
+FROM daily_sale
+GROUP BY GROUPING SETS ((store_id), (day))
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Exec: mode=';
+           stage            
+----------------------------
+ AggregateExec: mode=Single
+ AggregateExec: mode=Single
+(2 rows)
+
+-- The same holds with repeated sets, each of which returns its groups again.
+SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, count(*) AS n
+FROM daily_sale
+WHERE day = 1
+GROUP BY GROUPING SETS ((store_id, day), (store_id), (store_id), ())
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Exec: mode=';
+           stage            
+----------------------------
+ AggregateExec: mode=Single
+ AggregateExec: mode=Single
+(2 rows)
+
+SELECT store_id, day, count(*) AS n
+FROM daily_sale
+WHERE day = 1
+GROUP BY GROUPING SETS ((store_id, day), (store_id), (store_id), ())
+ORDER BY store_id, day;
+ store_id | day |  n  
+----------+-----+-----
+        1 |   1 |  50
+        1 |     |  50
+        1 |     |  50
+        2 |   1 |  50
+        2 |     |  50
+        2 |     |  50
+          |     | 100
+(7 rows)
+
+-- And for more than seven sets that would combine the groups of one set, which
+-- would all be grouped at the same time. Here the ten sets of two keys would
+-- read the set of every key.
+SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, units, amount, ratio, count(*) AS n
+FROM daily_sale
+GROUP BY GROUPING SETS ((store_id, day, units, amount, ratio),
+                       (store_id, day), (store_id, units),
+                       (store_id, amount), (store_id, ratio),
+                       (day, units), (day, amount), (day, ratio),
+                       (units, amount), (units, ratio), (amount, ratio))
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Exec: mode=';
+           stage            
+----------------------------
+ AggregateExec: mode=Single
+ AggregateExec: mode=Single
+(2 rows)
+
 DROP TABLE daily_sale;
--- sum(real) adds in float8 and rounds to real once (query offload
--- semantics), also across the two stages: the partial sums stay float8. Every
--- input and partial sum here is exact in float8, so any order of addition
--- gives the grand total 0.75, while a partial sum rounded to real would lose
--- the 0.75 to 16777216 and give 0. PostgreSQL adds in float4, so its result
--- depends on the order of the rows.
+-- sum(real) adds in float8 and rounds to real once (query offload semantics).
+-- Its sums stay float8 from one grouping set to another. Every input and
+-- partial sum here is exact in float8, so any order of addition gives the grand
+-- total 0.75, while a partial sum rounded to real would lose the 0.75 to
+-- 16777216 and give 0. PostgreSQL adds in float4, so its result depends on the
+-- order of the rows.
 CREATE TABLE real_sale (
     store_id integer,
     units real
@@ -936,21 +1147,18 @@ SELECT store_id, sum(units) AS units
 FROM real_sale
 GROUP BY ROLLUP (store_id)
 ORDER BY store_id NULLS LAST;
-                           QUERY PLAN                           
-----------------------------------------------------------------
+                 QUERY PLAN                  
+---------------------------------------------
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Sort
          Sort Key: store_id ASC NULLS LAST
          ->  Aggregate
                Grouping Sets: (), (store_id)
-               Aggregates: SUM(SUM((units)::double precision))
-               ->  Aggregate
-                     Group Key: store_id
-                     Aggregates: SUM((units)::double precision)
-                     ->  Table Scan on real_sale
-                           Access Method: iceberg
-(12 rows)
+               Aggregates: SUM(units)
+               ->  Table Scan on real_sale
+                     Access Method: iceberg
+(9 rows)
 
 SELECT store_id, sum(units) AS units
 FROM real_sale
@@ -963,21 +1171,39 @@ ORDER BY store_id NULLS LAST;
           |           0.75
 (3 rows)
 
--- In serial execution the engine computes each of the two stages in one
--- aggregate over its input, without a partial and a final step of its own.
-SELECT substring(ln FROM 'AggregateExec: mode=\w+') AS stage
-FROM pg_temp.explain_text($$
-SELECT store_id, sum(units) AS units
+-- Beside an average the grouping sets take two stages, and the partial sums
+-- stay float8 between them too.
+EXPLAIN (COSTS OFF)
+SELECT store_id, sum(units) AS units, avg(store_id) AS avg_store
 FROM real_sale
 GROUP BY ROLLUP (store_id)
-ORDER BY store_id NULLS LAST
-$$, analyze_plan => true, verbose_plan => true) AS ln
-WHERE ln ~ 'AggregateExec: mode=';
-           stage            
-----------------------------
- AggregateExec: mode=Single
- AggregateExec: mode=Single
-(2 rows)
+ORDER BY store_id NULLS LAST;
+                                                          QUERY PLAN                                                          
+------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: store_id ASC NULLS LAST
+         ->  Aggregate
+               Grouping Sets: (), (store_id)
+               Aggregates: SUM(SUM((units)::double precision)), SUM(SUM((store_id)::double precision)) / SUM(COUNT(store_id))
+               ->  Aggregate
+                     Group Key: store_id
+                     Aggregates: SUM((units)::double precision), SUM((store_id)::double precision), COUNT(store_id)
+                     ->  Table Scan on real_sale
+                           Access Method: iceberg
+(12 rows)
+
+SELECT store_id, sum(units) AS units, avg(store_id) AS avg_store
+FROM real_sale
+GROUP BY ROLLUP (store_id)
+ORDER BY store_id NULLS LAST;
+ store_id |     units      | avg_store 
+----------+----------------+-----------
+        1 |  1.6777216e+07 |         1
+        2 | -1.6777216e+07 |         2
+          |           0.75 |       1.5
+(3 rows)
 
 DROP TABLE real_sale;
 -- ============================================================================

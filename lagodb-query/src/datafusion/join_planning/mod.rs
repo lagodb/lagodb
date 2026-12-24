@@ -2,6 +2,7 @@
 //! planning session.
 
 mod adaptive;
+mod build_side;
 mod dynamic_filter;
 mod estimates;
 mod hybrid_hash;
@@ -20,6 +21,7 @@ use datafusion::execution::context::QueryPlanner;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 
+use self::build_side::PreferredBuildSideRule;
 use self::dynamic_filter::DynamicFilterPlacementRule;
 use self::estimates::PlanEstimates;
 use self::null_sensitive::{
@@ -81,9 +83,10 @@ impl JoinSessionRules {
     /// The build-side and strategy rules need JoinSelection's build sides,
     /// and must run before EnsureRequirements adds the distribution each join
     /// mode requires. A NULL-sensitive anti join exists only in a fragment
-    /// that joins, and its build side is restored first, so the strategy rule
-    /// sees the final one. The probe rule removes a repartition that
-    /// EnsureRequirements adds, so it runs right after it.
+    /// that joins. Its build side is restored and the build sides PostgreSQL
+    /// chose are applied first, so the strategy rule sees the final ones. The
+    /// probe rule removes a repartition that EnsureRequirements adds, so it runs
+    /// right after it.
     pub(in crate::datafusion) fn install(
         &self,
         rules: &mut Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
@@ -92,13 +95,19 @@ impl JoinSessionRules {
             .iter()
             .position(|rule| rule.name() == "join_selection")
             .expect("the default physical optimizer includes JoinSelection");
-        rules.insert(join_selection + 1, Arc::new(NullSensitiveBuildSideRule));
-        if self.limits.spill_enabled() {
-            rules.insert(
-                join_selection + 2,
-                Arc::new(JoinStrategyRule::new(self.limits.join_policy())),
-            );
+        let mut build_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> =
+            vec![Arc::new(NullSensitiveBuildSideRule)];
+        if self.estimates.has_preferred_builds() {
+            build_rules.push(Arc::new(PreferredBuildSideRule::new(Arc::clone(
+                &self.estimates,
+            ))));
         }
+        if self.limits.spill_enabled() {
+            build_rules
+                .push(Arc::new(JoinStrategyRule::new(self.limits.join_policy())));
+        }
+        let after_selection = join_selection + 1;
+        rules.splice(after_selection..after_selection, build_rules);
         let ensure_requirements = rules
             .iter()
             .position(|rule| rule.name() == "EnsureRequirements")

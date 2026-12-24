@@ -5,6 +5,7 @@ use lagodb_core::query_contract::OutputId;
 use pgrx::pg_sys;
 
 use super::super::QueryPlanError;
+use super::AggCall;
 
 /// PostgreSQL's limit on `GROUPING` arguments, whose result is an int4
 /// bitmask (`transformGroupingFunc`, parse_agg.c).
@@ -132,11 +133,109 @@ impl GroupingSets {
         &self.calls
     }
 
+    /// How the engine computes the sets of an aggregate with `aggregates` from
+    /// each other, or `None` when each set groups the node's input itself.
+    pub fn cascade(&self, aggregates: &[AggCall]) -> Option<GroupingCascade> {
+        if aggregates.is_empty() || !aggregates.iter().all(AggCall::state_is_result) {
+            return None;
+        }
+        let sets = self
+            .sets
+            .iter()
+            .map(|set| set.iter().fold(0, |keys, &index| keys | (1_u64 << index)))
+            .collect::<Vec<_>>();
+        GroupingCascade::try_new(&sets, self.group_count)
+    }
+
     /// Whether grouping expression `group` is NULL in the rows of a set
     /// without it.
     pub fn nulls_group(&self, group: usize) -> bool {
         self.sets
             .iter()
             .any(|set| !set.iter().any(|index| usize::from(*index) == group))
+    }
+}
+
+/// The most sets that may combine the groups of one set.
+///
+/// The sets reading one set are grouped at the same time, each by an aggregate
+/// with a memory reservation of its own. This conservative heuristic keeps a
+/// long list of `GROUPING SETS` from starting an aggregate for every set at
+/// once. It bounds neither the aggregates alive in the whole cascade nor their
+/// memory, which the task's memory pool limits. A `ROLLUP` has one reader per
+/// set and a `CUBE` of `n` keys at most `n`, so a `CUBE` of eight keys is over
+/// the limit.
+const MAX_SET_READERS: usize = 7;
+
+/// Which grouping set each other set of an aggregate is computed from.
+///
+/// The groups of a set are unions of the groups of any set holding all of its
+/// keys, so an aggregate whose partial states combine needs to read its input
+/// once, for the finest set: every other set combines the states of a finer
+/// one, as ClickHouse computes `ROLLUP` and `CUBE` (`RollupTransform`).
+///
+/// Planning prices the aggregate by this and execution runs it, so both derive
+/// it here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupingCascade {
+    sources: Box<[Option<usize>]>,
+    /// How many sets combine the groups of the set most of them read.
+    most_readers: usize,
+}
+
+impl GroupingCascade {
+    /// The cascade over `sets`, bit `i` of each set for key `i` of
+    /// `group_count`. `None` without a coarser set, for repeated sets, when no
+    /// set holds every key, or when more than [`MAX_SET_READERS`] sets would
+    /// combine one set's groups.
+    pub fn try_new(sets: &[u64], group_count: usize) -> Option<Self> {
+        if sets.len() < 2 || !(1..=MAX_GROUPING_ID_BITS).contains(&group_count) {
+            return None;
+        }
+        let finest = u64::MAX >> (MAX_GROUPING_ID_BITS - group_count);
+        let repeated = sets
+            .iter()
+            .enumerate()
+            .any(|(index, set)| sets[..index].contains(set));
+        if repeated || !sets.contains(&finest) {
+            return None;
+        }
+        let mut sources = Vec::with_capacity(sets.len());
+        let mut readers = vec![0_usize; sets.len()];
+        let mut most_readers = 0;
+        for &set in sets {
+            // The set with the fewest keys has the fewest groups to read.
+            let source = sets
+                .iter()
+                .enumerate()
+                .filter(|&(_, &source)| source != set && set & !source == 0)
+                .min_by_key(|(_, source)| source.count_ones())
+                .map(|(index, _)| index);
+            if let Some(source) = source {
+                readers[source] += 1;
+                most_readers = most_readers.max(readers[source]);
+                if most_readers > MAX_SET_READERS {
+                    return None;
+                }
+            }
+            sources.push(source);
+        }
+        Some(Self {
+            sources: sources.into_boxed_slice(),
+            most_readers,
+        })
+    }
+
+    /// For each set, the set whose groups it combines; `None` for the finest,
+    /// which reads the input.
+    #[inline]
+    pub fn sources(&self) -> &[Option<usize>] {
+        &self.sources
+    }
+
+    /// An upper bound of the rows the sets combine, given the rows all sets
+    /// return together.
+    pub fn combined_rows(&self, returned_rows: f64) -> f64 {
+        self.most_readers as f64 * returned_rows
     }
 }

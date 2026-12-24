@@ -1,16 +1,29 @@
 //! The standard PostgreSQL join path a child JOINREL is reconstructed from.
 //!
-//! The relation tree keeps PostgreSQL's logical join split, never its physical
+//! The relation tree keeps PostgreSQL's logical join split, not its physical
 //! algorithm, so any standard path whose restrictions can be recovered
-//! completely is a valid source. Right-oriented and unique-ified physical
+//! completely is a valid source. Of a hash join it also keeps which input
+//! PostgreSQL hashes. Right-oriented and unique-ified physical
 //! alternatives are normalized here to the IR's left-oriented semantics.
 
 use std::ptr;
 
-use lagodb_query::plan::JoinType;
+use lagodb_query::plan::{HashBuildEstimate, JoinType};
 use pgrx::pg_sys;
 
-/// One child join level read from a selected standard JoinPath.
+/// How many times the bytes of the probe input the build input PostgreSQL chose
+/// may take for the engine to build it too.
+///
+/// PostgreSQL's choice weighs what bytes alone do not show: rows that share a
+/// key make a build input expensive to probe, and a probe input that few
+/// matches pass costs little whatever its size (`final_cost_hashjoin`). A build
+/// input far larger than the other one costs the engine more than that saves,
+/// as its hash table outgrows the cache and publishes its keys to the other
+/// input's scan late. PrestoSQL's `SIZE_DIFFERENCE_THRESHOLD`, which flips a
+/// join only for a side this much smaller, has the same value.
+const MAX_BUILD_SIZE_RATIO: f64 = 8.0;
+
+/// One join level read from a selected standard JoinPath.
 pub(super) struct SelectedJoinPath {
     pub(super) left: *mut pg_sys::RelOptInfo,
     pub(super) right: *mut pg_sys::RelOptInfo,
@@ -20,6 +33,9 @@ pub(super) struct SelectedJoinPath {
     /// scan. `create_nestloop_path` removes them from `restrictions`
     /// (pathnode.c), so the level owns both lists.
     pub(super) parameterized: *mut pg_sys::List,
+    /// Whether the engine should build `right`, which PostgreSQL hashes, even
+    /// where it is the larger input.
+    pub(super) prefers_right_build: bool,
 }
 
 impl SelectedJoinPath {
@@ -70,7 +86,49 @@ impl SelectedJoinPath {
             join_type,
             restrictions: join_path.joinrestrictinfo,
             parameterized,
+            prefers_right_build: unsafe {
+                Self::prefers_right_build(join_path, join_type)
+            },
         })
+    }
+
+    /// Whether `join_path`, a `join_type` join, hashes an input that fits
+    /// `hash_mem` and is not far larger than the other one. PostgreSQL hashes
+    /// the inner path, which is the right input of these join types.
+    ///
+    /// PostgreSQL may accept batches to avoid probing long bucket chains. A
+    /// build that outgrows `hash_mem` makes the engine write and read back both
+    /// inputs, which building the smaller input avoids or reduces.
+    ///
+    /// A semijoin or antijoin is left to the engine: PostgreSQL hashes the
+    /// preserved input only since version 18 for the one and 16 for the other,
+    /// so before that its path is no choice between the inputs.
+    unsafe fn prefers_right_build(
+        join_path: &pg_sys::JoinPath,
+        join_type: JoinType,
+    ) -> bool {
+        if join_path.path.type_ != pg_sys::NodeTag::T_HashPath
+            || !matches!(
+                join_type,
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+            )
+        {
+            return false;
+        }
+        // The rows of the relation, not of the path, which under a Gather are
+        // one worker's. For the same reason the build is sized here instead of
+        // reading the path's `num_batches`, for which a Parallel Hash combines
+        // the `hash_mem` of all workers.
+        let size = |path: *mut pg_sys::Path| unsafe {
+            HashBuildEstimate::new(
+                (*(*path).parent).rows,
+                (*(*path).pathtarget).width,
+            )
+        };
+        let build = size(join_path.innerjoinpath);
+        let probe = size(join_path.outerjoinpath);
+        build.byte_size() <= MAX_BUILD_SIZE_RATIO * probe.byte_size()
+            && build.fits_hash_memory()
     }
 
     fn join_type(join_type: pg_sys::JoinType::Type) -> Option<JoinType> {

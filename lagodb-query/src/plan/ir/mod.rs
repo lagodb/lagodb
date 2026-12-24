@@ -19,7 +19,8 @@ mod window;
 
 pub use aggregate::{
     AggCall, AggregateArguments, AggregateDecomposition, AggregateKind,
-    AggregateNode, AggregateOrderExpr, GroupExpr, GroupingCall, GroupingSets,
+    AggregateNode, AggregateOrderExpr, GroupExpr, GroupingCall, GroupingCascade,
+    GroupingSets,
 };
 pub use cte::{CteDefinition, CteNode, CteScanNode};
 pub use decimal::{DecimalOperator, DecimalRounding, FixedDecimalType};
@@ -377,6 +378,22 @@ impl QueryFragment {
             matches!(node, QueryNode::Filter(filter) if filter.is_having());
         node.for_each_input(&mut |input| {
             found = found || Self::contains_having_filter(input);
+        });
+        found
+    }
+
+    /// Whether an aggregate of the fragment groups by grouping sets.
+    pub(crate) fn has_grouping_sets(&self) -> bool {
+        Self::contains_grouping_sets(&self.root)
+    }
+
+    fn contains_grouping_sets(node: &QueryNode) -> bool {
+        let mut found = matches!(
+            node,
+            QueryNode::Aggregate(aggregate) if aggregate.grouping_sets().is_some()
+        );
+        node.for_each_input(&mut |input| {
+            found = found || Self::contains_grouping_sets(input);
         });
         found
     }

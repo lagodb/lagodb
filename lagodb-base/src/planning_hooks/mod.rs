@@ -16,6 +16,7 @@ static PREV_SET_REL_PATHLIST: OnceLock<pg_sys::set_rel_pathlist_hook_type> =
     OnceLock::new();
 static PREV_SET_JOIN_PATHLIST: OnceLock<pg_sys::set_join_pathlist_hook_type> =
     OnceLock::new();
+static PREV_JOIN_SEARCH: OnceLock<pg_sys::join_search_hook_type> = OnceLock::new();
 static PREV_CREATE_UPPER_PATHS: OnceLock<pg_sys::create_upper_paths_hook_type> =
     OnceLock::new();
 
@@ -36,6 +37,11 @@ pub(crate) fn init() {
         PREV_SET_JOIN_PATHLIST.get_or_init(|| {
             let previous = pg_sys::set_join_pathlist_hook;
             pg_sys::set_join_pathlist_hook = Some(pathlist::set_join_pathlist);
+            previous
+        });
+        PREV_JOIN_SEARCH.get_or_init(|| {
+            let previous = pg_sys::join_search_hook;
+            pg_sys::join_search_hook = Some(pathlist::join_search);
             previous
         });
         PREV_CREATE_UPPER_PATHS.get_or_init(|| {

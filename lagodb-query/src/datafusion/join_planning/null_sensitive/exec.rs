@@ -25,7 +25,7 @@ use futures::{Stream, StreamExt, stream};
 
 use super::facts::{BuildFacts, ObservedBuild, OuterRows};
 use crate::datafusion::join_planning::adaptive::AdaptiveHashJoinExec;
-use crate::datafusion::join_planning::staged_build::StagedInputExec;
+use crate::datafusion::physical_plan::StagedInputExec;
 use crate::plan::NullSensitiveAntiMode;
 
 /// Runs the RightAnti hash join that builds a NULL-sensitive SubPlan's

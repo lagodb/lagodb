@@ -14,7 +14,9 @@ use lagodb_core::query_contract::{RelationInstanceId, ScanId};
 use crate::datafusion::parallel::ParallelTableScanExec;
 use crate::datafusion::physical_plan::{CteScanInstanceExec, SerialCteExec};
 use crate::datafusion::table_scan::ExternalTableScanExec;
-use crate::plan::{AggCall, QueryFragment, QueryNode, SetOperationKind};
+use crate::plan::{
+    AggCall, HashBuildEstimate, QueryFragment, QueryNode, SetOperationKind,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RelationEstimate {
@@ -23,13 +25,22 @@ pub(super) struct RelationEstimate {
 }
 
 impl RelationEstimate {
+    pub(super) fn bytes(self) -> usize {
+        (self.rows * f64::from(self.width)) as usize
+    }
+
+    /// Whether PostgreSQL expects a hash table of this relation to stay within
+    /// this execution's `hash_mem`.
+    pub(super) fn fits_hash_memory(self) -> bool {
+        HashBuildEstimate::new(self.rows, self.width).fits_hash_memory()
+    }
+
     /// Statistics with estimated size only. PostgreSQL's per-column statistics
     /// stay in the planner, so columns remain unknown.
     pub(super) fn statistics(self, schema: &Schema) -> Statistics {
         let mut statistics = Statistics::new_unknown(schema);
         statistics.num_rows = Precision::Inexact(self.rows as usize);
-        statistics.total_byte_size =
-            Precision::Inexact((self.rows * f64::from(self.width)) as usize);
+        statistics.total_byte_size = Precision::Inexact(self.bytes());
         statistics
     }
 }
@@ -74,6 +85,14 @@ struct RecordedRelation {
     depth: Option<u32>,
 }
 
+/// The build input PostgreSQL chose for a join. Its estimate is kept here, since
+/// [`PlanEstimates::relation`] has none above a DISTINCT aggregate.
+#[derive(Debug)]
+struct PreferredBuild {
+    leaves: Box<[RelationLeaf]>,
+    estimate: RelationEstimate,
+}
+
 /// The estimate of each relation-tree subtree, keyed by its sorted leaf set
 /// and stage.
 ///
@@ -86,6 +105,10 @@ struct RecordedRelation {
 #[derive(Debug, Default)]
 pub(super) struct PlanEstimates {
     estimates: HashMap<EstimateKey, RelationEstimate>,
+    /// The build input PostgreSQL chose for a join
+    /// ([`JoinNode::prefers_right_build`](crate::plan::JoinNode::prefers_right_build)),
+    /// by the join's sorted leaf set. Each join of the tree has its own.
+    preferred_builds: HashMap<Box<[RelationLeaf]>, PreferredBuild>,
     has_join: bool,
 }
 
@@ -115,7 +138,16 @@ impl PlanEstimates {
                 let left = self.record(join.left())?;
                 let right = self.record(join.right())?;
                 let mut leaves = left.leaves;
-                leaves.extend(right.leaves);
+                leaves.extend_from_slice(&right.leaves);
+                if join.prefers_right_build() {
+                    self.preferred_builds.insert(
+                        Self::sorted(leaves.clone()),
+                        PreferredBuild {
+                            leaves: Self::sorted(right.leaves),
+                            estimate: right.estimate,
+                        },
+                    );
+                }
                 let estimate = RelationEstimate {
                     rows: join.estimated_rows(),
                     width: join
@@ -222,10 +254,9 @@ impl PlanEstimates {
                 _ if depth > 0 => EstimateStage::PostAggregateFilter { depth },
                 _ => EstimateStage::Relation,
             };
-            let mut key = leaves.clone().into_boxed_slice();
-            key.sort_unstable();
+            let leaves = Self::sorted(leaves.clone());
             self.estimates
-                .insert(EstimateKey { leaves: key, stage }, estimate);
+                .insert(EstimateKey { leaves, stage }, estimate);
         }
         Some(RecordedRelation {
             leaves,
@@ -243,12 +274,39 @@ impl PlanEstimates {
     ) -> Option<RelationEstimate> {
         let mut leaves = Vec::new();
         Self::collect_leaves(plan, &mut leaves);
-        leaves.sort_unstable();
         let key = EstimateKey {
-            leaves: leaves.into_boxed_slice(),
+            leaves: Self::sorted(leaves),
             stage: Self::stage(plan),
         };
         self.estimates.get(&key).copied()
+    }
+
+    /// Whether PostgreSQL chose the build input of any join.
+    pub(super) fn has_preferred_builds(&self) -> bool {
+        !self.preferred_builds.is_empty()
+    }
+
+    /// The estimate of `input` when PostgreSQL chose it as the build input of
+    /// its join with `other`. A rewrite that changed the join's inputs leaves no
+    /// choice.
+    pub(super) fn preferred_build(
+        &self,
+        input: &dyn ExecutionPlan,
+        other: &dyn ExecutionPlan,
+    ) -> Option<RelationEstimate> {
+        let mut leaves = Vec::new();
+        Self::collect_leaves(input, &mut leaves);
+        let build = Self::sorted(leaves.clone());
+        Self::collect_leaves(other, &mut leaves);
+        self.preferred_builds
+            .get(&Self::sorted(leaves))
+            .filter(|preferred| preferred.leaves == build)
+            .map(|preferred| preferred.estimate)
+    }
+
+    fn sorted(mut leaves: Vec<RelationLeaf>) -> Box<[RelationLeaf]> {
+        leaves.sort_unstable();
+        leaves.into_boxed_slice()
     }
 
     /// The stage of `plan`: its depth counts the aggregate stages emitting

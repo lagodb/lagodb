@@ -23,7 +23,8 @@ use datafusion::physical_plan::{
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, Stream, TryStreamExt};
 
-use super::super::staged_build::{StagedBuild, StagedInput, StagedInputExec};
+use super::super::staged_build::{StagedBuild, StagedInput};
+use crate::datafusion::physical_plan::StagedInputExec;
 use crate::datafusion::table_scan::{BuildKeys, PublishedBuildKeys};
 
 type SharedError = Arc<DataFusionError>;

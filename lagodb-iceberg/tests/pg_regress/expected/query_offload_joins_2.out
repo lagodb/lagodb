@@ -2,8 +2,9 @@
 -- QUERY_OFFLOAD_JOINS
 --
 -- Serial join semantics, key-type admission, parameterized inner-join rescans,
--- correlated scalar subquery decorrelation, grouped FROM subqueries, and
--- PostgreSQL physical join normalization for managed Iceberg query offload.
+-- correlated scalar subquery decorrelation, grouped FROM subqueries, PostgreSQL
+-- physical join normalization, and hash join build sides for managed Iceberg
+-- query offload.
 --
 -- PostgreSQL 18 chooses Hash Right Semi Join and Hash Right Anti Join;
 -- _1.out is the PostgreSQL 16-17 output (no right semi join). _2.out is the
@@ -12,8 +13,8 @@
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_joins.sql covers join types, key representations,
---     correlated scalar subqueries, grouped FROM subqueries, and physical join
---     normalization on managed Iceberg tables.
+--     correlated scalar subqueries, grouped FROM subqueries, physical join
+--     normalization, and hash join build sides on managed Iceberg tables.
 --   * query_offload_composition.sql covers multi-operator join + aggregate +
 --     ORDER BY/LIMIT composition, self joins, and character(n)/name keys.
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, keyless cross
@@ -247,18 +248,18 @@ ORDER BY left_id, right_id;
                Output: l.id, r.id
                ->  Hash Join
                      Join Type: Inner
-                     Hash Cond: l.key_i4 = r.key_i4 AND l.key_i8 = r.key_i8
+                     Hash Cond: r.key_i4 = l.key_i4 AND r.key_i8 = l.key_i8
                      Join Filter: ((l.measure < r.measure) AND ((l.measure + r.measure) >= Runtime Binding 2))
+                     ->  Table Scan on query_offload_joins.join_right r
+                           Access Method: iceberg
+                           Scan ID: 1
+                           Output: r.id, r.key_i4, r.key_i8, r.measure
                      ->  Table Scan on query_offload_joins.join_left l
                            Access Method: iceberg
                            Scan ID: 0
                            Output: l.id, l.key_i4, l.key_i8, l.measure
                            Filter: (id >= 2)
                            Pushed Filter: (id >= 2)
-                     ->  Table Scan on query_offload_joins.join_right r
-                           Access Method: iceberg
-                           Scan ID: 1
-                           Output: r.id, r.key_i4, r.key_i8, r.measure
 (22 rows)
 
 SELECT l.id AS left_id, r.id AS right_id
@@ -457,6 +458,103 @@ WHERE a.label = 'none';
 (1 row)
 
 RESET join_collapse_limit;
+-- A volatile join condition runs for each of the five pairs with equal keys,
+-- whether it reads no column or compares the two sides.
+CREATE SEQUENCE draws;
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r ON l.key_i4 = r.key_i4 AND nextval('draws') <= 3;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   PostgreSQL Expression Fallbacks: 1
+   ->  Aggregate
+         Aggregates: COUNT(*)
+         ->  Hash Join
+               Join Type: Inner
+               Hash Cond: l.key_i4 = r.key_i4
+               Join Filter: (PostgreSQL expression <= runtime value)
+               ->  Table Scan on join_left l
+                     Access Method: iceberg
+               ->  Table Scan on join_right r
+                     Access Method: iceberg
+(13 rows)
+
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r ON l.key_i4 = r.key_i4 AND nextval('draws') <= 3;
+ matches 
+---------
+       3
+(1 row)
+
+SELECT currval('draws');
+ currval 
+---------
+       5
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r
+  ON l.key_i4 = r.key_i4 AND l.id - l.id + nextval('draws') = r.id - r.id + 8;
+                                               QUERY PLAN                                               
+--------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   PostgreSQL Expression Fallbacks: 1
+   ->  Aggregate
+         Aggregates: COUNT(*)
+         ->  Hash Join
+               Join Type: Inner
+               Hash Cond: l.key_i4 = r.key_i4
+               Join Filter: (((l.id - l.id) + PostgreSQL expression) = ((r.id - r.id) + runtime value))
+               ->  Table Scan on join_left l
+                     Access Method: iceberg
+               ->  Table Scan on join_right r
+                     Access Method: iceberg
+(13 rows)
+
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r
+  ON l.key_i4 = r.key_i4 AND l.id - l.id + nextval('draws') = r.id - r.id + 8;
+ matches 
+---------
+       1
+(1 row)
+
+SELECT currval('draws');
+ currval 
+---------
+      10
+(1 row)
+
+-- An equality of expressions beside a volatile condition is still a hash key.
+SELECT substring(ln FROM ' (HashJoinExec: .* on=\[[^]]*\])') AS join_keys
+FROM pg_temp.explain_text($$
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r ON l.id + 100 = r.id AND nextval('draws') > 0
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+                                                   join_keys                                                   
+---------------------------------------------------------------------------------------------------------------
+ HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, lagodb_int_add(__lagodb_scan_0.id,Int32(100))@1)]
+(1 row)
+
+SELECT count(*) AS matches
+FROM join_left AS l
+JOIN join_right AS r ON l.id + 100 = r.id AND nextval('draws') > 0;
+ matches 
+---------
+       5
+(1 row)
+
+DROP SEQUENCE draws;
 -- ============================================================================
 -- Outer, semi, anti, and NULL-aware join semantics.
 -- ============================================================================
@@ -510,11 +608,11 @@ ORDER BY right_id, left_id NULLS LAST;
          Sort Key: r.id ASC NULLS LAST, l.id ASC NULLS LAST
          ->  Projection
                ->  Hash Join
-                     Join Type: Left
-                     Hash Cond: r.key_i4 = l.key_i4
-                     ->  Table Scan on join_right r
-                           Access Method: iceberg
+                     Join Type: Right
+                     Hash Cond: l.key_i4 = r.key_i4
                      ->  Table Scan on join_left l
+                           Access Method: iceberg
+                     ->  Table Scan on join_right r
                            Access Method: iceberg
 (12 rows)
 
@@ -1721,10 +1819,9 @@ FROM generate_series(10, 109) AS value;
 ANALYZE join_left;
 ANALYZE join_right;
 -- Right-oriented semi and anti join normalization through SelectedJoinPath:
--- the upper aggregate forces reconstruction from PostgreSQL's cheapest
--- HashPath rather than JoinCandidate's direct hook path. On PG18 the native
--- plan chooses Hash Right Semi Join; on PG16-18 it chooses Hash Right Anti
--- Join.
+-- the offloaded join is reconstructed from PostgreSQL's cheapest HashPath. On
+-- PG18 the native plan chooses Hash Right Semi Join; on PG16-18 it chooses Hash
+-- Right Anti Join.
 SET enable_nestloop = off;
 SET enable_mergejoin = off;
 SET lagodb.query_offload_mode = 'off';
@@ -1982,6 +2079,185 @@ WHERE l.key_i4 IN (SELECT r.key_i4 FROM join_right AS r);
 
 RESET enable_hashjoin;
 RESET enable_mergejoin;
+-- ============================================================================
+-- Hash join build sides: the engine builds the input PostgreSQL hashes when it
+-- fits hash_mem and is at most eight times the other one by PostgreSQL's
+-- estimated bytes, and otherwise the smaller input.
+-- ============================================================================
+-- purchase has nine product_id values on 50 rows each and 50 rows without one;
+-- the keys of the two product tables are unique, so PostgreSQL hashes them
+-- although they are larger.
+CREATE TABLE purchase (id integer, product_id integer) USING iceberg;
+CREATE TABLE product (id integer, price integer) USING iceberg;
+CREATE TABLE large_product (id integer) USING iceberg;
+INSERT INTO purchase
+SELECT g, nullif(g % 10, 0) FROM generate_series(1, 500) AS g;
+INSERT INTO product SELECT g, g * 2 FROM generate_series(1, 1000) AS g;
+INSERT INTO large_product SELECT g FROM generate_series(1, 20000) AS g;
+ANALYZE purchase;
+ANALYZE product;
+ANALYZE large_product;
+SET lagodb.query_offload_mode = 'off';
+EXPLAIN (COSTS OFF)
+SELECT b.id, b.product_id, p.id AS matched_id, p.price
+FROM purchase AS b LEFT JOIN product AS p ON p.id = b.product_id;
+             QUERY PLAN             
+------------------------------------
+ Hash Left Join
+   Hash Cond: (b.product_id = p.id)
+   ->  Seq Scan on purchase b
+   ->  Hash
+         ->  Seq Scan on product p
+(5 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT count(*), count(b.id), count(p.id), sum(p.id)
+FROM purchase AS b JOIN large_product AS p ON p.id = b.product_id;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (b.product_id = p.id)
+         ->  Seq Scan on purchase b
+         ->  Hash
+               ->  Seq Scan on large_product p
+(6 rows)
+
+SET lagodb.query_offload_mode = 'force';
+-- product is twice as large as purchase, so the engine builds it too. The first
+-- key of each pair is the build side's.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT 'left' AS join_type, count(*) AS n, count(b.id) AS purchases,
+       count(p.id) AS products, sum(p.price) AS price
+FROM purchase AS b LEFT JOIN product AS p ON p.id = b.product_id
+UNION ALL
+SELECT 'right', count(*), count(b.id), count(p.id), sum(p.price)
+FROM purchase AS b RIGHT JOIN product AS p ON p.id = b.product_id
+UNION ALL
+SELECT 'full', count(*), count(b.id), count(p.id), sum(p.price)
+FROM purchase AS b FULL JOIN product AS p ON p.id = b.product_id
+ORDER BY 1
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+                                                       plan_line                                                       
+-----------------------------------------------------------------------------------------------------------------------
+ Details: HashJoinExec: mode=CollectLeft, join_type=Right, on=[(id@0, product_id@1)], projection=[id@2, id@0, price@1]
+ Details: HashJoinExec: mode=CollectLeft, join_type=Left, on=[(id@0, product_id@1)], projection=[id@2, id@0, price@1]
+ Details: HashJoinExec: mode=CollectLeft, join_type=Full, on=[(id@0, product_id@1)], projection=[id@2, id@0, price@1]
+(3 rows)
+
+-- The purchases without a product and the 991 products without a purchase stay
+-- where the join preserves their side.
+SELECT 'left' AS join_type, count(*) AS n, count(b.id) AS purchases,
+       count(p.id) AS products, sum(p.price) AS price
+FROM purchase AS b LEFT JOIN product AS p ON p.id = b.product_id
+UNION ALL
+SELECT 'right', count(*), count(b.id), count(p.id), sum(p.price)
+FROM purchase AS b RIGHT JOIN product AS p ON p.id = b.product_id
+UNION ALL
+SELECT 'full', count(*), count(b.id), count(p.id), sum(p.price)
+FROM purchase AS b FULL JOIN product AS p ON p.id = b.product_id
+ORDER BY 1;
+ join_type |  n   | purchases | products |  price  
+-----------+------+-----------+----------+---------
+ full      | 1491 |       500 |     1441 | 1005410
+ left      |  500 |       500 |      450 |    4500
+ right     | 1441 |       450 |     1441 | 1005410
+(3 rows)
+
+-- The joined columns keep their order.
+SELECT b.id, b.product_id, p.id AS matched_id, p.price
+FROM purchase AS b LEFT JOIN product AS p ON p.id = b.product_id
+ORDER BY b.id
+LIMIT 12;
+ id | product_id | matched_id | price 
+----+------------+------------+-------
+  1 |          1 |          1 |     2
+  2 |          2 |          2 |     4
+  3 |          3 |          3 |     6
+  4 |          4 |          4 |     8
+  5 |          5 |          5 |    10
+  6 |          6 |          6 |    12
+  7 |          7 |          7 |    14
+  8 |          8 |          8 |    16
+  9 |          9 |          9 |    18
+ 10 |            |            |      
+ 11 |          1 |          1 |     2
+ 12 |          2 |          2 |     4
+(12 rows)
+
+-- large_product is 20 times as large as purchase, so the engine builds
+-- purchase.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*), count(b.id), count(p.id), sum(p.id)
+FROM purchase AS b JOIN large_product AS p ON p.id = b.product_id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+                                                  plan_line                                                   
+--------------------------------------------------------------------------------------------------------------
+ Details: HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(product_id@1, id@0)], projection=[id@0, id@2]
+(1 row)
+
+-- medium_product is three times as large as purchase, so the engine builds it
+-- as PostgreSQL does. With a hash_mem that only purchase fits, PostgreSQL still
+-- hashes medium_product, in batches, and the engine builds purchase.
+CREATE TABLE medium_product (id integer) USING iceberg;
+INSERT INTO medium_product SELECT g FROM generate_series(1, 3000) AS g;
+ANALYZE medium_product;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(b.id), sum(p.id)
+FROM purchase AS b JOIN medium_product AS p ON p.id = b.product_id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+                                                  plan_line                                                   
+--------------------------------------------------------------------------------------------------------------
+ Details: HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, product_id@1)], projection=[id@1, id@0]
+(1 row)
+
+SET work_mem = '64kB';
+SET hash_mem_multiplier = 1;
+SET lagodb.query_offload_mode = 'off';
+EXPLAIN (COSTS OFF)
+SELECT count(*), sum(b.id), sum(p.id)
+FROM purchase AS b JOIN medium_product AS p ON p.id = b.product_id;
+                   QUERY PLAN                   
+------------------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (b.product_id = p.id)
+         ->  Seq Scan on purchase b
+         ->  Hash
+               ->  Seq Scan on medium_product p
+(6 rows)
+
+SET lagodb.query_offload_mode = 'force';
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*), sum(b.id) AS purchase_ids, sum(p.id) AS product_ids
+FROM purchase AS b JOIN medium_product AS p ON p.id = b.product_id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: HashJoinExec';
+                                                  plan_line                                                   
+--------------------------------------------------------------------------------------------------------------
+ Details: HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(product_id@1, id@0)], projection=[id@0, id@2]
+(1 row)
+
+SELECT count(*), sum(b.id) AS purchase_ids, sum(p.id) AS product_ids
+FROM purchase AS b JOIN medium_product AS p ON p.id = b.product_id;
+ count | purchase_ids | product_ids 
+-------+--------------+-------------
+   450 |       112500 |        2250
+(1 row)
+
+RESET hash_mem_multiplier;
+RESET work_mem;
+DROP TABLE purchase;
+DROP TABLE product;
+DROP TABLE medium_product;
+DROP TABLE large_product;
 -- ============================================================================
 -- Cleanup
 -- ============================================================================

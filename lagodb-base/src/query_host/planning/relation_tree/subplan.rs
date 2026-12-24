@@ -204,6 +204,7 @@ impl RelationTreePlanner {
             on_filters: Vec::new(),
             null_aware,
             mark: None,
+            prefers_right_build: false,
             estimated_key_rows,
             estimated_rows,
         })
@@ -256,6 +257,7 @@ impl RelationTreePlanner {
                 null_test,
                 anti: lifted.anti,
             }),
+            prefers_right_build: false,
             estimated_key_rows,
             estimated_rows,
         })

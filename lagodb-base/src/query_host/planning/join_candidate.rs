@@ -1,4 +1,12 @@
 //! PostgreSQL join candidate recognition and path installation.
+//!
+//! A level's final join relation is planned once, after PostgreSQL's join
+//! search, from the join path PostgreSQL chose for it. PostgreSQL offers a join
+//! relation's pairs one by one before it has chosen, and under Force every pair
+//! costs nothing, so `add_path()` would keep the first pair, whatever its cost.
+//! A parameterized LATERAL join relation is the exception: PostgreSQL joins its
+//! paths to the outer relation within the same search, so its CustomPath must
+//! exist by then and is planned from the pair PostgreSQL presents.
 
 use std::ptr;
 
@@ -18,16 +26,43 @@ use crate::query_host::gucs::QueryOffloadMode;
 pub(super) struct JoinCandidate {
     root: *mut pg_sys::PlannerInfo,
     join_rel: *mut pg_sys::RelOptInfo,
+    /// The pair a parameterized LATERAL relation is planned from; `None` for
+    /// a level's final relation.
+    lateral: Option<LateralJoinPair>,
+}
+
+/// One join pair PostgreSQL presents for a parameterized LATERAL relation.
+struct LateralJoinPair {
     outer_rel: *mut pg_sys::RelOptInfo,
     inner_rel: *mut pg_sys::RelOptInfo,
     join_type: JoinType,
     restrict_list: *mut pg_sys::List,
     parameter_info: *mut pg_sys::ParamPathInfo,
-    rows: f64,
 }
 
 impl JoinCandidate {
-    pub(super) unsafe fn inspect(
+    /// The final join relation of `root`, for which PostgreSQL's join search
+    /// has added every path.
+    pub(super) unsafe fn for_final_relation(
+        root: *mut pg_sys::PlannerInfo,
+        join_rel: *mut pg_sys::RelOptInfo,
+    ) -> Option<Self> {
+        (unsafe { (*join_rel).lateral_relids }.is_null()
+            && unsafe { Self::supports_relation(root, join_rel) })
+        .then_some(Self {
+            root,
+            join_rel,
+            lateral: None,
+        })
+    }
+
+    /// A pair of the parameterized LATERAL relation that completes `root`
+    /// together with its outer relations.
+    //
+    // TODO: under Force this keeps the first pair PostgreSQL presents, as every
+    // pair costs nothing. PostgreSQL has no hook between a join relation's last
+    // pair and the joins above it.
+    pub(super) unsafe fn for_lateral_pair(
         root: *mut pg_sys::PlannerInfo,
         join_rel: *mut pg_sys::RelOptInfo,
         outer_rel: *mut pg_sys::RelOptInfo,
@@ -35,8 +70,49 @@ impl JoinCandidate {
         join_type: pg_sys::JoinType::Type,
         extra: *mut pg_sys::JoinPathExtraData,
     ) -> Option<Self> {
-        if QueryOffloadMode::current() == QueryOffloadMode::Off {
+        let lateral_relids = unsafe { (*join_rel).lateral_relids };
+        if lateral_relids.is_null() {
             return None;
+        }
+        let join_type = match join_type {
+            pg_sys::JoinType::JOIN_INNER => JoinType::Inner,
+            pg_sys::JoinType::JOIN_LEFT => JoinType::Left,
+            pg_sys::JoinType::JOIN_RIGHT => JoinType::Right,
+            pg_sys::JoinType::JOIN_FULL => JoinType::Full,
+            pg_sys::JoinType::JOIN_SEMI => JoinType::LeftSemi,
+            pg_sys::JoinType::JOIN_ANTI => JoinType::LeftAnti,
+            // PostgreSQL also presents right-oriented physical alternatives;
+            // their canonical left-oriented candidate is planned separately.
+            _ => return None,
+        };
+        if !unsafe { Self::supports_relation(root, join_rel) } {
+            return None;
+        }
+        let parameter_info =
+            unsafe { Self::minimum_parameterization(join_rel, lateral_relids) }?;
+        Some(Self {
+            root,
+            join_rel,
+            lateral: Some(LateralJoinPair {
+                outer_rel,
+                inner_rel,
+                join_type,
+                restrict_list: unsafe { (*extra).restrictlist },
+                parameter_info,
+            }),
+        })
+    }
+
+    /// Whether a CustomPath may compute `join_rel` as `root`'s complete
+    /// scan/join relation. `RelationTreePlanner` classifies the join
+    /// restrictions: it lifts a correlated scalar subquery and rejects
+    /// pseudoconstant and other SubPlan clauses.
+    unsafe fn supports_relation(
+        root: *mut pg_sys::PlannerInfo,
+        join_rel: *mut pg_sys::RelOptInfo,
+    ) -> bool {
+        if QueryOffloadMode::current() == QueryOffloadMode::Off {
+            return false;
         }
         // A nested scope the outer relation tree may import keeps its
         // standard paths: the outer tree rebuilds it from its JoinPaths
@@ -79,21 +155,16 @@ impl JoinCandidate {
             && (unsafe { (*parent).plan_params }.is_null()
                 || unsafe { QueryShape::of_level(&*root) }.supports_lifted_subquery())
         {
-            return None;
+            return false;
         }
-        let join_type = match join_type {
-            pg_sys::JoinType::JOIN_INNER => JoinType::Inner,
-            pg_sys::JoinType::JOIN_LEFT => JoinType::Left,
-            pg_sys::JoinType::JOIN_RIGHT => JoinType::Right,
-            pg_sys::JoinType::JOIN_FULL => JoinType::Full,
-            pg_sys::JoinType::JOIN_SEMI => JoinType::LeftSemi,
-            pg_sys::JoinType::JOIN_ANTI => JoinType::LeftAnti,
-            // PostgreSQL also presents right-oriented physical alternatives;
-            // their canonical left-oriented candidate is planned separately.
-            _ => return None,
-        };
         let planner = unsafe { &*root };
         let relation = unsafe { &*join_rel };
+        // Publish one path for the complete relation subtree. Installing
+        // Force-cost paths on intermediate JOINRELs can make add_path()
+        // discard the standard child JoinPaths needed for recursive
+        // reconstruction at the final level. The sole exception is a
+        // complete parameterized LATERAL subtree: its own relids plus its
+        // mandatory outer relids must cover the query exactly.
         if !unsafe { Self::covers_complete_query(planner, relation) }
             || !unsafe {
                 Self::target_references_only_relation(
@@ -103,58 +174,46 @@ impl JoinCandidate {
                 )
             }
         {
-            return None;
+            return false;
         }
-        let (parameter_info, rows) = if relation.lateral_relids.is_null() {
-            (ptr::null_mut(), relation.rows)
-        } else {
-            let parameter_info = unsafe {
-                Self::minimum_parameterization(join_rel, relation.lateral_relids)
-            }?;
-            (parameter_info, unsafe { (*parameter_info).ppi_rows })
-        };
-        if !unsafe { QueryShape::of_level(planner) }.supports_relation_root()
-            // Publish one path for the complete relation subtree. Installing
-            // Force-cost paths on intermediate JOINRELs can make add_path()
-            // discard the standard child JoinPaths needed for recursive
-            // reconstruction at the final level. The sole exception is a
-            // complete parameterized LATERAL subtree: its own relids plus its
-            // mandatory outer relids must cover the query exactly.
-            || !unsafe {
-                SingleRelationCandidate::expression_list_is_safe((*(*join_rel).reltarget).exprs,
+        let shape = unsafe { QueryShape::of_level(planner) };
+        shape.supports_relation_root()
+            && unsafe {
+                SingleRelationCandidate::expression_list_is_safe(
+                    (*relation.reltarget).exprs,
                 )
             }
-        {
-            return None;
-        }
-        // RelationTreePlanner classifies every join restriction: it lifts a
-        // correlated scalar subquery and rejects pseudoconstant and other
-        // SubPlan clauses.
-        let restrict_list = unsafe { (*extra).restrictlist };
-        Some(Self {
-            root,
-            join_rel,
-            outer_rel,
-            inner_rel,
-            join_type,
-            restrict_list,
-            parameter_info,
-            rows,
-        })
     }
 
     pub(super) unsafe fn plan(self) -> Result<(), QueryHostError> {
-        let Some(relation_tree) = (unsafe {
-            RelationTreePlanner::build_join(
-                self.root,
-                self.join_rel,
-                self.outer_rel,
-                self.inner_rel,
-                self.join_type,
-                self.restrict_list,
-                self.rows,
-            )
-        }) else {
+        let (relation_tree, parameter_info, rows) = match &self.lateral {
+            None => (
+                unsafe {
+                    RelationTreePlanner::build_final_join(self.root, self.join_rel)
+                },
+                ptr::null_mut(),
+                unsafe { (*self.join_rel).rows },
+            ),
+            Some(pair) => {
+                let rows = unsafe { (*pair.parameter_info).ppi_rows };
+                (
+                    unsafe {
+                        RelationTreePlanner::build_join(
+                            self.root,
+                            self.join_rel,
+                            pair.outer_rel,
+                            pair.inner_rel,
+                            pair.join_type,
+                            pair.restrict_list,
+                            rows,
+                        )
+                    },
+                    pair.parameter_info,
+                    rows,
+                )
+            }
+        };
+        let Some(relation_tree) = relation_tree else {
             return Ok(());
         };
         let ordering =
@@ -165,8 +224,8 @@ impl JoinCandidate {
         let Some(planned) = (unsafe { builder.build() }) else {
             return Ok(());
         };
-        QueryPathInstallation::new(self.join_rel, planned, self.rows)
-            .with_parameter_info(self.parameter_info)
+        QueryPathInstallation::new(self.join_rel, planned, rows)
+            .with_parameter_info(parameter_info)
             .install()
     }
 

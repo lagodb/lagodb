@@ -36,9 +36,10 @@ use self::runtime::{
 use super::JoinMemoryPolicy;
 use super::hybrid_hash::HybridHashJoin;
 use super::sort_merge::sort_merge_join;
+use super::staged_build::StagedBuild;
 pub(super) use super::staged_build::StagedInput;
-use super::staged_build::{StagedBuild, StagedInputExec};
 use crate::HashJoinFallback;
+use crate::datafusion::physical_plan::StagedInputExec;
 
 type SharedRuntimeInit = StdResult<Arc<SharedJoinRuntime>, Arc<DataFusionError>>;
 

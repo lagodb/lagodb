@@ -22,8 +22,8 @@ use self::probe_input::ProbeInput;
 use self::runs::{BucketGroup, BucketedInput};
 use self::split::ProbeSplit;
 use super::adaptive::{PartitionRun, StagedInput};
-use super::staged_build::StagedInputExec;
 use crate::HashJoinFallback;
+use crate::datafusion::physical_plan::StagedInputExec;
 
 /// Hash bits one split takes.
 const BUCKET_BITS: u32 = HashJoinFallback::HYBRID_HASH_BUCKET_BITS;

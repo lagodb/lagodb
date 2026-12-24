@@ -78,10 +78,10 @@ ORDER BY id;
          ->  Projection
                ->  Hash Join
                      Join Type: Inner
-                     Hash Cond: t.id = u.id
-                     ->  Table Scan on offload_types t
-                           Foreign Data Wrapper: lagodb_connectors
+                     Hash Cond: u.id = t.id
                      ->  Table Scan on offload_types u
+                           Foreign Data Wrapper: lagodb_connectors
+                     ->  Table Scan on offload_types t
                            Foreign Data Wrapper: lagodb_connectors
 (12 rows)
 

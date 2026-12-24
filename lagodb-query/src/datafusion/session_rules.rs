@@ -16,7 +16,8 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use super::join_planning::JoinSessionRules;
 use super::memory::QueryExecutionLimits;
 use super::physical_plan::{
-    EagerAggregateRule, RunningWindowRule, SerialCteRule, WindowTopNRule,
+    EagerAggregateRule, GroupingCascadeRule, RunningWindowRule, SerialCteRule,
+    WindowTopNRule,
 };
 use super::table_scan::PublishedBuildKeys;
 use crate::plan::QueryFragment;
@@ -59,7 +60,8 @@ impl<'a> QuerySessionRules<'a> {
         // decision shifts). The producers decide whether to publish a filter
         // while the plan is optimized, so turning them off here covers serial
         // and parallel runs.
-        if self.fragment.has_volatile_expression() {
+        let has_volatile = self.fragment.has_volatile_expression();
+        if has_volatile {
             let optimizer = &mut state.config_mut().options_mut().optimizer;
             optimizer.enable_topk_dynamic_filter_pushdown = false;
             optimizer.enable_join_dynamic_filter_pushdown = false;
@@ -86,7 +88,16 @@ impl<'a> QuerySessionRules<'a> {
         // column-free `random() < 0.5` and runs per input row. PostgreSQL's
         // HAVING classification therefore cannot gate the rule, and the rule
         // recurses into itself past any wrapper, so a fragment with HAVING
-        // runs without it and keeps all other DataFusion rewrites. Scan
+        // runs without it and keeps all other DataFusion rewrites.
+        //
+        // At a join the rule has no check for volatility either: a volatile
+        // condition of the join, or of a filter above it, that reads one side
+        // or no column moves into that side and runs once per input row, not
+        // once per joined row. A condition it infers for the other side of a
+        // join key also drops rows before a volatile filter there sees them.
+        // A fragment with a volatile expression therefore runs without the
+        // rule too. PostgreSQL has already placed the conditions of both kinds
+        // of fragment where its own rules allow. Scan
         // restrictions, and the conditions the relation tree derives for a
         // shared CTE's scans (`ScanNode::derived_filter`), reach the provider
         // through the scan binding either way.
@@ -95,7 +106,7 @@ impl<'a> QuerySessionRules<'a> {
             .iter()
             .filter(|rule| match rule.name() {
                 "eliminate_cross_join" => !has_join,
-                "push_down_filter" => !has_having,
+                "push_down_filter" => !has_having && !has_volatile,
                 _ => true,
             })
             .cloned()
@@ -122,6 +133,11 @@ impl<'a> QuerySessionRules<'a> {
         // After the rules that plan DataFusion's window node.
         if let Some(running) = RunningWindowRule::for_windows(&windows) {
             physical_rules.push(Arc::new(running));
+        }
+        // After the rules that merge, distribute and inspect DataFusion's
+        // aggregate node.
+        if self.fragment.has_grouping_sets() {
+            physical_rules.push(Arc::new(GroupingCascadeRule));
         }
         if self.fragment.has_ctes() {
             physical_rules

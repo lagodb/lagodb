@@ -568,10 +568,10 @@ JOIN explicit_jsonb b ON a.id = b.id;
    ->  Projection
          ->  Hash Join
                Join Type: Inner
-               Hash Cond: a.id = b.id
-               ->  Table Scan on rows_v2 a
-                     Foreign Data Wrapper: lagodb_iceberg
+               Hash Cond: b.id = a.id
                ->  Table Scan on explicit_jsonb b
+                     Foreign Data Wrapper: lagodb_iceberg
+               ->  Table Scan on rows_v2 a
                      Foreign Data Wrapper: lagodb_iceberg
 (10 rows)
 
@@ -612,13 +612,13 @@ JOIN nested_writable b ON a.id = b.id WHERE a.id > 10;
    ->  Projection
          ->  Hash Join
                Join Type: Inner
-               Hash Cond: a.id = b.id
+               Hash Cond: b.id = a.id
+               ->  Table Scan on nested_writable b
+                     Foreign Data Wrapper: lagodb_iceberg
                ->  Table Scan on nested_writable a
                      Foreign Data Wrapper: lagodb_iceberg
                      Filter: (id > 10)
                      Pushed Filter: (id > 10)
-               ->  Table Scan on nested_writable b
-                     Foreign Data Wrapper: lagodb_iceberg
 (12 rows)
 
 CREATE TEMP TABLE nested_written_rows AS
@@ -907,13 +907,13 @@ ORDER BY a.ts, a.id DESC;
          ->  Projection
                ->  Hash Join
                      Join Type: Inner
-                     Hash Cond: a.id = b.id
+                     Hash Cond: b.id = a.id
+                     ->  Table Scan on nanos b
+                           Foreign Data Wrapper: lagodb_iceberg
                      ->  Table Scan on nanos a
                            Foreign Data Wrapper: lagodb_iceberg
                            Filter: (id >= 5) AND (id <= 7)
                            Pushed Filter: ((id >= 5) AND (id <= 7))
-                     ->  Table Scan on nanos b
-                           Foreign Data Wrapper: lagodb_iceberg
 (14 rows)
 
 SELECT a.id

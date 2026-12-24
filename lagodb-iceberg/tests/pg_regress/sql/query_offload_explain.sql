@@ -360,6 +360,15 @@ JOIN dim d ON f.dim_id = d.id
 JOIN tag t ON d.tag_id = t.id
 WHERE t.name = 'tag-3';
 
+-- Without an aggregate, the join itself is the offloaded relation. It keeps the
+-- pair PostgreSQL chose, not the first one PostgreSQL tried.
+EXPLAIN (COSTS OFF)
+SELECT f.id, d.id, t.name
+FROM fact f
+JOIN dim d ON f.dim_id = d.id
+JOIN tag t ON d.tag_id = t.id
+WHERE t.name = 'tag-3';
+
 -- ============================================================================
 -- Window results the engine computes.
 -- ============================================================================

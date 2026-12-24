@@ -2,9 +2,10 @@
 //!
 //! The planner hook prepares provider Modify inputs in one query-tree walk.
 //! Modify post callbacks fix the resulting plan afterward. Query offload
-//! contributes its CustomPaths through `set_join_pathlist_hook`/
-//! `create_upper_paths_hook` and PostgreSQL CustomScan method tables; it only
-//! finishes its CustomScans in the planned statement, last.
+//! contributes its CustomPaths through `join_search_hook`,
+//! `set_join_pathlist_hook`, `create_upper_paths_hook` and PostgreSQL
+//! CustomScan method tables; it only finishes its CustomScans in the planned
+//! statement, last.
 
 use std::ffi::c_char;
 

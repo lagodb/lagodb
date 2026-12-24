@@ -10,8 +10,8 @@ mod table_scan_filter;
 
 pub use codec::{QueryPlanData, QueryPlanDataError};
 pub use costing::{
-    CostingContext, PlanCost, PlanEstimate, QueryCostError, QueryCostEstimator,
-    ScanCostTable, SpillCosting,
+    CostingContext, HashBuildEstimate, PlanCost, PlanEstimate, QueryCostError,
+    QueryCostEstimator, ScanCostTable, SpillCosting,
 };
 pub use explain::{
     PlanExplainNode, PlanExplainProperty, PlanExplainRelation, PlanExplainValue,
@@ -22,10 +22,10 @@ pub use ir::{
     ComparisonKind, CteDefinition, CteNode, CteScanNode, Decimal128Semantics,
     DecimalBound, DecimalOperator, DecimalRounding, ExecutionExpr,
     ExecutionScalarRepr, FilterNode, FixedDecimalType, GroupExpr, GroupingCall,
-    GroupingSets, JoinKey, JoinNode, JoinType, LimitEstimate, LimitNode, MarkFilter,
-    NullSensitiveAntiMode, NumericRepr, PostgresEvalExpr, PostgresEvalInput,
-    PostgresExprVolatility, Precomputed, ProjectExpr, ProjectNode, QueryFragment,
-    QueryNode, QueryPlanError, RelationValueRef, ScalarFunctionKind,
+    GroupingCascade, GroupingSets, JoinKey, JoinNode, JoinType, LimitEstimate,
+    LimitNode, MarkFilter, NullSensitiveAntiMode, NumericRepr, PostgresEvalExpr,
+    PostgresEvalInput, PostgresExprVolatility, Precomputed, ProjectExpr, ProjectNode,
+    QueryFragment, QueryNode, QueryPlanError, RelationValueRef, ScalarFunctionKind,
     ScalarFunctionNotation, ScalarSemantics, ScalarSubquery, ScanNode,
     SetOperationKind, SetOperationNode, SortComparison, SortDirection, SortExpr,
     SortFamily, SortNode, SortOperator, WindowCall, WindowFrame, WindowFunction,

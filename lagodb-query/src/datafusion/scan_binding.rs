@@ -197,7 +197,8 @@ impl ScanBinding {
     /// The scan reading `filter`, its PostgreSQL restriction.
     ///
     /// The restriction reaches the provider here, whatever DataFusion rules
-    /// run, since HAVING disables `push_down_filter`. The provider reads each
+    /// run: `push_down_filter` is off for HAVING and volatile expressions
+    /// (`QuerySessionRules::apply`). The provider reads each
     /// conjunct it supports for pruning; one it evaluates inexactly or not at
     /// all stays in the Filter above. A filter DataFusion derives later, such
     /// as one inferred across join keys, still reaches the provider through

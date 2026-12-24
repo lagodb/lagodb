@@ -564,10 +564,10 @@ WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:';
               plan_line              
 -------------------------------------
  Execution Mode: Serial
- ->  Table Scan on null_first nf
- Actual Input Rows: 2
  ->  Table Scan on null_first_key nk
  Actual Input Rows: 1
+ ->  Table Scan on null_first nf
+ Actual Input Rows: 2
 (5 rows)
 
 SELECT nf.v FROM null_first AS nf JOIN null_first_key AS nk ON nk.k = nf.k
@@ -869,6 +869,35 @@ WHERE t.name = 'tag-3';
 ------
   200
 (1 row)
+
+-- Without an aggregate, the join itself is the offloaded relation. It keeps the
+-- pair PostgreSQL chose, not the first one PostgreSQL tried.
+EXPLAIN (COSTS OFF)
+SELECT f.id, d.id, t.name
+FROM fact f
+JOIN dim d ON f.dim_id = d.id
+JOIN tag t ON d.tag_id = t.id
+WHERE t.name = 'tag-3';
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Projection
+         ->  Hash Join
+               Join Type: Inner
+               Hash Cond: f.dim_id = d.id
+               ->  Table Scan on fact f
+                     Access Method: iceberg
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: d.tag_id = t.id
+                     ->  Table Scan on dim d
+                           Access Method: iceberg
+                     ->  Table Scan on tag t
+                           Access Method: iceberg
+                           Filter: (name = 'tag-3'::text)
+                           Pushed Filter: (name = 'tag-3'::text)
+(17 rows)
 
 -- ============================================================================
 -- Window results the engine computes.

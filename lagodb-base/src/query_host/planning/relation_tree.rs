@@ -378,7 +378,13 @@ impl RelationTreePlanner {
         if !self.absorbs_every_cte() {
             return None;
         }
-        unsafe { self.ctes.restrict_shared(&root) };
+        unsafe {
+            self.ctes.restrict_shared(
+                &root,
+                &mut self.scan_origins,
+                &mut self.expressions,
+            );
+        }
         let consumed_plans = self.take_consumed_plans();
         let postgres_init_plans =
             unsafe { self.postgres_init_plans(&consumed_plans) }?;

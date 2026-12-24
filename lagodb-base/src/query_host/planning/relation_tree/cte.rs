@@ -31,11 +31,11 @@ use pgrx::pg_sys;
 
 use super::node::{PlannedCte, RelationNode};
 use super::set_operation::DerivedRows;
-use super::shared_cte::ReferenceFilters;
+use super::shared_cte::{ReferenceFilters, ReferenceJoins};
 use super::subquery::DerivedEstimate;
-use super::{RelationBinding, RelationTreePlanner};
+use super::{RelationBinding, RelationTreePlanner, ScanOrigin};
 use crate::query_host::planning::candidate::CteRelation;
-use crate::query_host::planning::expression::OutputValue;
+use crate::query_host::planning::expression::{OutputValue, QueryExpressionPlanner};
 
 /// The CTE definitions of one tree, in an order where each body reads only
 /// the definitions before it.
@@ -48,10 +48,16 @@ pub(super) struct CteCatalog {
 }
 
 impl CteCatalog {
-    /// Filter the body of each shared CTE by the condition its references'
-    /// filters imply (`shared_cte.rs`). Runs once every reference is in
-    /// `root`'s tree.
-    pub(super) unsafe fn restrict_shared(&mut self, root: &RelationNode) {
+    /// Filter the body of each shared CTE by the conditions its references'
+    /// filters and joins imply (`shared_cte.rs`). Runs once every reference is
+    /// in `root`'s tree. A scan a condition adds is registered in `scans` and
+    /// `expressions`.
+    pub(super) unsafe fn restrict_shared(
+        &mut self,
+        root: &RelationNode,
+        scans: &mut Vec<ScanOrigin>,
+        expressions: &mut QueryExpressionPlanner,
+    ) {
         // A CTE's body reads only CTEs before it: restricting the later ones
         // first adds their conditions to the filters of the references they
         // read.
@@ -68,16 +74,21 @@ impl CteCatalog {
                 .columns
                 .iter()
                 .map(|column| column.value().clone())
-                .collect();
-            let mut filters =
-                ReferenceFilters::new(CteId::from_index(index), columns);
+                .collect::<Vec<_>>();
+            let id = CteId::from_index(index);
+            let mut filters = ReferenceFilters::new(id, columns.clone());
+            let mut joins = ReferenceJoins::new(id);
             let mut complete = filters.collect(root);
+            joins.collect(root);
             for other in &self.definitions {
                 complete &= filters.collect(&other.body);
+                joins.collect(&other.body);
             }
+            let body = &mut self.definitions[index].body;
             if complete {
-                filters.restrict(&mut self.definitions[index].body);
+                filters.restrict(body);
             }
+            unsafe { joins.restrict(body, &columns, scans, expressions) };
         }
     }
 

@@ -57,6 +57,24 @@ pub(super) unsafe fn set_rel_pathlist(
     Ok(())
 }
 
+/// Add the query-offload path of the join relation PostgreSQL's join search
+/// returned, when it is the level's final one.
+pub(super) unsafe fn finish_join_search(
+    root: *mut pg_sys::PlannerInfo,
+    join_rel: *mut pg_sys::RelOptInfo,
+) -> Result<(), QueryHostError> {
+    let Some(candidate) = (unsafe {
+        join_candidate::JoinCandidate::for_final_relation(root, join_rel)
+    }) else {
+        return Ok(());
+    };
+    unsafe { candidate.plan() }?;
+    // The search recorded the relation's cheapest paths, which add_path()
+    // frees when the new path displaces them.
+    unsafe { pg_sys::set_cheapest(join_rel) };
+    Ok(())
+}
+
 pub(super) unsafe fn set_join_pathlist(
     root: *mut pg_sys::PlannerInfo,
     join_rel: *mut pg_sys::RelOptInfo,
@@ -66,7 +84,7 @@ pub(super) unsafe fn set_join_pathlist(
     extra: *mut pg_sys::JoinPathExtraData,
 ) -> Result<(), QueryHostError> {
     let Some(candidate) = (unsafe {
-        join_candidate::JoinCandidate::inspect(
+        join_candidate::JoinCandidate::for_lateral_pair(
             root, join_rel, outer_rel, inner_rel, join_type, extra,
         )
     }) else {

@@ -1,5 +1,7 @@
 //! Planner relation-tree nodes and late scan materialization.
 
+use std::ptr;
+
 use lagodb_core::expr::{ColumnRef, ExprType};
 use lagodb_core::query_contract::{
     CteId, OutputId, RelationInstanceId, ScalarId, ScanId,
@@ -104,6 +106,9 @@ pub(super) enum RelationNode {
         on_filters: Vec<ExecutionExpr>,
         null_aware: bool,
         mark: Option<RelationMark>,
+        /// Whether to build the right input even where it is the larger one
+        /// ([`JoinNode::prefers_right_build`]).
+        prefers_right_build: bool,
         estimated_key_rows: f64,
         estimated_rows: f64,
     },
@@ -211,6 +216,38 @@ pub(super) struct HavingScalar {
     pub(super) id: ScalarId,
     pub(super) node: RelationNode,
     pub(super) output: OutputId,
+}
+
+impl RelationScan {
+    /// `column` of this scan as a Var of its planner's range table.
+    pub(super) unsafe fn var(&self, column: ColumnRef) -> *mut pg_sys::Var {
+        unsafe {
+            pg_sys::makeVar(
+                self.relation.range_table_index as i32,
+                column.attno,
+                column.declared_type.type_oid,
+                column.declared_type.typmod,
+                column.declared_type.collation,
+                0,
+            )
+        }
+    }
+
+    /// PostgreSQL's estimate of the distinct values of `column` in the rows
+    /// of the scan, or `None` when it has no statistics for them.
+    pub(super) unsafe fn distinct_values(&self, column: ColumnRef) -> Option<f64> {
+        let mut info = pg_sys::EstimationInfo::default();
+        let values = unsafe {
+            pg_sys::estimate_num_groups(
+                self.root,
+                pg_sys::lappend(ptr::null_mut(), self.var(column).cast()),
+                self.estimated_rows,
+                ptr::null_mut(),
+                &raw mut info,
+            )
+        };
+        (info.flags & pg_sys::SELFLAG_USED_DEFAULT == 0).then_some(values)
+    }
 }
 
 impl RelationNode {
@@ -513,6 +550,7 @@ impl RelationNode {
                 on_filters,
                 null_aware,
                 mark,
+                prefers_right_build,
                 estimated_key_rows,
                 estimated_rows,
             } => {
@@ -567,6 +605,7 @@ impl RelationNode {
                             estimated_rows,
                         )
                         .ok()?
+                        .with_right_build_preference(prefers_right_build)
                     };
                 Some(QueryNode::Join(join))
             }

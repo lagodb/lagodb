@@ -915,10 +915,10 @@ ORDER BY t.label::bpchar, t.label;
          ->  Projection
                ->  Hash Join
                      Join Type: Inner
-                     Hash Cond: t.id = l.id
-                     ->  Table Scan on comp_text_order t
-                           Access Method: iceberg
+                     Hash Cond: l.id = t.id
                      ->  Table Scan on comp_left l
+                           Access Method: iceberg
+                     ->  Table Scan on comp_text_order t
                            Access Method: iceberg
 (12 rows)
 
@@ -947,10 +947,10 @@ ORDER BY t.label_varchar::bpchar DESC, t.label_varchar;
          ->  Projection
                ->  Hash Join
                      Join Type: Inner
-                     Hash Cond: t.id = l.id
-                     ->  Table Scan on comp_text_order t
-                           Access Method: iceberg
+                     Hash Cond: l.id = t.id
                      ->  Table Scan on comp_left l
+                           Access Method: iceberg
+                     ->  Table Scan on comp_text_order t
                            Access Method: iceberg
 (12 rows)
 

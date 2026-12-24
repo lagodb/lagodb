@@ -293,17 +293,7 @@ impl RelationTreePlanner {
             if scan.root != root {
                 return None;
             }
-            let var = unsafe {
-                pg_sys::makeVar(
-                    scan.relation.range_table_index as i32,
-                    key.attno,
-                    key.declared_type.type_oid,
-                    key.declared_type.typmod,
-                    key.declared_type.collation,
-                    0,
-                )
-            };
-            vars = unsafe { pg_sys::lappend(vars, var.cast()) };
+            vars = unsafe { pg_sys::lappend(vars, scan.var(*key).cast()) };
         }
         Some(unsafe {
             pg_sys::estimate_num_groups(
@@ -332,7 +322,10 @@ impl RelationTreePlanner {
     /// hold. Each scaled estimate is normalized by `clamp_row_est`, as
     /// PostgreSQL normalizes every join estimate. This approximates
     /// PostgreSQL's eager aggregation, which re-estimates each join from its
-    /// grouped input (`make_grouped_join_rel`), up to that rounding.
+    /// grouped input (`make_grouped_join_rel`), up to that rounding. A join
+    /// also keeps the build input PostgreSQL chose for the ungrouped rows:
+    /// either that input shrank, or it keeps the rows and keys it was chosen
+    /// for.
     fn rewrite_path(
         input: &mut RelationNode,
         path: &[Side],

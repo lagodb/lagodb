@@ -3,7 +3,7 @@
 --
 -- Materialized and inlined CTE absorption, multi-reference CTE boundaries,
 -- derived conditions that filter a shared CTE's body by its references'
--- filters, boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/
+-- filters and joins, boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/
 -- count(*) > 0), unabsorbed InitPlan handoff from omitted query levels,
 -- HAVING scalar subqueries over CTEs that the engine computes, and distributed
 -- parallel CTE and scalar pre-stages for managed Iceberg query offload.
@@ -279,7 +279,9 @@ ORDER BY 1;
                                        Access Method: iceberg
                      ->  Hash Join
                            Join Type: Inner
-                           Hash Cond: i.item_id = inventory.item_id
+                           Hash Cond: inventory.item_id = i.item_id
+                           ->  CTE Scan
+                                 CTE Name: cte1
                            ->  Hash Join
                                  Join Type: Inner
                                  Hash Cond: inventory.item_id = i.item_id
@@ -287,8 +289,6 @@ ORDER BY 1;
                                        CTE Name: cte1
                                  ->  Table Scan on item i
                                        Access Method: iceberg
-                           ->  CTE Scan
-                                 CTE Name: cte1
 (25 rows)
 
 WITH stocked AS MATERIALIZED (
@@ -480,7 +480,9 @@ ORDER BY 1;
                                        Access Method: iceberg
                      ->  Hash Join
                            Join Type: Inner
-                           Hash Cond: sale.customer_id = c.customer_id
+                           Hash Cond: c.customer_id = sale.customer_id
+                           ->  Table Scan on customer c
+                                 Access Method: iceberg
                            ->  Filter
                                  Filter: (SUM(sale.amount) > (AVG(SUM(sale.amount)) * runtime value::decimal(2, 1)))
                                  ->  Hash Join
@@ -493,8 +495,6 @@ ORDER BY 1;
                                              Aggregates: AVG(SUM(sale.amount))
                                              ->  CTE Scan
                                                    CTE Name: cte1
-                           ->  Table Scan on customer c
-                                 Access Method: iceberg
 (30 rows)
 
 WITH customer_total AS (
@@ -1117,6 +1117,335 @@ ORDER BY 1;
        2
 (2 rows)
 
+-- Every reference joins the CTE's week to the week of a filtered calendar: a
+-- week outside both months reaches no result, so the CTE's own calendar scan is
+-- semijoined to one more scan of it, filtered by either month. Each reference
+-- keeps its join. The sum reads both tables, so visit is not grouped before the
+-- join, whose rows the semijoin saves. Uses explain_text to leave out the Join
+-- Filter above the CTE, whose sides PG15 writes in the other order.
+CREATE TABLE calendar (
+    day_id integer,
+    week integer,
+    month integer,
+    weekday integer
+) USING iceberg;
+CREATE TABLE visit (day_id integer, amount integer) USING iceberg;
+INSERT INTO calendar
+SELECT g, g / 7, g / 30 + 1, g % 7 FROM generate_series(0, 699) AS g;
+INSERT INTO visit
+SELECT g % 700, g % 10 FROM generate_series(0, 13999) AS g;
+ANALYZE calendar;
+ANALYZE visit;
+SELECT ln AS plan_line
+FROM pg_temp.explain_text($$
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT a.week, a.total, b.total AS later_total
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.month = 2 AND ca.weekday = 0 AND cb.month = 4 AND cb.weekday = 0
+ORDER BY 1
+$$) AS ln
+WHERE ln !~ 'Join Filter:';
+                                                                                             plan_line                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Sort
+         Sort Key: c.week ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: c.week
+                                 Aggregates: SUM(CASE WHEN (c.weekday < runtime value) THEN v.amount ELSE runtime value END)
+                                 ->  Hash Join
+                                       Join Type: Inner
+                                       Hash Cond: v.day_id = c.day_id
+                                       ->  Table Scan on visit v
+                                             Access Method: iceberg
+                                       ->  Hash Join
+                                             Join Type: Left Semi
+                                             Hash Cond: c.week = cb.week
+                                             ->  Table Scan on calendar c
+                                                   Access Method: iceberg
+                                             ->  Table Scan on calendar cb
+                                                   Access Method: iceberg
+                                                   Derived Filter: (((cb.weekday = runtime value) AND (cb.month = runtime value)) OR ((cb.month = runtime value) AND (cb.weekday = runtime value)))
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: c.week = cb.week
+                           ->  CTE Scan
+                                 CTE Name: cte1
+                           ->  Nested Loop
+                                 Join Type: Inner
+                                 ->  Table Scan on calendar cb
+                                       Access Method: iceberg
+                                       Filter: (weekday = 0) AND (month = 4)
+                                       Pushed Filter: ((weekday = 0) AND (month = 4))
+                                 ->  Hash Join
+                                       Join Type: Inner
+                                       Hash Cond: c.week = ca.week
+                                       ->  CTE Scan
+                                             CTE Name: cte1
+                                       ->  Table Scan on calendar ca
+                                             Access Method: iceberg
+                                             Filter: (month = 2) AND (weekday = 0)
+                                             Pushed Filter: ((month = 2) AND (weekday = 0))
+(44 rows)
+
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT a.week, a.total, b.total AS later_total
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.month = 2 AND ca.weekday = 0 AND cb.month = 4 AND cb.weekday = 0
+ORDER BY 1;
+ week | total | later_total 
+------+-------+-------------
+    5 |   700 |         400
+    6 |   400 |         700
+    7 |   300 |         400
+    8 |   600 |         300
+(4 rows)
+
+-- A weekday keeps one row in seven and every week, so the CTE reads the
+-- calendar once.
+SELECT ln AS plan_line
+FROM pg_temp.explain_text($$
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT count(*), sum(a.total - b.total) AS difference
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.weekday = 0 AND cb.weekday = 1
+$$) AS ln
+WHERE ln !~ 'Join Filter:';
+                                                                                                  plan_line                                                                                                   
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Materialize CTEs
+         ->  CTE
+               CTE Name: cte1
+               ->  Aggregate
+                     Group Key: c.week
+                     Aggregates: SUM(CASE WHEN (c.weekday < runtime value) THEN v.amount ELSE runtime value END)
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: v.day_id = c.day_id
+                           ->  Table Scan on visit v
+                                 Access Method: iceberg
+                           ->  Table Scan on calendar c
+                                 Access Method: iceberg
+         ->  Aggregate
+               Aggregates: COUNT(*), SUM((SUM(CASE WHEN (c.weekday < runtime value) THEN v.amount ELSE runtime value END) - SUM(CASE WHEN (c.weekday < runtime value) THEN v.amount ELSE runtime value END)))
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: cb.week = c.week
+                     ->  Nested Loop
+                           Join Type: Inner
+                           ->  Table Scan on calendar cb
+                                 Access Method: iceberg
+                                 Filter: (weekday = 1)
+                                 Pushed Filter: (weekday = 1)
+                           ->  Hash Join
+                                 Join Type: Inner
+                                 Hash Cond: ca.week = c.week
+                                 ->  Table Scan on calendar ca
+                                       Access Method: iceberg
+                                       Filter: (weekday = 0)
+                                       Pushed Filter: (weekday = 0)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                     ->  CTE Scan
+                           CTE Name: cte1
+(37 rows)
+
+-- One reference keeps its weeks without a match, so the CTE keeps every week.
+EXPLAIN (COSTS OFF)
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT count(*), sum(a.total) AS total, count(cb.week) AS matched
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week AND ca.month = 2
+CROSS JOIN weekly AS b
+LEFT JOIN calendar AS cb ON cb.week = b.week AND cb.month = 4;
+                                                                QUERY PLAN                                                                
+------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Materialize CTEs
+         ->  CTE
+               CTE Name: cte1
+               ->  Aggregate
+                     Group Key: c.week
+                     Aggregates: SUM(CASE WHEN (c.weekday < runtime value) THEN v.amount ELSE runtime value END)
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: v.day_id = c.day_id
+                           ->  Table Scan on visit v
+                                 Access Method: iceberg
+                           ->  Table Scan on calendar c
+                                 Access Method: iceberg
+         ->  Aggregate
+               Aggregates: COUNT(*), SUM(SUM(CASE WHEN (c.weekday < runtime value) THEN v.amount ELSE runtime value END)), COUNT(cb.week)
+               ->  Hash Join
+                     Join Type: Inner
+                     Hash Cond: ca.week = c.week
+                     ->  Nested Loop
+                           Join Type: Inner
+                           ->  Hash Join
+                                 Join Type: Right
+                                 Hash Cond: cb.week = c.week
+                                 ->  Table Scan on calendar cb
+                                       Access Method: iceberg
+                                       Filter: (month = 4)
+                                       Pushed Filter: (month = 4)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                           ->  Table Scan on calendar ca
+                                 Access Method: iceberg
+                                 Filter: (month = 2)
+                                 Pushed Filter: (month = 2)
+                     ->  CTE Scan
+                           CTE Name: cte1
+(37 rows)
+
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT count(*), sum(a.total) AS total, count(cb.week) AS matched
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week AND ca.month = 2
+CROSS JOIN weekly AS b
+LEFT JOIN calendar AS cb ON cb.week = b.week AND cb.month = 4;
+ count |  total  | matched 
+-------+---------+---------
+  3720 | 1760800 |     900
+(1 row)
+
+-- nextval() runs for every week of the CTE, also those the join above drops, so
+-- the CTE keeps every week.
+CREATE SEQUENCE draws;
+EXPLAIN (COSTS OFF)
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT a.week, a.total, b.total AS later_total
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.month = 2 AND ca.weekday = 0 AND cb.month = 4 AND cb.weekday = 0
+  AND a.total > nextval('draws')
+ORDER BY 1;
+                                                                          QUERY PLAN                                                                           
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   PostgreSQL Expression Fallbacks: 1
+   ->  Sort
+         Sort Key: c.week ASC NULLS LAST
+         ->  Projection
+               ->  Materialize CTEs
+                     ->  CTE
+                           CTE Name: cte1
+                           ->  Aggregate
+                                 Group Key: c.week
+                                 Aggregates: SUM(CASE WHEN (c.weekday < runtime value) THEN v.amount ELSE runtime value END)
+                                 ->  Hash Join
+                                       Join Type: Inner
+                                       Hash Cond: v.day_id = c.day_id
+                                       ->  Table Scan on visit v
+                                             Access Method: iceberg
+                                       ->  Table Scan on calendar c
+                                             Access Method: iceberg
+                     ->  Hash Join
+                           Join Type: Inner
+                           Hash Cond: c.week = cb.week
+                           ->  Nested Loop
+                                 Join Type: Inner
+                                 Join Filter: ((c.week + runtime value) = c.week)
+                                 ->  CTE Scan
+                                       CTE Name: cte1
+                                 ->  Hash Join
+                                       Join Type: Inner
+                                       Hash Cond: c.week = ca.week
+                                       ->  Filter
+                                             Filter: (SUM(CASE WHEN (c.weekday < runtime value) THEN v.amount ELSE runtime value END) > PostgreSQL expression)
+                                             ->  CTE Scan
+                                                   CTE Name: cte1
+                                       ->  Table Scan on calendar ca
+                                             Access Method: iceberg
+                                             Filter: (month = 2) AND (weekday = 0)
+                                             Pushed Filter: ((month = 2) AND (weekday = 0))
+                           ->  Table Scan on calendar cb
+                                 Access Method: iceberg
+                                 Filter: (weekday = 0) AND (month = 4)
+                                 Pushed Filter: ((weekday = 0) AND (month = 4))
+(42 rows)
+
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT a.week, a.total, b.total AS later_total
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.month = 2 AND ca.weekday = 0 AND cb.month = 4 AND cb.weekday = 0
+  AND a.total > nextval('draws')
+ORDER BY 1;
+ week | total | later_total 
+------+-------+-------------
+    5 |   700 |         400
+    6 |   400 |         700
+    7 |   300 |         400
+    8 |   600 |         300
+(4 rows)
+
+SELECT currval('draws');
+ currval 
+---------
+     100
+(1 row)
+
+DROP SEQUENCE draws;
+DROP TABLE calendar;
+DROP TABLE visit;
 -- ============================================================================
 -- Boolean SubPlan LEFT MARK rewrites under OR and DISTINCT.
 -- ============================================================================
@@ -1840,6 +2169,10 @@ $$);
          Sort Key: sale.channel ASC NULLS LAST
          ->  Nested Loop
                Join Type: Inner
+               ->  Table Scan on customer c
+                     Access Method: iceberg
+                     Filter: (region = 'east'::text)
+                     Pushed Filter: (region = 'east'::text)
                ->  Filter
                      Filter: ((AVG(sale.amount) >= runtime value::decimal(11, 6)))
                      ->  Aggregate
@@ -1847,10 +2180,6 @@ $$);
                            Aggregates: AVG(sale.amount)
                            ->  Table Scan on sale
                                  Access Method: iceberg
-               ->  Table Scan on customer c
-                     Access Method: iceberg
-                     Filter: (region = 'east'::text)
-                     Pushed Filter: (region = 'east'::text)
    InitPlan 1
      ->  Custom Scan (LagoDB Query Offload)
            Engine: DataFusion
@@ -1939,12 +2268,12 @@ $$, analyze_plan => true, mask_local_memory => true);
                      ->  Hash Join
                            Join Type: Inner
                            Hash Cond: item_id = item_id
+                           ->  CTE Scan
+                                 CTE Name: cte1
                            ->  Filter
                                  Filter: (SUM(quantity) > runtime value)
                                  ->  CTE Scan
                                        CTE Name: cte1
-                           ->  CTE Scan
-                                 CTE Name: cte1
 (34 rows)
 
 WITH per_item AS MATERIALIZED (

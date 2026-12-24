@@ -23,14 +23,25 @@ unsafe extern "C-unwind" {
 
 /// A build input's planned size, in the terms PostgreSQL sizes a hash table.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct HashBuildEstimate {
+pub struct HashBuildEstimate {
     rows: f64,
     width: i32,
 }
 
 impl HashBuildEstimate {
-    pub(super) const fn new(rows: f64, width: i32) -> Self {
+    pub const fn new(rows: f64, width: i32) -> Self {
         Self { rows, width }
+    }
+
+    /// Bytes of the input's rows, without the hash table's overhead.
+    pub fn byte_size(self) -> f64 {
+        self.rows * f64::from(self.width)
+    }
+
+    /// Whether PostgreSQL expects a hash table of this input to stay within one
+    /// `hash_mem`.
+    pub fn fits_hash_memory(self) -> bool {
+        self.hash_memory_units() <= 1.0
     }
 
     /// How many `hash_mem`s PostgreSQL sizes this input at: 1 when it keeps

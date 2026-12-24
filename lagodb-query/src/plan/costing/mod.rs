@@ -8,6 +8,7 @@ mod scan_costs;
 mod set_operation;
 mod window;
 
+pub use hash_build::HashBuildEstimate;
 pub use scan_costs::ScanCostTable;
 
 use lagodb_core::query_contract::ScanId;
@@ -20,7 +21,6 @@ use super::ir::{
     QueryFragment, QueryNode, ScanNode, SortComparison, SortNode,
 };
 use aggregate::AggregateCostStrategy;
-use hash_build::HashBuildEstimate;
 use join::JoinCostStrategy;
 use limit::LimitCostStrategy;
 use set_operation::SetOperationCostStrategy;

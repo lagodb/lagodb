@@ -309,6 +309,7 @@ impl RelationTreePlanner {
             on_filters: Vec::new(),
             null_aware: false,
             mark: None,
+            prefers_right_build: false,
             estimated_key_rows: outer_rows,
             estimated_rows: outer_rows,
         };

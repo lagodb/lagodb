@@ -3,8 +3,9 @@
 use super::{CostingContext, PlanCost, PlanEstimate, QueryCostError};
 use crate::plan::ir::AggregateNode;
 
-/// Every input row evaluates the group keys and arguments and updates one
-/// group of every grouping set; ordered aggregates sort their input.
+/// Every input row evaluates the group keys and arguments once and updates one
+/// group of every grouping set the engine groups it by; ordered aggregates sort
+/// their input.
 pub(super) struct AggregateCostStrategy<'aggregate> {
     context: CostingContext,
     aggregate: &'aggregate AggregateNode,
@@ -49,17 +50,26 @@ impl<'aggregate> AggregateCostStrategy<'aggregate> {
             .iter()
             .filter(|call| call.uses_distinct_state())
             .count();
-        // Each input row updates one group of every grouping set.
-        let set_count = aggregate
-            .grouping_sets()
-            .map_or(1, |grouping_sets| grouping_sets.sets().len());
-        let transition_units = (aggregate.groups().len()
-            + aggregate.aggregates().len()
-            + distinct_states)
-            * set_count;
-        let aggregate_cost = self
-            .context
-            .expression_cost(input.rows, expression_units + transition_units);
+        // Each row updates one group: an input row in every grouping set, or
+        // in the finest one, whose groups the coarser sets then combine.
+        let grouped_rows =
+            aggregate
+                .grouping_sets()
+                .map_or(input.rows, |grouping_sets| {
+                    let every_set = grouping_sets.sets().len() as f64 * input.rows;
+                    grouping_sets.cascade(aggregate.aggregates()).map_or(
+                        every_set,
+                        |cascade| {
+                            let combined =
+                                cascade.combined_rows(aggregate.estimated_rows());
+                            every_set.min(input.rows + combined)
+                        },
+                    )
+                });
+        let transition_units =
+            aggregate.groups().len() + aggregate.aggregates().len() + distinct_states;
+        let aggregate_cost = context.expression_cost(input.rows, expression_units)
+            + context.expression_cost(grouped_rows, transition_units);
         let ordered_states = aggregate
             .aggregates()
             .iter()

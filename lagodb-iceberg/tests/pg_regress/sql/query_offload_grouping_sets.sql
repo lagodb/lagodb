@@ -3,9 +3,9 @@
 --
 -- GROUPING SETS / ROLLUP / GROUPING(...) bitmasks, derived grouped subqueries,
 -- keyless joins with NUMERIC rounding and ASCII upper/lower under C collation,
--- DISTINCT composed with grouping, and grouping sets aggregated in two stages
--- (partial results by every key, combined per set) for managed Iceberg query
--- offload.
+-- DISTINCT composed with grouping, grouping sets computed from each other, and
+-- grouping sets aggregated in two stages (partial results by every key,
+-- combined per set) for managed Iceberg query offload.
 --
 -- PostgreSQL 18 wraps pulled-up Vars under GROUPING SETS in PlaceHolderVars
 -- (REPLACE_WRAP_ALL), keeping Left Semi in the region_sale IN subquery and
@@ -14,8 +14,8 @@
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_grouping_sets.sql covers ROLLUP/GROUPING, derived grouped
---     subqueries, DISTINCT-over-grouping, and two-stage grouping sets on
---     managed Iceberg tables.
+--     subqueries, DISTINCT-over-grouping, grouping sets computed from each
+--     other, and two-stage grouping sets on managed Iceberg tables.
 --   * query_offload_windows.sql covers window aggregates, frames, and run
 --     conditions.
 --   * query_offload_setops.sql covers UNION/INTERSECT/EXCEPT.
@@ -411,10 +411,11 @@ DROP TABLE region_sale;
 -- Grouping sets in two stages over many rows per finest group.
 -- ============================================================================
 
--- 400 rows in 8 (store, day) groups: ROLLUP's three sets hash 1200 rows in one
--- stage, and 400 + 3 * 8 in two, so the engine first groups by both keys and
--- then combines the partial results per set. Store 2 has no ratio on day 4,
--- so that group's count(ratio) is 0 and its avg(ratio) NULL.
+-- An average is not computed from finer averages. 400 rows in 8 (store, day)
+-- groups: ROLLUP's three sets hash 1200 rows in one stage, and 400 + 3 * 8 in
+-- two, so the engine first groups by both keys and then combines the partial
+-- results per set. Store 2 has no ratio on day 4, so that group's count(ratio)
+-- is 0 and its avg(ratio) NULL.
 CREATE TABLE daily_sale (
     store_id integer,
     day integer,
@@ -456,14 +457,115 @@ FROM daily_sale
 GROUP BY ROLLUP (store_id, day)
 ORDER BY store_id NULLS LAST, day NULLS LAST;
 
+-- In serial execution the engine computes each of the two stages in one
+-- aggregate over its input, without a partial and a final step of its own.
+SELECT substring(ln FROM 'AggregateExec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, avg(units) AS avg_units
+FROM daily_sale
+GROUP BY ROLLUP (store_id)
+ORDER BY store_id NULLS LAST
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'AggregateExec: mode=';
+
+-- ============================================================================
+-- Grouping sets computed from each other: the engine groups the input by every
+-- key, and each other set combines the groups of a finer one.
+-- ============================================================================
+
+-- CUBE over a key that is NULL in some rows: the group of rows without a ratio
+-- stays apart from the rows of the sets without the key.
+SELECT substring(ln FROM 'Details: (GroupingCascadeExec.*)') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, ratio, GROUPING(store_id, day, ratio) AS g,
+       count(*) AS n, sum(amount) AS amount
+FROM daily_sale
+WHERE day >= 3
+GROUP BY CUBE (store_id, day, ratio)
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Details: GroupingCascadeExec';
+
+SELECT store_id, day, ratio, GROUPING(store_id, day, ratio) AS g,
+       count(*) AS n, sum(amount) AS amount
+FROM daily_sale
+WHERE day >= 3
+GROUP BY CUBE (store_id, day, ratio)
+ORDER BY g, store_id, day, ratio;
+
+-- The finest set applies each aggregate's FILTER, once per input row. A group
+-- whose rows all fail it counts 0 and has no minimum, sum or boolean result.
+SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, GROUPING(store_id, day) AS g,
+       count(*) FILTER (WHERE day < 4) AS n,
+       min(amount) FILTER (WHERE day < 4) AS low,
+       sum(units) FILTER (WHERE day < 4) AS units,
+       bool_and(units < 6) FILTER (WHERE day < 4) AS all_small,
+       bool_or(units = 0) FILTER (WHERE day < 4) AS any_zero
+FROM daily_sale
+GROUP BY GROUPING SETS ((day), (store_id, day), ())
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Exec: mode=';
+
+SELECT store_id, day, GROUPING(store_id, day) AS g,
+       count(*) FILTER (WHERE day < 4) AS n,
+       min(amount) FILTER (WHERE day < 4) AS low,
+       sum(units) FILTER (WHERE day < 4) AS units,
+       bool_and(units < 6) FILTER (WHERE day < 4) AS all_small,
+       bool_or(units = 0) FILTER (WHERE day < 4) AS any_zero
+FROM daily_sale
+GROUP BY GROUPING SETS ((day), (store_id, day), ())
+ORDER BY g, store_id, day;
+
+-- Without a set of every key, the sets are not computed from each other: with
+-- so few groups the engine takes the two stages above.
+SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, count(*) AS n
+FROM daily_sale
+GROUP BY GROUPING SETS ((store_id), (day))
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Exec: mode=';
+
+-- The same holds with repeated sets, each of which returns its groups again.
+SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, count(*) AS n
+FROM daily_sale
+WHERE day = 1
+GROUP BY GROUPING SETS ((store_id, day), (store_id), (store_id), ())
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Exec: mode=';
+
+SELECT store_id, day, count(*) AS n
+FROM daily_sale
+WHERE day = 1
+GROUP BY GROUPING SETS ((store_id, day), (store_id), (store_id), ())
+ORDER BY store_id, day;
+
+-- And for more than seven sets that would combine the groups of one set, which
+-- would all be grouped at the same time. Here the ten sets of two keys would
+-- read the set of every key.
+SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
+FROM pg_temp.explain_text($$
+SELECT store_id, day, units, amount, ratio, count(*) AS n
+FROM daily_sale
+GROUP BY GROUPING SETS ((store_id, day, units, amount, ratio),
+                       (store_id, day), (store_id, units),
+                       (store_id, amount), (store_id, ratio),
+                       (day, units), (day, amount), (day, ratio),
+                       (units, amount), (units, ratio), (amount, ratio))
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Exec: mode=';
+
 DROP TABLE daily_sale;
 
--- sum(real) adds in float8 and rounds to real once (query offload
--- semantics), also across the two stages: the partial sums stay float8. Every
--- input and partial sum here is exact in float8, so any order of addition
--- gives the grand total 0.75, while a partial sum rounded to real would lose
--- the 0.75 to 16777216 and give 0. PostgreSQL adds in float4, so its result
--- depends on the order of the rows.
+-- sum(real) adds in float8 and rounds to real once (query offload semantics).
+-- Its sums stay float8 from one grouping set to another. Every input and
+-- partial sum here is exact in float8, so any order of addition gives the grand
+-- total 0.75, while a partial sum rounded to real would lose the 0.75 to
+-- 16777216 and give 0. PostgreSQL adds in float4, so its result depends on the
+-- order of the rows.
 CREATE TABLE real_sale (
     store_id integer,
     units real
@@ -488,16 +590,18 @@ FROM real_sale
 GROUP BY ROLLUP (store_id)
 ORDER BY store_id NULLS LAST;
 
--- In serial execution the engine computes each of the two stages in one
--- aggregate over its input, without a partial and a final step of its own.
-SELECT substring(ln FROM 'AggregateExec: mode=\w+') AS stage
-FROM pg_temp.explain_text($$
-SELECT store_id, sum(units) AS units
+-- Beside an average the grouping sets take two stages, and the partial sums
+-- stay float8 between them too.
+EXPLAIN (COSTS OFF)
+SELECT store_id, sum(units) AS units, avg(store_id) AS avg_store
 FROM real_sale
 GROUP BY ROLLUP (store_id)
-ORDER BY store_id NULLS LAST
-$$, analyze_plan => true, verbose_plan => true) AS ln
-WHERE ln ~ 'AggregateExec: mode=';
+ORDER BY store_id NULLS LAST;
+
+SELECT store_id, sum(units) AS units, avg(store_id) AS avg_store
+FROM real_sale
+GROUP BY ROLLUP (store_id)
+ORDER BY store_id NULLS LAST;
 
 DROP TABLE real_sale;
 

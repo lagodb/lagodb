@@ -30,7 +30,7 @@ use crate::datafusion::memory::{
     ParticipantMemoryRecorder, QueryExecutionLimits, TaskMemoryPool,
 };
 use crate::datafusion::pg_ranking;
-use crate::datafusion::physical_plan::RunningWindowRule;
+use crate::datafusion::physical_plan::{GroupingCascadeRule, RunningWindowRule};
 use crate::datafusion::scan_callbacks::WorkerTableScanSource;
 use crate::datafusion::spill::SharedFiles;
 use crate::datafusion::table_scan::PublishedBuildKeys;
@@ -247,8 +247,8 @@ struct TaskSessionBuilder {
     participant: Option<Arc<ParticipantMemoryRecorder>>,
 }
 
-/// The leader's plan crosses to a worker with DataFusion's window nodes, and no
-/// optimizer rule runs on the plan a worker decodes.
+/// The leader's plan crosses to a worker with DataFusion's window and aggregate
+/// nodes, and no optimizer rule runs on the plan a worker decodes.
 #[async_trait::async_trait]
 impl WorkerPlanRewriteHandler for RunningWindowRule {
     async fn handle(
@@ -256,6 +256,16 @@ impl WorkerPlanRewriteHandler for RunningWindowRule {
         ev: WorkerPlanRewriteEvent<'_>,
     ) -> DataFusionResult<WorkerPlanRewriteEventResponse> {
         Self::replace_windows(ev.plan).map(WorkerPlanRewriteEventResponse::new)
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerPlanRewriteHandler for GroupingCascadeRule {
+    async fn handle(
+        &self,
+        ev: WorkerPlanRewriteEvent<'_>,
+    ) -> DataFusionResult<WorkerPlanRewriteEventResponse> {
+        Self::replace_aggregates(ev.plan).map(WorkerPlanRewriteEventResponse::new)
     }
 }
 
@@ -293,6 +303,7 @@ impl WorkerSessionBuilder for TaskSessionBuilder {
                 self.ctes.clone(),
             ))
             .with_distributed_worker_plan_rewrite_handler(RunningWindowRule)
+            .with_distributed_worker_plan_rewrite_handler(GroupingCascadeRule)
             // The plan arrives after the session exists: the rewrite hook publishes
             // the task's memory limit, the finished hook reports its peaks.
             .with_distributed_worker_plan_rewrite_handler(memory.clone())

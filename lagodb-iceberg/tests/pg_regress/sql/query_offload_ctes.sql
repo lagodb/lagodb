@@ -3,7 +3,7 @@
 --
 -- Materialized and inlined CTE absorption, multi-reference CTE boundaries,
 -- derived conditions that filter a shared CTE's body by its references'
--- filters, boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/
+-- filters and joins, boolean SubPlan LEFT MARK rewrites (EXISTS/NOT EXISTS/IN/
 -- count(*) > 0), unabsorbed InitPlan handoff from omitted query levels,
 -- HAVING scalar subqueries over CTEs that the engine computes, and distributed
 -- parallel CTE and scalar pre-stages for managed Iceberg query offload.
@@ -518,6 +518,141 @@ FROM stock AS e
 JOIN stock AS w ON w.item_id = e.item_id
 WHERE e.warehouse = 'east' AND w.warehouse = 'west'
 ORDER BY 1;
+
+-- Every reference joins the CTE's week to the week of a filtered calendar: a
+-- week outside both months reaches no result, so the CTE's own calendar scan is
+-- semijoined to one more scan of it, filtered by either month. Each reference
+-- keeps its join. The sum reads both tables, so visit is not grouped before the
+-- join, whose rows the semijoin saves. Uses explain_text to leave out the Join
+-- Filter above the CTE, whose sides PG15 writes in the other order.
+CREATE TABLE calendar (
+    day_id integer,
+    week integer,
+    month integer,
+    weekday integer
+) USING iceberg;
+CREATE TABLE visit (day_id integer, amount integer) USING iceberg;
+INSERT INTO calendar
+SELECT g, g / 7, g / 30 + 1, g % 7 FROM generate_series(0, 699) AS g;
+INSERT INTO visit
+SELECT g % 700, g % 10 FROM generate_series(0, 13999) AS g;
+ANALYZE calendar;
+ANALYZE visit;
+
+SELECT ln AS plan_line
+FROM pg_temp.explain_text($$
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT a.week, a.total, b.total AS later_total
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.month = 2 AND ca.weekday = 0 AND cb.month = 4 AND cb.weekday = 0
+ORDER BY 1
+$$) AS ln
+WHERE ln !~ 'Join Filter:';
+
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT a.week, a.total, b.total AS later_total
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.month = 2 AND ca.weekday = 0 AND cb.month = 4 AND cb.weekday = 0
+ORDER BY 1;
+
+-- A weekday keeps one row in seven and every week, so the CTE reads the
+-- calendar once.
+SELECT ln AS plan_line
+FROM pg_temp.explain_text($$
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT count(*), sum(a.total - b.total) AS difference
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.weekday = 0 AND cb.weekday = 1
+$$) AS ln
+WHERE ln !~ 'Join Filter:';
+
+-- One reference keeps its weeks without a match, so the CTE keeps every week.
+EXPLAIN (COSTS OFF)
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT count(*), sum(a.total) AS total, count(cb.week) AS matched
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week AND ca.month = 2
+CROSS JOIN weekly AS b
+LEFT JOIN calendar AS cb ON cb.week = b.week AND cb.month = 4;
+
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT count(*), sum(a.total) AS total, count(cb.week) AS matched
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week AND ca.month = 2
+CROSS JOIN weekly AS b
+LEFT JOIN calendar AS cb ON cb.week = b.week AND cb.month = 4;
+
+-- nextval() runs for every week of the CTE, also those the join above drops, so
+-- the CTE keeps every week.
+CREATE SEQUENCE draws;
+EXPLAIN (COSTS OFF)
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT a.week, a.total, b.total AS later_total
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.month = 2 AND ca.weekday = 0 AND cb.month = 4 AND cb.weekday = 0
+  AND a.total > nextval('draws')
+ORDER BY 1;
+
+WITH weekly AS (
+    SELECT c.week, sum(CASE WHEN c.weekday < 5 THEN v.amount END) AS total
+    FROM visit AS v
+    JOIN calendar AS c ON c.day_id = v.day_id
+    GROUP BY c.week
+)
+SELECT a.week, a.total, b.total AS later_total
+FROM weekly AS a
+JOIN calendar AS ca ON ca.week = a.week
+JOIN weekly AS b ON b.week = a.week + 9
+JOIN calendar AS cb ON cb.week = b.week
+WHERE ca.month = 2 AND ca.weekday = 0 AND cb.month = 4 AND cb.weekday = 0
+  AND a.total > nextval('draws')
+ORDER BY 1;
+SELECT currval('draws');
+DROP SEQUENCE draws;
+DROP TABLE calendar;
+DROP TABLE visit;
 
 -- ============================================================================
 -- Boolean SubPlan LEFT MARK rewrites under OR and DISTINCT.

@@ -41,6 +41,7 @@ struct JoinLevel {
     restrictions: *mut pg_sys::List,
     parameterized: *mut pg_sys::List,
     estimated_rows: Option<f64>,
+    prefers_right_build: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -105,10 +106,26 @@ impl JoinLevelPredicates {
 }
 
 impl RelationTreePlanner {
-    /// Build the exact join alternative presented to `set_join_pathlist_hook`.
-    /// Child JOINRELs are reconstructed from their cheapest standard PostgreSQL
-    /// join path, so ordinary Join offload and aggregate-over-join materialize
-    /// the same provider-neutral relation-tree representation.
+    /// The tree of `root`'s final join relation `join_rel`, reconstructed from
+    /// its cheapest standard PostgreSQL join path as each child JOINREL is, so
+    /// ordinary Join offload and aggregate-over-join materialize the same
+    /// provider-neutral relation-tree representation.
+    pub(in crate::query_host::planning) unsafe fn build_final_join(
+        root: *mut pg_sys::PlannerInfo,
+        join_rel: *mut pg_sys::RelOptInfo,
+    ) -> Option<PlannedRelationTree> {
+        let relids = unsafe { (*join_rel).relids };
+        let rtis = unsafe { Self::collect_base_relids(root, relids) }?;
+        let mut planner =
+            unsafe { Self::for_rtis(root, rtis, relids, ptr::null_mut()) }?;
+        let relation_root =
+            unsafe { planner.build_selected_subtree(root, join_rel, true) }?;
+        planner.finish(relation_root)
+    }
+
+    /// Build the exact join alternative presented to `set_join_pathlist_hook`
+    /// for a parameterized LATERAL relation, over its children as
+    /// [`Self::build_final_join`] reconstructs them.
     pub(in crate::query_host::planning) unsafe fn build_join(
         root: *mut pg_sys::PlannerInfo,
         join_rel: *mut pg_sys::RelOptInfo,
@@ -141,6 +158,7 @@ impl RelationTreePlanner {
                 restrictions,
                 parameterized: ptr::null_mut(),
                 estimated_rows: Some(estimated_rows),
+                prefers_right_build: false,
             })
         }?;
         planner.finish(relation_root)
@@ -215,6 +233,7 @@ impl RelationTreePlanner {
                 restrictions: selected.restrictions,
                 parameterized: selected.parameterized,
                 estimated_rows: None,
+                prefers_right_build: selected.prefers_right_build,
             })
         }
     }
@@ -229,6 +248,7 @@ impl RelationTreePlanner {
             restrictions,
             parameterized,
             estimated_rows,
+            prefers_right_build,
         } = level;
         let scope = JoinRestrictionScope {
             root,
@@ -299,6 +319,9 @@ impl RelationTreePlanner {
             on_filters: predicates.on_filters,
             null_aware: false,
             mark: None,
+            // PostgreSQL chose the build input of a decorrelated scope for the
+            // rows of one outer row.
+            prefers_right_build: prefers_right_build && !decorrelated,
             estimated_key_rows,
             estimated_rows: join_rows,
         };

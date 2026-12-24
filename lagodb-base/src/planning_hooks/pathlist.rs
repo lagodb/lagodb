@@ -1,6 +1,6 @@
-//! Previous-first relation and upper pathlist routing.
+//! Previous-first relation, join and upper pathlist routing.
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 
 use lagodb_core::diag::{PgReportError, ReportableError};
 use lagodb_core::expr::planning::PlanRelationResolver;
@@ -10,7 +10,8 @@ use pgrx::{pg_guard, pg_sys};
 use crate::query_host;
 
 use super::{
-    PREV_CREATE_UPPER_PATHS, PREV_SET_JOIN_PATHLIST, PREV_SET_REL_PATHLIST, registry,
+    PREV_CREATE_UPPER_PATHS, PREV_JOIN_SEARCH, PREV_SET_JOIN_PATHLIST,
+    PREV_SET_REL_PATHLIST, registry,
 };
 
 #[pg_guard]
@@ -71,6 +72,29 @@ pub(super) unsafe extern "C-unwind" fn set_join_pathlist(
         )
     }
     .report_unwrap();
+}
+
+/// Runs PostgreSQL's own join search, then offers query offload the finished
+/// join relation.
+#[pg_guard]
+pub(super) unsafe extern "C-unwind" fn join_search(
+    root: *mut pg_sys::PlannerInfo,
+    levels_needed: c_int,
+    initial_rels: *mut pg_sys::List,
+) -> *mut pg_sys::RelOptInfo {
+    // SAFETY: the arguments are PostgreSQL's own for this join problem, and
+    // the choice without a predecessor is `make_rel_from_joinlist`'s.
+    let join_rel = unsafe {
+        if let Some(Some(previous)) = PREV_JOIN_SEARCH.get() {
+            previous(root, levels_needed, initial_rels)
+        } else if pg_sys::enable_geqo && levels_needed >= pg_sys::geqo_threshold {
+            pg_sys::geqo(root, levels_needed, initial_rels)
+        } else {
+            pg_sys::standard_join_search(root, levels_needed, initial_rels)
+        }
+    };
+    unsafe { query_host::finish_join_search(root, join_rel) }.report_unwrap();
+    join_rel
 }
 
 #[pg_guard]

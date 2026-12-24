@@ -43,6 +43,14 @@ pub(crate) unsafe fn create_upper_paths(
         .map_err(error::QueryHostError::into_report)
 }
 
+pub(crate) unsafe fn finish_join_search(
+    root: *mut pg_sys::PlannerInfo,
+    join_rel: *mut pg_sys::RelOptInfo,
+) -> Result<(), PgReportError> {
+    unsafe { planning::finish_join_search(root, join_rel) }
+        .map_err(error::QueryHostError::into_report)
+}
+
 pub(crate) unsafe fn set_join_pathlist(
     root: *mut pg_sys::PlannerInfo,
     join_rel: *mut pg_sys::RelOptInfo,
