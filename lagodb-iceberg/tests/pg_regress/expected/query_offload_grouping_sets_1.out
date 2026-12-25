@@ -1075,11 +1075,13 @@ WHERE ln ~ 'Exec: mode=';
 (2 rows)
 
 -- The same holds with repeated sets, each of which returns its groups again.
+-- The filter is no equality, because PostgreSQL before 18 takes a column equal to
+-- a constant for sorted even where a grouping set makes it NULL.
 SELECT substring(ln FROM '\w+Exec: mode=\w+') AS stage
 FROM pg_temp.explain_text($$
 SELECT store_id, day, count(*) AS n
 FROM daily_sale
-WHERE day = 1
+WHERE day < 2
 GROUP BY GROUPING SETS ((store_id, day), (store_id), (store_id), ())
 $$, analyze_plan => true, verbose_plan => true) AS ln
 WHERE ln ~ 'Exec: mode=';
@@ -1091,7 +1093,7 @@ WHERE ln ~ 'Exec: mode=';
 
 SELECT store_id, day, count(*) AS n
 FROM daily_sale
-WHERE day = 1
+WHERE day < 2
 GROUP BY GROUPING SETS ((store_id, day), (store_id), (store_id), ())
 ORDER BY store_id, day;
  store_id | day |  n  
