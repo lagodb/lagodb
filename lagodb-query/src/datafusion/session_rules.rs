@@ -13,7 +13,7 @@ use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFin
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 
-use super::join_planning::JoinSessionRules;
+use super::join_planning::{DynamicFilterPlacementRule, JoinSessionRules};
 use super::memory::QueryExecutionLimits;
 use super::physical_plan::{
     EagerAggregateRule, GroupingCascadeRule, PlainStringSortRule, RunningWindowRule,
@@ -129,6 +129,11 @@ impl<'a> QuerySessionRules<'a> {
         }
         if state.config().target_partitions() == 1 {
             Self::combine_serial_aggregates(&mut physical_rules);
+            // After `FilterPushdown(Post)` attaches the filters to the scans. The
+            // workers of a parallel run place them in the stages they receive.
+            if has_join {
+                physical_rules.push(Arc::new(DynamicFilterPlacementRule));
+            }
         }
         // After the rules that plan or inspect DataFusion's sort node.
         if self.limits.spill_enabled() {

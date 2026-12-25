@@ -6,11 +6,11 @@
 -- tables: external Sort and TopK admission, decorrelated subquery build
 -- sizing, serial and parallel adaptive hash joins (hybrid hash bucket groups,
 -- bucket resplitting, hot-key sort-merge fallback, CollectLeft broadcast
--- overflow, and batched-hash toggle), admission and overdraft of hash join
--- builds close to hash_mem, materialized CTE spilling, grouped and
--- ungrouped aggregates, long string group and sort keys, cross joins, limits
--- on a window's rank, lagodb.query_offload_spill, and temp_file_limit
--- enforcement with session recovery.
+-- overflow, runtime bounds of builds that overflow, and batched-hash toggle),
+-- admission and overdraft of hash join builds close to hash_mem, materialized
+-- CTE spilling, grouped and ungrouped aggregates, long string group and sort
+-- keys, cross joins, limits on a window's rank, lagodb.query_offload_spill,
+-- and temp_file_limit enforcement with session recovery.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_spill.sql covers work_mem/hash_mem spilling, overdrafts,
@@ -116,7 +116,8 @@ SET lagodb.query_offload_mode = 'force';
 SET work_mem = '64kB';
 
 -- ============================================================================
--- Sort and TopK admission, and decorrelated subquery build sizing.
+-- Sort and TopK admission, long string sort keys, and decorrelated subquery
+-- build sizing.
 -- ============================================================================
 
 -- A Sort whose input batch alone exceeds its share spills runs instead of
@@ -143,6 +144,75 @@ FROM fact AS f
 JOIN dim AS d ON d.key = f.key
 ORDER BY f.key DESC, f.id
 OFFSET 39595;
+
+-- Four long string sort keys that repeat. The keys of one batch of rows take
+-- more than work_mem, their distinct strings only 36kB, so the sort must count
+-- the strings of every row, serially and in every worker.
+SET work_mem = '4MB';
+SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "SortExec"
+                   && @."Metric: spill_count" > 0)')
+           AS sort_spilled
+FROM pg_temp.explain_json($$
+SELECT f.id, c.a,
+       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
+FROM fact AS f
+JOIN coded AS c ON c.id = f.key
+$$) AS document(plan);
+
+CREATE TEMP TABLE spill_result AS
+SELECT f.id, c.a,
+       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
+FROM fact AS f
+JOIN coded AS c ON c.id = f.key;
+
+SET lagodb.query_offload_parallel_min_scan_rows = 0;
+SET max_parallel_workers_per_gather = 2;
+SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "SortExec"
+                   && @."Metric: spill_count" > 0)')
+           AS sort_spilled
+FROM pg_temp.explain_json($$
+SELECT f.id, c.a,
+       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
+FROM fact AS f
+JOIN coded AS c ON c.id = f.key
+$$) AS document(plan);
+
+CREATE TEMP TABLE parallel_result AS
+SELECT f.id, c.a,
+       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
+FROM fact AS f
+JOIN coded AS c ON c.id = f.key;
+RESET max_parallel_workers_per_gather;
+RESET lagodb.query_offload_parallel_min_scan_rows;
+SET work_mem = '64kB';
+
+WITH expected(id, a, "position") AS (
+    SELECT g, repeat(md5('a' || key % 36), 8),
+           row_number() OVER (
+               PARTITION BY key % 36
+               ORDER BY md5('b' || (key + key / 36 % 2) % 36) COLLATE "C" DESC,
+                        md5('c' || (key + key / 72 % 2) % 36) COLLATE "C",
+                        md5('d' || (key + key / 144 % 2) % 36) COLLATE "C",
+                        g)
+    FROM generate_series(1, 39600) AS g, LATERAL (SELECT g % 20000 AS key) AS k
+    WHERE key BETWEEN 1 AND 12000
+)
+SELECT 'serial extra' AS kind, * FROM (TABLE spill_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'serial missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) AS m
+UNION ALL
+SELECT 'parallel extra' AS kind, * FROM (TABLE parallel_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'parallel missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE parallel_result) AS m
+ORDER BY 1, 2;
+SELECT (SELECT count(*) FROM spill_result) AS serial_rows,
+       (SELECT count(*) FROM parallel_result) AS parallel_rows;
+DROP TABLE spill_result;
+DROP TABLE parallel_result;
 
 -- A bounded ORDER BY ... LIMIT runs as TopK, which cannot spill; it
 -- overdrafts work_mem without starving the spilling hash join below it.
@@ -238,6 +308,25 @@ SELECT 'missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) 
 ORDER BY 1, 2, 4;
 SELECT count(*) AS joined_rows FROM spill_result;
 DROP TABLE spill_result;
+
+-- dim is stored in key order and overflows before its last key is read. The
+-- keys read so far must not bound the ids the scan of fact returns: ids 1 to
+-- 19999 equal their key, and all of them match.
+SELECT jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "ProbeBoundExec")."Details"')
+           AS probe_bound,
+       jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec")."Metric: fallback_partitions"')
+           AS fallback_partitions
+FROM pg_temp.explain_json($$
+SELECT count(*), sum(f.id), max(f.id)
+FROM fact AS f
+JOIN dim AS d ON d.key = f.key AND f.id <= d.key
+$$) AS document(plan);
+
+SELECT count(*), sum(f.id), max(f.id)
+FROM fact AS f
+JOIN dim AS d ON d.key = f.key AND f.id <= d.key;
 
 -- Semi, anti and mark joins over the same overflowing inputs join group by
 -- group too.
@@ -617,25 +706,29 @@ WHERE d.key NOT IN (SELECT f.key FROM fact AS f);
 
 -- A skewed Partitioned build overflows the partition holding key 7 while its
 -- other partitions fit. Their shared dynamic-filter accumulator must still
--- complete, and the overflowing partition joins through the fallback path.
+-- complete, and the overflowing partition joins through the fallback path. The
+-- others hold no key that bounds f.id, and must not bound it without key 7.
 SET hash_mem_multiplier = 1.0;
 SELECT jsonb_path_exists(plan,
            '$.** ? (@."Node Type" == "HashJoinExec"
                    && @."Details" like_regex "mode=Partitioned")') AS partitioned,
+       jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "ProbeBoundExec")."Details"')
+           AS probe_bound,
        jsonb_path_exists(plan,
            '$.** ? (@."Node Type" == "AdaptiveHashJoinExec"
                    && @."Metric: fallback_partitions" > 0)') AS overflowed
 FROM pg_temp.explain_json($$
 SELECT count(*), count(s.note), count(f.id)
 FROM skew AS s
-JOIN fact AS f ON f.key = s.key
+JOIN fact AS f ON f.key = s.key AND f.id >= s.key
 $$) AS document(plan);
 
 SELECT count(*) AS joined_rows,
        count(s.note) AS note_rows,
        count(f.id) AS fact_rows
 FROM skew AS s
-JOIN fact AS f ON f.key = s.key;
+JOIN fact AS f ON f.key = s.key AND f.id >= s.key;
 RESET hash_mem_multiplier;
 
 -- Both inputs exceed hash_mem, so the join is Partitioned and its probe scan is
@@ -657,7 +750,31 @@ FROM fact AS f
 JOIN dim AS d ON d.key = f.key
 $$) AS document(plan);
 
--- Once hash_mem fits dim, the same join switches to broadcast CollectLeft.
+-- PostgreSQL estimates most of dim to pass the filter on key, so the join is
+-- Partitioned, but the 800 keys that do fit every partition. The scan is bounded
+-- by the largest key of all partitions, 19999, which is also the last match.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "HashJoinExec"
+                   && @."Details" like_regex "mode=Partitioned")') AS partitioned,
+       jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "ProbeBoundExec")."Details"')
+           AS probe_bound,
+       jsonb_path_query_first(plan,
+           '$.** ? (@."Node Type" == "AdaptiveHashJoinExec")."Metric: fallback_partitions"')
+           AS fallback_partitions
+FROM pg_temp.explain_json($$
+SELECT count(d.label), sum(f.id), max(f.id)
+FROM fact AS f
+JOIN dim AS d ON d.key = f.key AND f.id <= d.key
+WHERE d.key < 20000 AND d.key % 25 / 24 <> 0
+$$) AS document(plan);
+
+SELECT count(d.label), sum(f.id), max(f.id)
+FROM fact AS f
+JOIN dim AS d ON d.key = f.key AND f.id <= d.key
+WHERE d.key < 20000 AND d.key % 25 / 24 <> 0;
+
+-- Once hash_mem fits dim, its join with fact switches to broadcast CollectLeft.
 SET work_mem = '4MB';
 SELECT jsonb_path_exists(plan,
            '$.** ? (@."Node Type" == "HashJoinExec"
@@ -944,101 +1061,6 @@ SELECT 'parallel missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE paral
 ORDER BY 1, 5;
 SELECT (SELECT count(*) FROM spill_result) AS serial_groups,
        (SELECT count(*) FROM parallel_result) AS parallel_groups;
-DROP TABLE spill_result;
-DROP TABLE parallel_result;
-
--- Sorting long strings that repeat. The sort holds a copy of the string for
--- every row, about 3MB, and spills them.
-SELECT jsonb_path_exists(plan,
-           '$.** ? (@."Node Type" == "SortExec"
-                   && @."Metric: spill_count" > 0)')
-           AS sort_spilled
-FROM pg_temp.explain_json($$
-SELECT id, a, row_number() OVER (PARTITION BY a ORDER BY id DESC) AS position
-FROM coded
-$$) AS document(plan);
-
-CREATE TEMP TABLE spill_result AS
-SELECT id, a, row_number() OVER (PARTITION BY a ORDER BY id DESC) AS position
-FROM coded;
-
-WITH expected(id, a, "position") AS (
-    SELECT g, repeat(md5('a' || g % 36), 8), ((12000 - g) / 36 + 1)::bigint
-    FROM generate_series(1, 12000) AS g
-)
-SELECT 'extra' AS kind, * FROM (TABLE spill_result EXCEPT ALL TABLE expected) AS e
-UNION ALL
-SELECT 'missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) AS m
-ORDER BY 1, 2;
-SELECT count(*) AS sorted_rows FROM spill_result;
-DROP TABLE spill_result;
-
--- Four long string sort keys that repeat. The keys of one batch of rows take
--- more than work_mem, their distinct strings only 36kB, so the sort must count
--- the strings of every row, serially and in every worker.
-SET work_mem = '4MB';
-SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
-       jsonb_path_exists(plan,
-           '$.** ? (@."Node Type" == "SortExec"
-                   && @."Metric: spill_count" > 0)')
-           AS sort_spilled
-FROM pg_temp.explain_json($$
-SELECT f.id, c.a,
-       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
-FROM fact AS f
-JOIN coded AS c ON c.id = f.key
-$$) AS document(plan);
-
-CREATE TEMP TABLE spill_result AS
-SELECT f.id, c.a,
-       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
-FROM fact AS f
-JOIN coded AS c ON c.id = f.key;
-
-SET lagodb.query_offload_parallel_min_scan_rows = 0;
-SET max_parallel_workers_per_gather = 2;
-SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
-       jsonb_path_exists(plan,
-           '$.** ? (@."Node Type" == "SortExec"
-                   && @."Metric: spill_count" > 0)')
-           AS sort_spilled
-FROM pg_temp.explain_json($$
-SELECT f.id, c.a,
-       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
-FROM fact AS f
-JOIN coded AS c ON c.id = f.key
-$$) AS document(plan);
-
-CREATE TEMP TABLE parallel_result AS
-SELECT f.id, c.a,
-       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
-FROM fact AS f
-JOIN coded AS c ON c.id = f.key;
-RESET max_parallel_workers_per_gather;
-RESET lagodb.query_offload_parallel_min_scan_rows;
-SET work_mem = '64kB';
-
-WITH expected(id, a, "position") AS (
-    SELECT g, repeat(md5('a' || key % 36), 8),
-           row_number() OVER (
-               PARTITION BY key % 36
-               ORDER BY md5('b' || (key + key / 36 % 2) % 36) COLLATE "C" DESC,
-                        md5('c' || (key + key / 72 % 2) % 36) COLLATE "C",
-                        md5('d' || (key + key / 144 % 2) % 36) COLLATE "C",
-                        g)
-    FROM generate_series(1, 39600) AS g, LATERAL (SELECT g % 20000 AS key) AS k
-    WHERE key BETWEEN 1 AND 12000
-)
-SELECT 'serial extra' AS kind, * FROM (TABLE spill_result EXCEPT ALL TABLE expected) AS e
-UNION ALL
-SELECT 'serial missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) AS m
-UNION ALL
-SELECT 'parallel extra' AS kind, * FROM (TABLE parallel_result EXCEPT ALL TABLE expected) AS e
-UNION ALL
-SELECT 'parallel missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE parallel_result) AS m
-ORDER BY 1, 2;
-SELECT (SELECT count(*) FROM spill_result) AS serial_rows,
-       (SELECT count(*) FROM parallel_result) AS parallel_rows;
 DROP TABLE spill_result;
 DROP TABLE parallel_result;
 

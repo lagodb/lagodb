@@ -7,13 +7,16 @@ mod dynamic_filter;
 mod estimates;
 mod hybrid_hash;
 mod null_sensitive;
+mod probe_bound;
 mod sort_merge;
 mod staged_build;
 mod statistics;
 mod strategy;
 
 pub(in crate::datafusion) use self::adaptive::AdaptiveHashJoinExec;
+pub(in crate::datafusion) use self::dynamic_filter::DynamicFilterPlacementRule;
 pub(in crate::datafusion) use self::null_sensitive::NullSensitiveAntiJoinExec;
+pub(in crate::datafusion) use self::probe_bound::{ProbeBound, ProbeBoundExec};
 
 use std::sync::Arc;
 
@@ -22,11 +25,11 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 
 use self::build_side::PreferredBuildSideRule;
-use self::dynamic_filter::DynamicFilterPlacementRule;
 use self::estimates::PlanEstimates;
 use self::null_sensitive::{
     LagoQueryPlanner, NullSensitiveBuildSideRule, NullSensitiveProbeRule,
 };
+use self::probe_bound::ProbeBoundRule;
 use self::statistics::PlanStatisticsProvider;
 use self::strategy::JoinStrategyRule;
 use super::memory::QueryExecutionLimits;
@@ -113,6 +116,12 @@ impl JoinSessionRules {
             .position(|rule| rule.name() == "EnsureRequirements")
             .expect("the default physical optimizer includes EnsureRequirements");
         rules.insert(ensure_requirements + 1, Arc::new(NullSensitiveProbeRule));
-        rules.push(Arc::new(DynamicFilterPlacementRule));
+        if self.limits.spill_enabled() {
+            let filter_pushdown = rules
+                .iter()
+                .position(|rule| rule.name() == "FilterPushdown(Post)")
+                .expect("the default physical optimizer pushes dynamic filters");
+            rules.insert(filter_pushdown, Arc::new(ProbeBoundRule));
+        }
     }
 }

@@ -23,6 +23,7 @@ use super::cte::{
     CteWriteProto,
 };
 use super::partitioned_topk::PartitionedTopKProto;
+use super::probe_bound::ProbeBoundProto;
 use super::scalar::ScalarSlotUdf;
 use super::scan_exec::ParallelTableScanExec;
 use crate::HashJoinFallback;
@@ -31,7 +32,7 @@ use crate::datafusion::decimal_arithmetic::PgDecimalArithmeticUdf;
 use crate::datafusion::decimal_bound::PgDecimalBoundUdf;
 use crate::datafusion::integer_abs::PgIntegerAbsUdf;
 use crate::datafusion::join_planning::{
-    AdaptiveHashJoinExec, JoinMemoryPolicy, NullSensitiveAntiJoinExec,
+    AdaptiveHashJoinExec, JoinMemoryPolicy, NullSensitiveAntiJoinExec, ProbeBoundExec,
 };
 use crate::datafusion::pg_arithmetic::{
     PgArithmeticOperator, PgDateArithmeticUdf, PgIntegerArithmeticUdf,
@@ -47,10 +48,10 @@ use lagodb_core::query_contract::ScanId;
 
 /// Every plan node this codec owns, tagged by kind: the adaptive join, the
 /// NULL-sensitive anti join, a CTE write, a CTE reference and a partitioned
-/// top-N each have one child.
+/// top-N each have one child, as does a join's bounded probe input.
 #[derive(Clone, PartialEq, Message)]
 struct LagoPlanProto {
-    #[prost(oneof = "lago_plan::Node", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "lago_plan::Node", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     node: Option<lago_plan::Node>,
 }
 
@@ -71,6 +72,8 @@ mod lago_plan {
         CteScanInstance(super::CteScanInstanceProto),
         #[prost(message, tag = "7")]
         PartitionedTopK(super::PartitionedTopKProto),
+        #[prost(message, tag = "8")]
+        ProbeBound(super::ProbeBoundProto),
     }
 }
 
@@ -85,20 +88,12 @@ struct ParallelScanProto {
     #[prost(uint64, tag = "4")]
     maximum_batch_rows: u64,
     #[prost(message, repeated, tag = "5")]
-    runtime_filters: Vec<RuntimeFilterProto>,
+    runtime_filters: Vec<protobuf::PhysicalExprNode>,
     /// EXPLAIN text only: the leader planned and negotiated these filters.
     #[prost(string, repeated, tag = "6")]
     pushed_exact: Vec<String>,
     #[prost(string, repeated, tag = "7")]
     pushed_conservative: Vec<String>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct RuntimeFilterProto {
-    #[prost(message, optional, tag = "1")]
-    expression: Option<protobuf::PhysicalExprNode>,
-    #[prost(bool, tag = "2")]
-    keep_post_filter: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -158,13 +153,7 @@ impl ParallelScanProto {
             .entries()
             .iter()
             .map(|entry| {
-                Ok(RuntimeFilterProto {
-                    expression: Some(
-                        proto_converter
-                            .physical_expr_to_proto(entry.expression(), codec)?,
-                    ),
-                    keep_post_filter: entry.keep_post_filter(),
-                })
+                proto_converter.physical_expr_to_proto(entry.expression(), codec)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
@@ -288,17 +277,9 @@ impl LagoPhysicalCodec {
             .runtime_filters
             .iter()
             .map(|filter| {
-                let expression = filter.expression.as_ref().ok_or_else(|| {
-                    proto_error("parallel table scan runtime filter is missing its expression")
-                })?;
-                Ok(RuntimeFilterEntry::new(
-                    proto_converter.proto_to_physical_expr(
-                        expression,
-                        schema.as_ref(),
-                        &decode_ctx,
-                    )?,
-                    filter.keep_post_filter,
-                ))
+                proto_converter
+                    .proto_to_physical_expr(filter, schema.as_ref(), &decode_ctx)
+                    .map(RuntimeFilterEntry::new)
             })
             .collect::<Result<Vec<_>>>()?;
         let assignments: Arc<[Arc<[u32]>]> = proto
@@ -379,6 +360,11 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
                 ),
+            (Some(lago_plan::Node::ProbeBound(bound)), [input]) => bound.decode_plan(
+                input,
+                &PhysicalPlanDecodeContext::new(ctx, self),
+                proto_converter,
+            ),
             (None, _) => Err(proto_error("LagoDB plan node is empty")),
             _ => Err(proto_error(format!(
                 "LagoDB plan node does not take {} inputs",
@@ -416,6 +402,12 @@ impl PhysicalExtensionCodec for LagoPhysicalCodec {
         } else if let Some(topk) = node.downcast_ref::<PartitionedTopKExec>() {
             lago_plan::Node::PartitionedTopK(PartitionedTopKProto::encode_plan(
                 topk,
+                self,
+                proto_converter,
+            )?)
+        } else if let Some(bound) = node.downcast_ref::<ProbeBoundExec>() {
+            lago_plan::Node::ProbeBound(ProbeBoundProto::encode_plan(
+                bound,
                 self,
                 proto_converter,
             )?)

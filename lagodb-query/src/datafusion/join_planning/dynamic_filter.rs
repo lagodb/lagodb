@@ -1,10 +1,13 @@
 //! Post-pushdown placement metadata for join dynamic filters.
 //!
-//! Runs after DataFusion's `FilterPushdown(Post)` rule and annotates each
-//! scan's dynamic filters with whether any blocking, shuffling, or multi-child
-//! operator lies between the scan and the producing `HashJoinExec`. When no
-//! such barrier exists and early Parquet late materialization degrades out of
-//! sparse selection (e.g. a narrow scan directly beneath `FilterExec ->
+//! Annotates each scan's dynamic filters with whether any blocking, shuffling,
+//! or multi-child operator lies between the scan and the producing
+//! `HashJoinExec`. The plan that runs decides it: a serial plan after
+//! DataFusion's `FilterPushdown(Post)` rule, a parallel one after the
+//! distributed planner has added its shuffles and cut it into stages.
+//!
+//! When no such barrier exists and early Parquet late materialization degrades
+//! out of sparse selection (e.g. a narrow scan directly beneath `FilterExec ->
 //! HashJoinExec`), the scan can safely bypass redundant post-decode hash
 //! probing so cheap residual filters run first and `HashJoinExec` probes once.
 
@@ -13,7 +16,7 @@ use std::sync::Arc;
 
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -26,10 +29,42 @@ use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use crate::datafusion::parallel::{CteWriteExec, ParallelTableScanExec};
 use crate::datafusion::table_scan::ExternalTableScanExec;
 
-#[derive(Debug, Default)]
-pub(super) struct DynamicFilterPlacementRule;
+/// Marks the dynamic filters of scans that feed the producing join directly.
+///
+/// A session of one target partition runs it as an optimizer rule. In a parallel
+/// run the worker session applies [`Self::place_filters`] to the stage plan it
+/// decodes: a scan whose join runs in another stage finds no producer there and
+/// keeps its filters.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::datafusion) struct DynamicFilterPlacementRule;
 
 impl DynamicFilterPlacementRule {
+    pub(in crate::datafusion) fn place_filters(
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut direct_ids = HashSet::new();
+        Self::collect_direct_probe_filters(&plan, &mut direct_ids);
+        if direct_ids.is_empty() {
+            return Ok(plan);
+        }
+        plan.transform_up(|node| {
+            let updated = if let Some(scan) =
+                node.downcast_ref::<ExternalTableScanExec>()
+            {
+                scan.with_direct_probe_filters(&direct_ids)
+            } else if let Some(scan) = node.downcast_ref::<ParallelTableScanExec>() {
+                scan.with_direct_probe_filters(&direct_ids)
+            } else {
+                None
+            };
+            Ok(match updated {
+                Some(scan) => Transformed::yes(scan),
+                None => Transformed::no(node),
+            })
+        })
+        .data()
+    }
+
     /// Closed set of operators that multiply, shuffle, aggregate, or buffer
     /// rows between a scan and an ancestor `HashJoinExec`. Any other single-
     /// child operator (e.g. `FilterExec`, `ProjectionExec`, `CoalesceBatchesExec`,
@@ -92,26 +127,7 @@ impl PhysicalOptimizerRule for DynamicFilterPlacementRule {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut direct_ids = HashSet::new();
-        Self::collect_direct_probe_filters(&plan, &mut direct_ids);
-        if direct_ids.is_empty() {
-            return Ok(plan);
-        }
-
-        let transformed = plan.transform_up(|node| {
-            if let Some(scan) = node.downcast_ref::<ExternalTableScanExec>()
-                && let Some(updated) = scan.with_direct_probe_filters(&direct_ids)
-            {
-                return Ok(Transformed::yes(updated));
-            }
-            if let Some(scan) = node.downcast_ref::<ParallelTableScanExec>()
-                && let Some(updated) = scan.with_direct_probe_filters(&direct_ids)
-            {
-                return Ok(Transformed::yes(updated));
-            }
-            Ok(Transformed::no(node))
-        })?;
-        Ok(transformed.data)
+        Self::place_filters(plan)
     }
 
     fn name(&self) -> &str {

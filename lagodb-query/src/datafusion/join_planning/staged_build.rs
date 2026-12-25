@@ -76,11 +76,10 @@ impl StagedBuild {
     }
 
     /// The values of the build's column `index`, batch by batch.
-    pub(super) fn column(&self, index: usize) -> Vec<ArrayRef> {
+    pub(super) fn column(&self, index: usize) -> impl Iterator<Item = &ArrayRef> {
         self.batches
             .iter()
-            .map(|(batch, _)| Arc::clone(batch.column(index)))
-            .collect()
+            .map(move |(batch, _)| batch.column(index))
     }
 
     /// Bytes of the index the join will hold over the build.

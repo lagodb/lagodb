@@ -49,22 +49,19 @@ pub(in crate::datafusion) struct RuntimeFilterEntry {
 }
 
 impl RuntimeFilterEntry {
+    /// A filter that keeps its post-decode evaluation until
+    /// [`RuntimeFilterSet::with_direct_probe_filters`] marks it.
     pub(in crate::datafusion) const fn new(
         expression: Arc<dyn PhysicalExpr>,
-        keep_post_filter: bool,
     ) -> Self {
         Self {
             expression,
-            keep_post_filter,
+            keep_post_filter: true,
         }
     }
 
     pub(in crate::datafusion) fn expression(&self) -> &Arc<dyn PhysicalExpr> {
         &self.expression
-    }
-
-    pub(in crate::datafusion) const fn keep_post_filter(&self) -> bool {
-        self.keep_post_filter
     }
 }
 
@@ -149,10 +146,7 @@ impl RuntimeFilterSet {
                     }
                     Some(_) => {}
                     None => {
-                        entries.push(RuntimeFilterEntry::new(
-                            Arc::clone(expression),
-                            true,
-                        ));
+                        entries.push(RuntimeFilterEntry::new(Arc::clone(expression)));
                         changed = true;
                     }
                 }

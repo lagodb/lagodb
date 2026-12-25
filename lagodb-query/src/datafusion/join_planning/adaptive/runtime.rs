@@ -23,7 +23,9 @@ use datafusion::physical_plan::{
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, Stream, TryStreamExt};
 
+use super::super::probe_bound::ProbeBoundExec;
 use super::super::staged_build::{StagedBuild, StagedInput};
+use super::AdaptiveHashJoinExec;
 use crate::datafusion::physical_plan::StagedInputExec;
 use crate::datafusion::table_scan::{BuildKeys, PublishedBuildKeys};
 
@@ -32,7 +34,7 @@ type SharedResult<T> = StdResult<T, SharedError>;
 pub(super) type CollectLeftFuture =
     Shared<BoxFuture<'static, SharedResult<Arc<CollectLeftBuild>>>>;
 
-/// Shared run-time state of one [`super::AdaptiveHashJoinExec`] execution.
+/// Shared run-time state of one [`AdaptiveHashJoinExec`] execution.
 pub(super) struct SharedJoinRuntime {
     planned_join: Arc<dyn ExecutionPlan>,
     shared_join: HashJoinExec,
@@ -49,9 +51,7 @@ impl Debug for SharedJoinRuntime {
 
 impl SharedJoinRuntime {
     pub(super) fn try_new(planned_join: Arc<dyn ExecutionPlan>) -> Result<Arc<Self>> {
-        let join = planned_join
-            .downcast_ref::<HashJoinExec>()
-            .expect("AdaptiveHashJoinExec wraps only HashJoinExec");
+        let join = AdaptiveHashJoinExec::hash_join(&planned_join);
         let build_slots = Arc::new(StagedInputExec::partitioned(join.left()));
         let probe_slots = Arc::new(StagedInputExec::partitioned(join.right()));
         let shared_join = join
@@ -68,6 +68,10 @@ impl SharedJoinRuntime {
             probe_slots,
             collect_left: OnceLock::new(),
         }))
+    }
+
+    fn planned_join(&self) -> &HashJoinExec {
+        AdaptiveHashJoinExec::hash_join(&self.planned_join)
     }
 
     pub(super) fn partition_guard(
@@ -88,12 +92,15 @@ impl SharedJoinRuntime {
     pub(super) fn execute_partitioned(
         &self,
         partition: usize,
-        build: SendableRecordBatchStream,
+        build: StagedBuild,
         probe: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
         mut guard: BuildReportGuard,
     ) -> Result<SendableRecordBatchStream> {
-        self.build_slots.put(partition, build)?;
+        // Before the shared join takes the build. A probe scan that starts before
+        // the last partition reports reads unfiltered until then.
+        ProbeBoundExec::report_build(self.planned_join(), &build)?;
+        self.build_slots.put(partition, build.into_stream())?;
         self.probe_slots.put(partition, probe)?;
         guard.disarm();
         self.shared_join.execute(partition, Arc::clone(context))
@@ -112,6 +119,7 @@ impl SharedJoinRuntime {
             &PartitionMode::Partitioned,
             "CollectLeft dynamic filters must never use partition cancellation",
         );
+        ProbeBoundExec::report_unknown(self.planned_join());
         self.build_slots.put(
             partition,
             Box::pin(UnpolledPlaceholderStream::new(
@@ -140,11 +148,8 @@ impl SharedJoinRuntime {
         output_partitions: usize,
     ) -> Result<CollectLeftFuture> {
         let initialized = self.collect_left.get_or_init(|| {
-            let join = self
-                .planned_join
-                .downcast_ref::<HashJoinExec>()
-                .expect("AdaptiveHashJoinExec wraps only HashJoinExec");
-            let build = join
+            let build = self
+                .planned_join()
                 .left()
                 .execute(0, Arc::clone(context))
                 .map_err(Arc::new)?;
@@ -230,6 +235,7 @@ impl CollectLeftStaging {
                 // Before the shared join reads the build, and so before it
                 // completes the filter the keys belong to.
                 self.publish_build_keys(&staged_build, context.memory_pool())?;
+                ProbeBoundExec::report_build(self.planned_join(), &staged_build)?;
                 self.build_slots.put(0, staged_build.into_stream())?;
                 Ok(CollectLeftBuild::Fits)
             }
@@ -271,7 +277,7 @@ impl CollectLeftStaging {
             return Ok(());
         };
         if let Some(keys) = BuildKeys::try_new(
-            build.column(column),
+            build.column(column).cloned().collect(),
             build.index_bytes()?,
             build.spare_bytes(),
             memory_pool,
@@ -286,10 +292,7 @@ impl CollectLeftStaging {
     /// computed probe key, and a computed build key would be evaluated here a
     /// second time.
     fn filtered_key(&self) -> Option<FilteredKey> {
-        let join = self
-            .planned_join
-            .downcast_ref::<HashJoinExec>()
-            .expect("AdaptiveHashJoinExec wraps only HashJoinExec");
+        let join = self.planned_join();
         let [(build_key, probe_key)] = join.on() else {
             return None;
         };
@@ -305,6 +308,10 @@ impl CollectLeftStaging {
         Some(FilteredKey { filter, column })
     }
 
+    fn planned_join(&self) -> &HashJoinExec {
+        AdaptiveHashJoinExec::hash_join(&self.planned_join)
+    }
+
     fn mark_dynamic_filters_complete(&self) {
         for expression in self.planned_join.dynamic_expressions_produced() {
             if let Some(filter) =
@@ -313,6 +320,7 @@ impl CollectLeftStaging {
                 filter.mark_complete();
             }
         }
+        ProbeBoundExec::report_unknown(self.planned_join());
     }
 }
 

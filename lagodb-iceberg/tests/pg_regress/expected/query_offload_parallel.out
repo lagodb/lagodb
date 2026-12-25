@@ -807,8 +807,9 @@ GROUP BY key;
 -- Hash-join dynamic filters: the build side prunes probe files in serial
 -- execution, pushes scalar bounds and late-materialization membership row
 -- filters into the provider in both serial and parallel execution, bypasses
--- narrow key-only probes directly beneath the join, and skips opening probe
--- data files altogether when the runtime build input is empty.
+-- narrow key-only probes directly beneath the join, bounds the probe by the
+-- join's inequality conditions, and skips opening probe data files altogether
+-- when the runtime build input is empty.
 -- ============================================================================
 ANALYZE many_files;
 ANALYZE one_row;
@@ -989,6 +990,250 @@ ORDER BY l.key;
 (2 rows)
 
 DROP TABLE two_keys;
+-- An inequality between the two sides bounds the scan by the smallest or largest
+-- build value. The bands of keys 1 and 2 together leave ids 5 to 21 to read, and
+-- those of key 0 are pruned by the key; key 3 has no band.
+CREATE TABLE bands (
+    key integer,
+    low_id integer,
+    high_id integer,
+    low_amount numeric(15,2),
+    high_amount numeric(15,2)
+) USING iceberg;
+INSERT INTO bands VALUES
+    (1, 5, 13, 5.50, 13.50),
+    (2, 10, 22, 10.50, 22.50),
+    (3, NULL, NULL, NULL, NULL);
+ANALYZE bands;
+SET max_parallel_workers_per_gather = 0;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT m.key, m.id
+FROM many_files AS m
+JOIN bands AS b ON b.key = m.key AND m.id >= b.low_id AND m.id < b.high_id
+ORDER BY m.key, m.id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ProbeBoundExec:';
+                        plan_line                         
+----------------------------------------------------------
+ Execution Mode: Serial
+ ->  Table Scan on query_offload_parallel.many_files m
+ Actual Input Rows: 13
+ Data Files Pruned: 20
+ ->  Table Scan on query_offload_parallel.bands b
+ Actual Input Rows: 3
+ Data Files Pruned: 0
+ Details: ProbeBoundExec: id@0 >= build@1, id@0 < build@2
+(8 rows)
+
+SET max_parallel_workers_per_gather = 2;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT m.key, m.id
+FROM many_files AS m
+JOIN bands AS b ON b.key = m.key AND m.id >= b.low_id AND m.id < b.high_id
+ORDER BY m.key, m.id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|ProbeBoundExec:';
+                        plan_line                         
+----------------------------------------------------------
+ Execution Mode: Parallel
+ ->  Table Scan on query_offload_parallel.many_files m
+ Actual Input Rows: 13
+ ->  Table Scan on query_offload_parallel.bands b
+ Actual Input Rows: 3
+ Details: ProbeBoundExec: id@0 >= build@1, id@0 < build@2
+(6 rows)
+
+SELECT m.key, m.id
+FROM many_files AS m
+JOIN bands AS b ON b.key = m.key AND m.id >= b.low_id AND m.id < b.high_id
+ORDER BY m.key, m.id;
+ key | id 
+-----+----
+   1 |  5
+   1 |  9
+   2 | 10
+   2 | 14
+   2 | 18
+(5 rows)
+
+-- The same with the build column written first, the other two comparisons, and
+-- numeric values: the amounts are 0.50 above the ids, so ids 6 to 22 are read.
+SET max_parallel_workers_per_gather = 0;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT m.key, m.amount
+FROM many_files AS m
+JOIN bands AS b
+  ON b.key = m.key AND b.low_amount < m.amount AND b.high_amount >= m.amount
+ORDER BY m.key, m.id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ProbeBoundExec:';
+                            plan_line                             
+------------------------------------------------------------------
+ Execution Mode: Serial
+ ->  Table Scan on query_offload_parallel.many_files m
+ Actual Input Rows: 13
+ Data Files Pruned: 20
+ ->  Table Scan on query_offload_parallel.bands b
+ Actual Input Rows: 3
+ Data Files Pruned: 0
+ Details: ProbeBoundExec: amount@2 > build@1, amount@2 <= build@2
+(8 rows)
+
+SELECT m.key, m.amount
+FROM many_files AS m
+JOIN bands AS b
+  ON b.key = m.key AND b.low_amount < m.amount AND b.high_amount >= m.amount
+ORDER BY m.key, m.id;
+ key | amount 
+-----+--------
+   1 |   9.50
+   1 |  13.50
+   2 |  14.50
+   2 |  18.50
+   2 |  22.50
+(5 rows)
+
+-- A build side without any value to compare with reads no probe row.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*) AS rows
+FROM many_files AS m
+JOIN bands AS b ON b.key = m.key AND m.id < b.high_id
+WHERE b.high_id IS NULL
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ProbeBoundExec:';
+                       plan_line                       
+-------------------------------------------------------
+ Execution Mode: Serial
+ ->  Table Scan on query_offload_parallel.many_files m
+ Actual Input Rows: 0
+ ->  Table Scan on query_offload_parallel.bands b
+ Actual Input Rows: 1
+ Data Files Pruned: 0
+ Details: ProbeBoundExec: id@0 < build@1
+(7 rows)
+
+SELECT count(*) AS rows
+FROM many_files AS m
+JOIN bands AS b ON b.key = m.key AND m.id < b.high_id
+WHERE b.high_id IS NULL;
+ rows 
+------
+    0
+(1 row)
+
+-- A LEFT JOIN that builds its preserved side still bounds the other one. One
+-- that probes with its preserved side returns every row of it, unbounded.
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT b.key, m.id
+FROM bands AS b
+LEFT JOIN many_files AS m ON m.key = b.key AND m.id < b.high_id
+ORDER BY b.key, m.id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ProbeBoundExec:';
+                       plan_line                       
+-------------------------------------------------------
+ Execution Mode: Serial
+ ->  Table Scan on query_offload_parallel.many_files m
+ Actual Input Rows: 16
+ Data Files Pruned: 17
+ ->  Table Scan on query_offload_parallel.bands b
+ Actual Input Rows: 3
+ Data Files Pruned: 0
+ Details: ProbeBoundExec: id@0 < build@1
+(8 rows)
+
+SELECT b.key, m.id
+FROM bands AS b
+LEFT JOIN many_files AS m ON m.key = b.key AND m.id < b.high_id
+ORDER BY b.key, m.id;
+ key | id 
+-----+----
+   1 |  1
+   1 |  5
+   1 |  9
+   2 |  2
+   2 |  6
+   2 | 10
+   2 | 14
+   2 | 18
+   3 |   
+(9 rows)
+
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT count(*) AS rows, count(b.key) AS matched
+FROM many_files AS m
+LEFT JOIN bands AS b ON b.key = m.key AND m.id < b.high_id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|Table Scan on|Actual Input Rows:|Data Files Pruned:|ProbeBoundExec:';
+                       plan_line                       
+-------------------------------------------------------
+ Execution Mode: Serial
+ ->  Table Scan on query_offload_parallel.many_files m
+ Actual Input Rows: 33
+ Data Files Pruned: 0
+ ->  Table Scan on query_offload_parallel.bands b
+ Actual Input Rows: 3
+ Data Files Pruned: 0
+(7 rows)
+
+SELECT count(*) AS rows, count(b.key) AS matched
+FROM many_files AS m
+LEFT JOIN bands AS b ON b.key = m.key AND m.id < b.high_id;
+ rows | matched 
+------+---------
+   33 |       8
+(1 row)
+
+-- In parallel, a join that returns unmatched build rows cannot share its build
+-- between workers, so it partitions both sides. The bound stays with the join,
+-- above the shuffle of the scan's rows. How many rows the scan reads depends on
+-- when the bound reaches it.
+SET max_parallel_workers_per_gather = 2;
+SELECT btrim(ln) AS plan_line
+FROM pg_temp.explain_text($$
+SELECT b.key, m.id
+FROM bands AS b
+LEFT JOIN many_files AS m ON m.key = b.key AND m.id < b.high_id
+ORDER BY b.key, m.id
+$$, analyze_plan => true, verbose_plan => true) AS ln
+WHERE ln ~ 'Execution Mode:|HashJoinExec:|ProbeBoundExec:|NetworkShuffleExec|Table Scan on';
+                                                            plan_line                                                            
+---------------------------------------------------------------------------------------------------------------------------------
+ Execution Mode: Parallel
+ ->  Table Scan on query_offload_parallel.many_files m
+ ->  Table Scan on query_offload_parallel.bands b
+ Details: HashJoinExec: mode=Partitioned, join_type=Left, on=[(key@0, key@1)], filter=id@0 < high_id@1, projection=[key@0, id@2]
+ ->  NetworkShuffleExec
+ Details: [Stage 1] => NetworkShuffleExec: output_partitions=2, input_tasks=1
+ Details: ProbeBoundExec: id@0 < build@1
+ ->  NetworkShuffleExec
+ Details: [Stage 2] => NetworkShuffleExec: output_partitions=2, input_tasks=2
+(9 rows)
+
+SELECT b.key, m.id
+FROM bands AS b
+LEFT JOIN many_files AS m ON m.key = b.key AND m.id < b.high_id
+ORDER BY b.key, m.id;
+ key | id 
+-----+----
+   1 |  1
+   1 |  5
+   1 |  9
+   2 |  2
+   2 |  6
+   2 | 10
+   2 | 14
+   2 | 18
+   3 |   
+(9 rows)
+
+DROP TABLE bands;
 -- A hash join gives the probe side's scan one bit per key of the range its
 -- build keys span, and the membership row filter tests that bit. The facts
 -- repeat 3000 keys, -1500 to 1499, and NULL; the build side holds every fourth

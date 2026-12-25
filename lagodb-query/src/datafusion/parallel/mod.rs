@@ -8,6 +8,7 @@ mod host;
 mod lifecycle;
 mod metrics;
 mod partitioned_topk;
+mod probe_bound;
 mod provider;
 mod run;
 mod scalar;

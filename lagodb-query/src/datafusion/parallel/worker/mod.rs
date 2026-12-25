@@ -26,6 +26,7 @@ use super::transport::{
     ServerStreams, StreamContext, TransportRegion, WakerSet,
 };
 use crate::datafusion::error::QueryExecutionError;
+use crate::datafusion::join_planning::DynamicFilterPlacementRule;
 use crate::datafusion::memory::{
     ParticipantMemoryRecorder, QueryExecutionLimits, TaskMemoryPool,
 };
@@ -249,6 +250,18 @@ struct TaskSessionBuilder {
     participant: Option<Arc<ParticipantMemoryRecorder>>,
 }
 
+/// Only the stage plan a worker decodes shows which scans feed a join without a
+/// shuffle between them, and no optimizer rule runs on it.
+#[async_trait::async_trait]
+impl WorkerPlanRewriteHandler for DynamicFilterPlacementRule {
+    async fn handle(
+        &self,
+        ev: WorkerPlanRewriteEvent<'_>,
+    ) -> DataFusionResult<WorkerPlanRewriteEventResponse> {
+        Self::place_filters(ev.plan).map(WorkerPlanRewriteEventResponse::new)
+    }
+}
+
 /// The leader's plan crosses to a worker with DataFusion's window, aggregate and
 /// sort nodes, and no optimizer rule runs on the plan a worker decodes.
 #[async_trait::async_trait]
@@ -314,6 +327,8 @@ impl WorkerSessionBuilder for TaskSessionBuilder {
                 self.sources.clone(),
                 self.ctes.clone(),
             ))
+            // First, as in a serial session: it inspects DataFusion's nodes.
+            .with_distributed_worker_plan_rewrite_handler(DynamicFilterPlacementRule)
             .with_distributed_worker_plan_rewrite_handler(RunningWindowRule)
             .with_distributed_worker_plan_rewrite_handler(GroupingCascadeRule);
         if self.limits.spill_enabled() {

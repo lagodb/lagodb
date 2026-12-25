@@ -35,6 +35,7 @@ use self::runtime::{
 };
 use super::JoinMemoryPolicy;
 use super::hybrid_hash::HybridHashJoin;
+use super::probe_bound::ProbeBoundExec;
 use super::sort_merge::sort_merge_join;
 use super::staged_build::StagedBuild;
 pub(super) use super::staged_build::StagedInput;
@@ -69,6 +70,10 @@ type FallbackPlans = Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>;
 ///   spill once through `SpillManager`, and each probe partition runs its own
 ///   fallback join over an independent spill reader.
 ///
+/// Each build partition is also reported once to the [`ProbeBoundExec`] on the
+/// probe input, if the join has one: the staged build when it fits, or as
+/// unknown.
+///
 /// The planned `HashJoinExec` stays a child so DataFusion and distributed
 /// planners inspect and rewrite it directly, and so the protobuf codec carries
 /// it without duplicating join fields.
@@ -80,7 +85,10 @@ type FallbackPlans = Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>;
 /// - dropping an unpolled `HashJoinStream` reports `CanceledUnknown` (permissive)
 ///   on `SharedBuildAccumulator`, whereas an empty build short-circuits probe;
 /// - `HybridHashJoin` rebuilds per-group joins through `HashJoinExecBuilder::new`
-///   without a dynamic filter so group builds never overwrite the outer filter.
+///   without a dynamic filter so group builds never overwrite the outer filter;
+/// - the distributed planner turns a `CollectLeft` join into a `Partitioned` one
+///   by repartitioning its inputs, and rebuilds this node before it cuts stages
+///   ([`ProbeBoundExec::above_repartition`]).
 #[derive(Debug)]
 pub(in crate::datafusion) struct AdaptiveHashJoinExec {
     join: Arc<dyn ExecutionPlan>,
@@ -229,15 +237,15 @@ impl ExecutionPlan for AdaptiveHashJoinExec {
         Ok(TreeNodeRecursion::Continue)
     }
 
+    /// The distributed planner may have repartitioned the inputs of the new
+    /// join, so its probe bounds move back onto its probe input.
     fn replace_children(
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
         _options: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::try_new(
-            children.swap_remove(0),
-            self.policy,
-        )?))
+        let join = ProbeBoundExec::above_repartition(children.swap_remove(0))?;
+        Ok(Arc::new(Self::try_new(join, self.policy)?))
     }
 
     fn with_new_children(
@@ -419,7 +427,7 @@ impl PartitionRun {
             StagedInput::Fits(build) => {
                 return runtime.execute_partitioned(
                     self.partition,
-                    build.into_stream(),
+                    *build,
                     probe,
                     &self.context,
                     guard,
