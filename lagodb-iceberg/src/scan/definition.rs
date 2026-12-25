@@ -122,7 +122,8 @@ impl ScanDefinition {
     /// metadata pruning from Parquet `RowFilter` (`PostDecode`, keeping `Exact`
     /// semantics via pre-transform vectorized post-filtering and tri-state RG
     /// `FullyMatched` elision) and enables compact `Decimal32`/`Decimal64`
-    /// decoding before widening surviving rows.
+    /// decoding before widening surviving rows. Top-level strings arrive as
+    /// `Utf8View`, the types of `StorageProjection::to_engine_schema`.
     pub(crate) fn build_offload_reader_scan(
         &self,
         field_ids: impl IntoIterator<Item = i32>,
@@ -131,6 +132,7 @@ impl ScanDefinition {
             .scan_builder(field_ids, None)
             .with_static_filter_execution_mode(StaticFilterExecutionMode::PostDecode)
             .with_compact_decimal_enabled(true)
+            .with_string_views_enabled(true)
             .build()?)
     }
 

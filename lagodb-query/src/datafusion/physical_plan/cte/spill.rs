@@ -6,9 +6,15 @@
 //! pieces: the size of a piece is what Arrow IPC writes for its rows
 //! ([`spilled_size`]). A single row larger than the bound is written whole.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use arrow_array::RecordBatch;
-use datafusion::arrow::array::ArrayData;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::{
+    Array, ArrayData, ArrayRef, AsArray, GenericByteViewArray,
+};
+use datafusion::arrow::datatypes::{ByteViewType, DataType};
 use datafusion::common::{DataFusionError, Result};
 
 /// Cuts batches into the pieces a spill writes and records the largest one.
@@ -60,7 +66,7 @@ impl SpillPieces {
     ) -> Result<()> {
         let mut max_size = self.max_size;
         self.for_each(batch, |piece, size| {
-            write(piece)?;
+            write(&*compact_views(piece)?)?;
             max_size = max_size.max(size);
             Ok(())
         })?;
@@ -115,7 +121,11 @@ impl SpillPieces {
 pub(super) fn spilled_size(batch: &RecordBatch) -> Result<usize> {
     let mut total = 0;
     for column in batch.columns() {
-        total += array_spilled_size(&column.to_data())?;
+        total += match column.data_type() {
+            DataType::Utf8View => view_spilled_size(column.as_string_view()),
+            DataType::BinaryView => view_spilled_size(column.as_binary_view()),
+            _ => array_spilled_size(&column.to_data())?,
+        };
     }
     Ok(total)
 }
@@ -171,4 +181,64 @@ fn array_spilled_size(data: &ArrayData) -> Result<usize> {
     };
     let values = data.child_data()[0].slice(start, end - start);
     Ok((rows + 1) * offset_width + nulls + array_spilled_size(&values)?)
+}
+
+/// The bytes of the view column `array` once written ([`compact_view_column`]).
+fn view_spilled_size<T: ByteViewType>(array: &GenericByteViewArray<T>) -> usize {
+    let nulls = array.nulls().map_or(0, |_| array.len().div_ceil(8));
+    let values = match distinct_buffer_bytes(array) {
+        0 => 0,
+        held => held.min(array.total_buffer_bytes_used()),
+    };
+    array.len() * size_of::<u128>() + nulls + values
+}
+
+/// `batch` with each view column holding no more string bytes than its rows
+/// reference.
+///
+/// IPC writes every data buffer of a view array whole, however few rows a slice
+/// has, so cutting a batch would not make its pieces smaller. DataFusion's spill
+/// writer compacts such a column too, but not below 10 KiB, and the pieces of a
+/// batch with several small buffers would each write all of them.
+fn compact_views(batch: &RecordBatch) -> Result<Cow<'_, RecordBatch>> {
+    let mut columns = Cow::Borrowed(batch.columns());
+    for (index, column) in batch.columns().iter().enumerate() {
+        let compacted = match column.data_type() {
+            DataType::Utf8View => compact_view_column(column.as_string_view()),
+            DataType::BinaryView => compact_view_column(column.as_binary_view()),
+            _ => None,
+        };
+        if let Some(compacted) = compacted {
+            columns.to_mut()[index] = compacted;
+        }
+    }
+    Ok(match columns {
+        Cow::Borrowed(_) => Cow::Borrowed(batch),
+        Cow::Owned(columns) => {
+            Cow::Owned(RecordBatch::try_new(batch.schema(), columns)?)
+        }
+    })
+}
+
+/// A copy of `array` over the bytes its rows reference, if that is smaller than
+/// its buffers. Rows that share bytes, as those of a dictionary-encoded column
+/// do, can reference more than the buffers hold.
+fn compact_view_column<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+) -> Option<ArrayRef> {
+    let held = distinct_buffer_bytes(array);
+    (held > 0 && array.total_buffer_bytes_used() < held)
+        .then(|| Arc::new(array.gc()) as ArrayRef)
+}
+
+/// The bytes of the data buffers of `array`, each counted once, as DataFusion's
+/// spill writer writes them.
+fn distinct_buffer_bytes<T: ByteViewType>(array: &GenericByteViewArray<T>) -> usize {
+    let buffers = array.data_buffers();
+    let mut distinct = HashSet::with_capacity(buffers.len());
+    buffers
+        .iter()
+        .filter(|buffer| distinct.insert((buffer.as_ptr(), buffer.len())))
+        .map(|buffer| buffer.len())
+        .sum()
 }

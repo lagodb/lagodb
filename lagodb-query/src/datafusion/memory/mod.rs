@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use arrow_schema::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::SessionConfig;
@@ -25,7 +26,7 @@ use super::error::QueryExecutionError;
 use super::join_planning::{AdaptiveHashJoinExec, JoinMemoryPolicy};
 use super::physical_plan::SerialCteExec;
 use super::spill::PgTempFileFactory;
-use admission_pool::SpillAdmissionPool;
+use admission_pool::{REPLAY_KEY_BYTES, SpillAdmissionPool};
 
 mod admission_pool;
 mod worker;
@@ -39,6 +40,27 @@ const MAXIMUM_SORT_MERGE_RESERVATION: usize = 10 * 1024 * 1024;
 pub(super) struct RuntimeResources {
     pub(super) environment: Arc<RuntimeEnv>,
     pub(super) memory: Arc<PeakRecordingPool>,
+}
+
+/// What one plan may reserve.
+#[derive(Debug, Clone, Copy, Default)]
+struct PlanMemoryBudget {
+    pool_bytes: usize,
+    /// What the string view group keys of an aggregate may hold beyond its share
+    /// while it combines the groups it spilled: [`REPLAY_KEY_BYTES`] for each
+    /// key of the aggregate with the most. The pool does not know which node a
+    /// consumer belongs to, so the plan's other aggregates get as much.
+    replay_key_bytes: usize,
+}
+
+impl PlanMemoryBudget {
+    /// The budget for plans that run one after another.
+    fn max(self, other: Self) -> Self {
+        Self {
+            pool_bytes: self.pool_bytes.max(other.pool_bytes),
+            replay_key_bytes: self.replay_key_bytes.max(other.replay_key_bytes),
+        }
+    }
 }
 
 /// PostgreSQL operation budgets and scan batch shape for one query execution.
@@ -147,6 +169,14 @@ impl QueryExecutionLimits {
             .with_target_partitions(target_partitions)
             .with_batch_size(self.maximum_batch_rows());
         if self.spill_enabled {
+            // Spill files stay uncompressed, DataFusion's default, because
+            // compression slows down most spills. DataFusion 56 charges a batch
+            // of string views read back for the string bytes of its whole IPC
+            // message (`get_sliced_size`), so an aggregate may merge fewer runs
+            // at a time, and splitting a run need not make it smaller. A
+            // compressed message mostly avoids this; `SpillAdmissionPool` admits
+            // two runs of an aggregate's merge whatever they are charged. Recheck
+            // on every DataFusion upgrade.
             config = config.with_sort_spill_reservation_bytes(
                 self.sort_merge_reservation_bytes(),
             );
@@ -156,7 +186,10 @@ impl QueryExecutionLimits {
 
     /// Bounded environment used only while constructing a physical plan.
     pub(super) fn planning_runtime_env(self) -> DataFusionResult<RuntimeResources> {
-        self.runtime_env(self.work_mem_bytes)
+        self.runtime_env(PlanMemoryBudget {
+            pool_bytes: self.work_mem_bytes,
+            replay_key_bytes: 0,
+        })
     }
 
     /// Environment of one executable leader plan; a worker computes the same
@@ -175,35 +208,53 @@ impl QueryExecutionLimits {
         self,
         plans: impl IntoIterator<Item = &'a Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<RuntimeResources> {
-        let mut bytes = 0;
+        let mut budget = PlanMemoryBudget::default();
         for plan in plans {
-            bytes = bytes.max(self.pool_bytes(plan)?);
+            budget = budget.max(self.plan_budget(plan)?);
         }
-        self.runtime_env(bytes)
-    }
-
-    fn pool_bytes(self, plan: &Arc<dyn ExecutionPlan>) -> DataFusionResult<usize> {
-        if self.spill_enabled {
-            self.plan_memory_bytes(plan)
-        } else {
-            Ok(usize::MAX)
-        }
+        self.runtime_env(budget)
     }
 
     /// Spilling needs a real total: the pool share is what tells an operator
     /// when to spill.
-    fn plan_memory_bytes(
+    fn plan_budget(
         self,
         plan: &Arc<dyn ExecutionPlan>,
-    ) -> DataFusionResult<usize> {
-        let mut bytes = 0usize;
+    ) -> DataFusionResult<PlanMemoryBudget> {
+        if !self.spill_enabled {
+            return Ok(PlanMemoryBudget {
+                pool_bytes: usize::MAX,
+                replay_key_bytes: 0,
+            });
+        }
+        let mut pool_bytes = 0usize;
+        let mut view_keys = 0;
         plan.apply(|node| {
-            bytes = bytes
+            pool_bytes = pool_bytes
                 .checked_add(self.node_memory_bytes(node)?)
                 .ok_or_else(Self::budget_overflow)?;
+            if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+                view_keys = view_keys.max(Self::string_view_group_keys(aggregate)?);
+            }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        Ok(bytes.max(self.work_mem_bytes))
+        Ok(PlanMemoryBudget {
+            pool_bytes: pool_bytes.max(self.work_mem_bytes),
+            replay_key_bytes: view_keys * REPLAY_KEY_BYTES,
+        })
+    }
+
+    /// The keys refer to the columns of the node's own input. `input_schema()`
+    /// is another schema in a final aggregate: the partial one's input.
+    fn string_view_group_keys(aggregate: &AggregateExec) -> DataFusionResult<usize> {
+        let keys = aggregate
+            .group_expr()
+            .group_schema(&aggregate.input().schema())?;
+        Ok(keys
+            .fields()
+            .iter()
+            .filter(|key| *key.data_type() == DataType::Utf8View)
+            .count())
     }
 
     /// Budget for one node of one task: `hash_mem` for hash tables, `work_mem`
@@ -259,8 +310,11 @@ impl QueryExecutionLimits {
             .ok_or_else(Self::budget_overflow)
     }
 
-    fn runtime_env(self, bytes: usize) -> DataFusionResult<RuntimeResources> {
-        let memory = Arc::new(PeakRecordingPool::new(self.memory_pool(bytes)));
+    fn runtime_env(
+        self,
+        budget: PlanMemoryBudget,
+    ) -> DataFusionResult<RuntimeResources> {
+        let memory = Arc::new(PeakRecordingPool::new(self.memory_pool(budget)));
         let environment = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&memory) as Arc<dyn MemoryPool>)
             .with_disk_manager_builder(self.disk_manager())
@@ -271,18 +325,18 @@ impl QueryExecutionLimits {
         })
     }
 
-    /// Memory admission policy for `bytes`, shared by leader plans and worker
+    /// Memory admission policy for `budget`, shared by leader plans and worker
     /// tasks.
-    fn memory_pool(self, bytes: usize) -> Arc<dyn MemoryPool> {
+    fn memory_pool(self, budget: PlanMemoryBudget) -> Arc<dyn MemoryPool> {
         if self.spill_enabled {
             Arc::new(SpillAdmissionPool::new(
-                bytes,
+                budget,
                 self.work_mem_bytes,
                 self.hash_memory_bytes,
                 self.sort_merge_reservation_bytes(),
             ))
         } else {
-            Arc::new(GreedyMemoryPool::new(bytes))
+            Arc::new(GreedyMemoryPool::new(budget.pool_bytes))
         }
     }
 

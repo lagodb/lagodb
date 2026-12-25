@@ -33,7 +33,9 @@ impl ParquetTypeMapping {
             DataType::Int64 => pg_sys::INT8OID,
             DataType::Float32 => pg_sys::FLOAT4OID,
             DataType::Float64 => pg_sys::FLOAT8OID,
-            DataType::Utf8 | DataType::LargeUtf8 => pg_sys::TEXTOID,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                pg_sys::TEXTOID
+            }
             DataType::Binary | DataType::LargeBinary => pg_sys::BYTEAOID,
             DataType::FixedSizeBinary(width) if *width > 0 => pg_sys::BYTEAOID,
             DataType::Date32 => pg_sys::DATEOID,

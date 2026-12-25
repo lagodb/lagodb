@@ -115,6 +115,14 @@ WHERE numeric_col > 0 AND uuid_col = '00000000-0000-0000-0000-000000000001';
 SELECT count(*) AS rows, sum(measure) AS total
 FROM lagodb_connectors_regress.offload_wide
 WHERE id BETWEEN 95 AND 105 AND payload >= 'row-100';
+-- A LIKE of a constant prefix is pushed as starts_with.
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows, sum(measure) AS total
+FROM lagodb_connectors_regress.offload_wide
+WHERE payload LIKE 'row-10%';
+SELECT count(*) AS rows, sum(measure) AS total
+FROM lagodb_connectors_regress.offload_wide
+WHERE payload LIKE 'row-10%';
 
 -- A generic parameter is bound per execution of one planned source.
 SET plan_cache_mode = force_generic_plan;

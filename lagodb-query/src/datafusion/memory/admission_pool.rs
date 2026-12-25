@@ -13,6 +13,8 @@ use datafusion::execution::memory_pool::{
     FairSpillPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 
+use super::PlanMemoryBudget;
+
 const ADAPTIVE_BUILD_PREFIX: &str = "AdaptiveHashJoinBuild[";
 /// Build side of a `HashJoinExec`. `JoinStrategyRule` puts every one under
 /// `AdaptiveHashJoinExec` where this pool is used, so a build reaches it only
@@ -43,6 +45,29 @@ const PROGRESS_FLOOR_SPILLERS: &[&str] = &[
     "ClusteredSingleAggregateStream[",
     "ClusteredPartialAggregateStream[",
 ];
+
+/// Aggregates that merge the groups they spilled and combine them again
+/// (`AggregateSpill::into_replay_stream`), under the consumer that filled the
+/// hash table. Each returns everything it reserved right before.
+/// `GroupedHashAggregateStream` does the same under a pool of its own, but runs
+/// only with `enable_migration_aggregate` off.
+const REPLAYING_AGGREGATES: &[&str] = &[
+    "FinalHashAggregateStream[",
+    "SingleHashAggregateStream[",
+    "ClusteredFinalAggregateStream[",
+    "ClusteredSingleAggregateStream[",
+];
+
+/// What one string view group key may add to the floor of an aggregate that
+/// combines its spilled groups.
+///
+/// DataFusion 56 keeps the bytes of the groups it has emitted until their block
+/// is full (`ByteViewGroupValueBuilder::take_n`, fixed by
+/// apache/datafusion#27360 in 57): a first block grown by doubling to under
+/// 4 MiB, and the 2 MiB of the next. Refusing them makes the aggregate emit its
+/// completed groups and shrink, which frees no such block, so the query would
+/// fail with memory it cannot return. Recheck on every DataFusion upgrade.
+pub(super) const REPLAY_KEY_BYTES: usize = 6 * 1024 * 1024;
 
 /// Non-spilling consumers that bypass `FairSpillPool` into a lock-free atomic
 /// counter (still recorded by outer `PeakRecordingPool` and participant peaks):
@@ -77,9 +102,10 @@ enum ConsumerPolicy {
     /// Lock-free atomic accounting outside `FairSpillPool` for `BroadcastExec`,
     /// fixed-overhead streaming merge cursors and a join's optional build keys.
     BypassFair,
-    /// Operator that needs one grant while at or below `sort_floor_bytes` to
-    /// sort, spill, or open its minimum merge workspace, and otherwise relies on
-    /// `FairSpillPool` refusals to spill or bound merge fan-in.
+    /// Operator that needs one grant while at or below its floor to sort, spill,
+    /// or open its minimum merge workspace, and otherwise relies on
+    /// `FairSpillPool` refusals to spill or bound merge fan-in. The floor is
+    /// `sort_floor_bytes`, and [`RunMerge`] says what an aggregate's merge adds.
     ProgressFloor,
     /// Verified non-spilling operator that has no disk fallback in DataFusion,
     /// or, for a hash join's build, none left once it is admitted.
@@ -161,11 +187,84 @@ impl ConsumerPolicy {
     }
 }
 
+/// Whether an aggregate merges the sorted runs it spilled now.
+///
+/// A merge must be able to read two runs; PostgreSQL's reads at least `MINORDER`
+/// whatever its memory (`tuplesort.c`). Refused the second, DataFusion halves
+/// the batches of a run and fails once that stops making them smaller. For a
+/// string view column it may never do: a batch read back is charged for the
+/// string bytes of its whole IPC message (`get_sliced_size`). The runs of a sort
+/// hold no views (`PlainStringSortExec`), so its merge needs only the floor.
+///
+/// The pool sees requests, not runs, so it guarantees a merge the request after
+/// the one that seated its first run, whatever its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMerge {
+    /// The consumer is not an aggregate that merges runs.
+    No,
+    /// Once the aggregate has returned everything its hash table held.
+    AfterRelease,
+    /// The merge of an aggregate's runs and the table that combines their
+    /// groups: two reservations of one consumer, each held to the floor on its
+    /// own, because the merge starts first and would use up a shared one.
+    ///
+    /// The merge reserves nothing before its first run, which is therefore the
+    /// request of an empty reservation. The table makes such a request only
+    /// when it is created, before the merge is polled, so the guarantee is the
+    /// merge's.
+    Replay,
+}
+
+impl RunMerge {
+    fn classify(consumer: &MemoryConsumer) -> Self {
+        let name = consumer.name();
+        if REPLAYING_AGGREGATES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            Self::AfterRelease
+        } else {
+            Self::No
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ConsumerAccount {
     policy: ConsumerPolicy,
     fair_bytes: usize,
     overdraft_bytes: usize,
+    run_merge: RunMerge,
+    /// Size of the merge's reservation once its first run was seated, until the
+    /// next request.
+    first_run_bytes: Option<usize>,
+}
+
+impl ConsumerAccount {
+    fn new(consumer: &MemoryConsumer, policy: ConsumerPolicy) -> Self {
+        Self {
+            policy,
+            fair_bytes: 0,
+            overdraft_bytes: 0,
+            run_merge: RunMerge::classify(consumer),
+            first_run_bytes: None,
+        }
+    }
+
+    /// Book the return of `returned` bytes, overdraft first, and return the
+    /// bytes that came from it.
+    fn release(&mut self, returned: usize) -> usize {
+        let from_overdraft = returned.min(self.overdraft_bytes);
+        self.overdraft_bytes -= from_overdraft;
+        self.fair_bytes -= returned - from_overdraft;
+        if self.run_merge == RunMerge::AfterRelease
+            && self.fair_bytes == 0
+            && self.overdraft_bytes == 0
+        {
+            self.run_merge = RunMerge::Replay;
+        }
+        from_overdraft
+    }
 }
 
 #[derive(Debug, Default)]
@@ -182,25 +281,65 @@ pub(super) struct SpillAdmissionPool {
     work_mem_bytes: usize,
     hash_memory_bytes: usize,
     sort_floor_bytes: usize,
+    /// Added to the floor of an aggregate that combines its spilled groups. Like
+    /// the floor it is compared with what a reservation holds before a request:
+    /// it bounds neither the request nor the total.
+    replay_key_bytes: usize,
     bypass_bytes: AtomicUsize,
     state: Mutex<AdmissionState>,
 }
 
 impl SpillAdmissionPool {
     pub(super) fn new(
-        pool_bytes: usize,
+        budget: PlanMemoryBudget,
         work_mem_bytes: usize,
         hash_memory_bytes: usize,
         sort_floor_bytes: usize,
     ) -> Self {
         Self {
-            fair: FairSpillPool::new(pool_bytes),
+            fair: FairSpillPool::new(budget.pool_bytes),
             work_mem_bytes,
             hash_memory_bytes,
             sort_floor_bytes,
+            replay_key_bytes: budget.replay_key_bytes,
             bypass_bytes: AtomicUsize::new(0),
             state: Mutex::new(AdmissionState::default()),
         }
+    }
+
+    /// `FairSpillPool` first. What it refuses is an overdraft when the
+    /// reservation is within its floor, or when a merge holds only the grant
+    /// that seated its first run. The guarantee is for the next request alone:
+    /// a merge can shrink back to that size later.
+    fn try_grow_to_progress(
+        &self,
+        state: &mut AdmissionState,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> DataFusionResult<()> {
+        let account = state
+            .accounts
+            .get_mut(&reservation.consumer().id())
+            .expect("progress-floor consumer is registered");
+        let held = reservation.size();
+        let floor = match account.run_merge {
+            RunMerge::Replay => self.sort_floor_bytes + self.replay_key_bytes,
+            _ => self.sort_floor_bytes,
+        };
+        let within_floor = held <= floor;
+        let after_first_run = account.first_run_bytes.take() == Some(held);
+        match self.fair.try_grow(reservation, additional) {
+            Ok(()) => account.fair_bytes += additional,
+            Err(_) if within_floor || after_first_run => {
+                account.overdraft_bytes += additional;
+                state.total_overdraft += additional;
+            }
+            Err(error) => return Err(error),
+        }
+        if account.run_merge == RunMerge::Replay && held == 0 {
+            account.first_run_bytes = Some(held + additional);
+        }
+        Ok(())
     }
 
     fn admit_unspillable(
@@ -253,14 +392,9 @@ impl MemoryPool for SpillAdmissionPool {
         let mut state = self.state.lock().expect("memory pool mutex poisoned");
         self.fair.register(consumer);
         if policy != ConsumerPolicy::DefaultFair {
-            state.accounts.insert(
-                consumer.id(),
-                ConsumerAccount {
-                    policy,
-                    fair_bytes: 0,
-                    overdraft_bytes: 0,
-                },
-            );
+            state
+                .accounts
+                .insert(consumer.id(), ConsumerAccount::new(consumer, policy));
         }
     }
 
@@ -340,18 +474,13 @@ impl MemoryPool for SpillAdmissionPool {
         }
         let consumer_id = consumer.id();
         let mut state = self.state.lock().expect("memory pool mutex poisoned");
-        let (from_overdraft, from_fair) = {
-            let Some(account) = state.accounts.get_mut(&consumer_id) else {
-                drop(state);
-                self.fair.shrink(reservation, returned);
-                return;
-            };
-            let from_overdraft = returned.min(account.overdraft_bytes);
-            account.overdraft_bytes -= from_overdraft;
-            let from_fair = returned - from_overdraft;
-            account.fair_bytes -= from_fair;
-            (from_overdraft, from_fair)
+        let Some(account) = state.accounts.get_mut(&consumer_id) else {
+            drop(state);
+            self.fair.shrink(reservation, returned);
+            return;
         };
+        let from_overdraft = account.release(returned);
+        let from_fair = returned - from_overdraft;
         state.total_overdraft -= from_overdraft;
         if from_fair > 0 {
             self.fair.shrink(reservation, from_fair);
@@ -382,30 +511,17 @@ impl MemoryPool for SpillAdmissionPool {
             return self.fair.try_grow(reservation, additional);
         };
         match policy {
-            ConsumerPolicy::ProgressFloor | ConsumerPolicy::RequiredMinimum => {
-                match self.fair.try_grow(reservation, additional) {
-                    Ok(()) => {
-                        let account = state
-                            .accounts
-                            .get_mut(&consumer_id)
-                            .expect("accounted consumer is registered");
-                        account.fair_bytes += additional;
-                        Ok(())
-                    }
-                    Err(_)
-                        if policy == ConsumerPolicy::ProgressFloor
-                            && reservation.size() <= self.sort_floor_bytes =>
-                    {
-                        let account = state
-                            .accounts
-                            .get_mut(&consumer_id)
-                            .expect("progress-floor consumer is registered");
-                        account.overdraft_bytes += additional;
-                        state.total_overdraft += additional;
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
+            ConsumerPolicy::ProgressFloor => {
+                self.try_grow_to_progress(&mut state, reservation, additional)
+            }
+            ConsumerPolicy::RequiredMinimum => {
+                self.fair.try_grow(reservation, additional)?;
+                let account = state
+                    .accounts
+                    .get_mut(&consumer_id)
+                    .expect("accounted consumer is registered");
+                account.fair_bytes += additional;
+                Ok(())
             }
             ConsumerPolicy::VerifiedUnspillable { fair_cap } => {
                 self.admit_unspillable(

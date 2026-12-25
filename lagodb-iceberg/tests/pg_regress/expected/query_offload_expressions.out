@@ -352,15 +352,17 @@ SELECT count(*) FILTER (WHERE value_bool IS NOT FALSE) AS boolean_test_rows,
        count(*) FILTER (WHERE value_text LIKE '%ph%') AS like_rows,
        count(*) FILTER (WHERE value_text NOT LIKE '_eta') AS not_like_rows,
        count(replace(value_text, 'a', 'A')) AS replaced_rows,
+       string_agg(replace(value_text, 'a', 'A') || repeat(value_text, 2), ','
+                  ORDER BY id) AS replaced_text,
        sum(abs(value_i8)) AS abs_i8_sum,
        sum(abs(value_f8)) AS abs_f8_sum
 FROM expression_basic;
-                                                                                                                                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                                                                                                                                      
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                                                                                                                                                                                                                                         QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                         
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload)
    Engine: DataFusion
    ->  Aggregate
-         Aggregates: COUNT(*) FILTER (WHERE (value_bool IS NOT FALSE)), COUNT(*) FILTER (WHERE CASE WHEN (id <= runtime value) THEN runtime value ELSE runtime value END), SUM(coalesce(value_i4, runtime value)), COUNT(*) FILTER (WHERE (nullif(id, runtime value) IS NOT NULL)), COUNT(*) FILTER (WHERE id IN (runtime value, runtime value, runtime value)), COUNT(*) FILTER (WHERE starts_with(value_text, runtime value)), COUNT(*) FILTER (WHERE (value_text ~~ runtime value)), COUNT(*) FILTER (WHERE NOT ((value_text ~~ runtime value))), COUNT(replace(value_text, runtime value, runtime value)), SUM(abs(value_i8)), SUM(abs(value_f8))
+         Aggregates: COUNT(*) FILTER (WHERE (value_bool IS NOT FALSE)), COUNT(*) FILTER (WHERE CASE WHEN (id <= runtime value) THEN runtime value ELSE runtime value END), SUM(coalesce(value_i4, runtime value)), COUNT(*) FILTER (WHERE (nullif(id, runtime value) IS NOT NULL)), COUNT(*) FILTER (WHERE id IN (runtime value, runtime value, runtime value)), COUNT(*) FILTER (WHERE starts_with(value_text, runtime value)), COUNT(*) FILTER (WHERE (value_text ~~ runtime value)), COUNT(*) FILTER (WHERE NOT ((value_text ~~ runtime value))), COUNT(replace(value_text, runtime value, runtime value)), STRING_AGG((replace(value_text, runtime value, runtime value) || repeat(value_text, runtime value)), ',' ORDER BY id ASC NULLS LAST), SUM(abs(value_i8)), SUM(abs(value_f8))
          ->  Table Scan on expression_basic
                Access Method: iceberg
 (6 rows)
@@ -378,12 +380,14 @@ SELECT count(*) FILTER (WHERE value_bool IS NOT FALSE) AS boolean_test_rows,
        count(*) FILTER (WHERE value_text LIKE '%ph%') AS like_rows,
        count(*) FILTER (WHERE value_text NOT LIKE '_eta') AS not_like_rows,
        count(replace(value_text, 'a', 'A')) AS replaced_rows,
+       string_agg(replace(value_text, 'a', 'A') || repeat(value_text, 2), ','
+                  ORDER BY id) AS replaced_text,
        sum(abs(value_i8)) AS abs_i8_sum,
        sum(abs(value_f8)) AS abs_f8_sum
 FROM expression_basic;
- boolean_test_rows | searched_case_rows | coalesce_sum | nullif_rows | any_rows | prefix_rows | like_rows | not_like_rows | replaced_rows | abs_i8_sum | abs_f8_sum 
--------------------+--------------------+--------------+-------------+----------+-------------+-----------+---------------+---------------+------------+------------
-                 3 |                  3 |           40 |           4 |        2 |           2 |         2 |             3 |             4 |        800 |         80
+ boolean_test_rows | searched_case_rows | coalesce_sum | nullif_rows | any_rows | prefix_rows | like_rows | not_like_rows | replaced_rows |                        replaced_text                         | abs_i8_sum | abs_f8_sum 
+-------------------+--------------------+--------------+-------------+----------+-------------+-----------+---------------+---------------+--------------------------------------------------------------+------------+------------
+                 3 |                  3 |           40 |           4 |        2 |           2 |         2 |             3 |             4 | AlphAalphaalpha,betAbetabeta,AlphAalphaalpha,gAmmAgammagamma |        800 |         80
 (1 row)
 
 -- octet_length counts bytes, while strpos and position search bytes and

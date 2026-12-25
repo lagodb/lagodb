@@ -118,7 +118,7 @@ impl ColumnarScan {
         projection: StorageProjection,
         task_grouping: TaskGroupingConfig,
     ) -> IcebergResult<Self> {
-        let arrow_schema = Arc::new(projection.to_arrow_schema()?);
+        let arrow_schema = Arc::new(projection.to_engine_schema()?);
         let field_ids = projection.field_ids().into();
         let scan = StatementScan {
             definition: ScanDefinition::new(snapshot),

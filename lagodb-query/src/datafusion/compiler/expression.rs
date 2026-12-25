@@ -111,7 +111,9 @@ impl<'a> DataFusionExpressionCompiler<'a> {
                 }
             },
             ExecutionExpr::Null(value_type) => match value_type.type_oid {
-                pg_sys::BPCHAROID => Ok(Expr::Literal(ScalarValue::Utf8(None), None)),
+                pg_sys::BPCHAROID => {
+                    Ok(Expr::Literal(ScalarValue::Utf8View(None), None))
+                }
                 oid => Err(DataFusionPlanError::UnsupportedRuntimeType { oid }),
             },
             ExecutionExpr::DecimalValue {
@@ -149,7 +151,7 @@ impl<'a> DataFusionExpressionCompiler<'a> {
                     .map(|value| Expr::Literal(value, None)),
                 ExpressionBindings::Planning { .. } => Ok(Self::typed_value(
                     *value,
-                    ExecutionScalarRepr::Utf8.data_type(),
+                    ExecutionScalarRepr::Utf8View.data_type(),
                 )),
             },
             ExecutionExpr::Output(output)

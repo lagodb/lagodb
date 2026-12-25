@@ -20,7 +20,10 @@ pub enum ExecutionScalarRepr {
     Int64,
     Float32,
     Float64,
-    Utf8,
+    /// The default layout of a scalar string, as DataFusion reads Parquet
+    /// strings. Some functions return another one, and list elements keep
+    /// contiguous strings.
+    Utf8View,
     Binary,
     Uuid,
     Date,
@@ -44,7 +47,7 @@ impl ExecutionScalarRepr {
             pg_sys::FLOAT4OID => Some(Self::Float32),
             pg_sys::FLOAT8OID | pg_sys::NUMERICOID => Some(Self::Float64),
             pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::NAMEOID => {
-                Some(Self::Utf8)
+                Some(Self::Utf8View)
             }
             _ => None,
         }
@@ -71,7 +74,7 @@ impl ExecutionScalarRepr {
             pg_sys::FLOAT4OID => Some(Self::Float32),
             pg_sys::FLOAT8OID => Some(Self::Float64),
             pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::NAMEOID => {
-                Some(Self::Utf8)
+                Some(Self::Utf8View)
             }
             _ => None,
         }
@@ -84,7 +87,7 @@ impl ExecutionScalarRepr {
             Self::Int64 => DataType::Int64,
             Self::Float32 => DataType::Float32,
             Self::Float64 => DataType::Float64,
-            Self::Utf8 => DataType::Utf8,
+            Self::Utf8View => DataType::Utf8View,
             Self::Binary => DataType::Binary,
             Self::Uuid => DataType::FixedSizeBinary(16),
             Self::Date => DataType::Date32,

@@ -182,6 +182,31 @@ WHERE id BETWEEN 95 AND 105 AND payload >= 'row-100';
    11 | 11000
 (1 row)
 
+-- A LIKE of a constant prefix is pushed as starts_with.
+EXPLAIN (COSTS OFF)
+SELECT count(*) AS rows, sum(measure) AS total
+FROM lagodb_connectors_regress.offload_wide
+WHERE payload LIKE 'row-10%';
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Custom Scan (LagoDB Query Offload)
+   Engine: DataFusion
+   ->  Aggregate
+         Aggregates: COUNT(*), SUM(measure)
+         ->  Table Scan on offload_wide
+               Foreign Data Wrapper: lagodb_connectors
+               Filter: (payload ~~ 'row-10%'::text)
+               Pushed Filter: (payload ~~ 'row-10%'::text)
+(8 rows)
+
+SELECT count(*) AS rows, sum(measure) AS total
+FROM lagodb_connectors_regress.offload_wide
+WHERE payload LIKE 'row-10%';
+ rows |  total  
+------+---------
+  111 | 1060050
+(1 row)
+
 -- A generic parameter is bound per execution of one planned source.
 SET plan_cache_mode = force_generic_plan;
 PREPARE offload_by_id(integer) AS

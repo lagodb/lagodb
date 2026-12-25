@@ -10,7 +10,7 @@ use datafusion::functions_aggregate::expr_fn::{
 use datafusion::functions_aggregate::grouping::grouping_udaf;
 use datafusion::logical_expr::expr::{AggregateFunction, GroupingSet, Sort};
 use datafusion::logical_expr::expr_fn::cast;
-use datafusion::logical_expr::{Expr, lit};
+use datafusion::logical_expr::{Expr, ExprSchemable, lit};
 use pgrx::pg_sys;
 
 use crate::datafusion::{
@@ -99,11 +99,16 @@ impl DataFusionLogicalPlanCompiler<'_> {
 
     pub(in crate::datafusion) fn aggregate(
         aggregate: &AggCall,
+        input: &DFSchema,
         expressions: &DataFusionExpressionCompiler<'_>,
     ) -> Result<Expr, DataFusionPlanError> {
         let expression = Self::aggregate_function(aggregate, expressions)?;
-        let expression =
-            Self::apply_aggregate_modifiers(expression, aggregate, expressions)?;
+        let expression = Self::apply_aggregate_modifiers(
+            expression,
+            aggregate,
+            input,
+            expressions,
+        )?;
         Ok(expression.alias(DataFusionExpressionCompiler::output_name(
             aggregate.output(),
         )))
@@ -271,6 +276,7 @@ impl DataFusionLogicalPlanCompiler<'_> {
     fn apply_aggregate_modifiers(
         expression: Expr,
         aggregate: &AggCall,
+        input: &DFSchema,
         expressions: &DataFusionExpressionCompiler<'_>,
     ) -> Result<Expr, DataFusionPlanError> {
         let Expr::AggregateFunction(AggregateFunction { mut params, func }) =
@@ -316,6 +322,44 @@ impl DataFusionLogicalPlanCompiler<'_> {
                 ))
             })
             .collect::<Result<Vec<_>, DataFusionPlanError>>()?;
+        if Self::state_is_list(aggregate) {
+            let listed = params
+                .args
+                .first_mut()
+                .into_iter()
+                .chain(params.order_by.iter_mut().map(|key| &mut key.expr));
+            for value in listed {
+                if value.get_type(input)? == DataType::Utf8View {
+                    *value = cast(value.clone(), DataType::LargeUtf8);
+                }
+            }
+        }
         Ok(Expr::AggregateFunction(AggregateFunction { func, params }))
+    }
+
+    /// Whether the partial state of `aggregate` lists its argument's values and
+    /// its sort keys, as that of `ArrayAgg`, of the `StringAgg` calls DataFusion
+    /// delegates to it and of a DISTINCT `Count` does.
+    ///
+    /// Strings are views only in top-level columns. A slice of lists of views
+    /// keeps the buffers of all the lists, and the exchange between workers
+    /// compacts only top-level views, so every message would carry the strings
+    /// of every group. `ArrayAgg` also keeps the buffers of every batch a group
+    /// took a value from, and `StringAgg` allocates 16 KiB or more for a group's
+    /// distinct values. So listed strings are copied into a layout that owns its
+    /// bytes, `LargeUtf8` because the copy repeats bytes that views share and can
+    /// exceed the 2 GiB of one `Utf8` array.
+    ///
+    /// DataFusion plans some DISTINCT counts as a GROUP BY, which needs no copy
+    /// but is not known here.
+    fn state_is_list(aggregate: &AggCall) -> bool {
+        match aggregate.kind() {
+            AggregateKind::ArrayAgg => true,
+            AggregateKind::StringAgg => {
+                aggregate.uses_distinct_state() || !aggregate.order_by().is_empty()
+            }
+            AggregateKind::Count => aggregate.uses_distinct_state(),
+            _ => false,
+        }
     }
 }

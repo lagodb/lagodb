@@ -160,7 +160,7 @@ impl TableScanProvider for Provider {
                             binding.layout(),
                             attnos.iter().copied(),
                         )?
-                        .to_arrow_schema()?;
+                        .to_engine_schema()?;
                         (
                             Arc::new(schema),
                             Some(PlanSourceIdentity::from_metadata(metadata)),

@@ -143,7 +143,7 @@ CREATE TABLE many_files (
     id integer,
     key integer,
     value integer,
-    label text,
+    label text COLLATE "C",
     amount numeric(15,2)
 ) USING iceberg;
 CREATE TABLE one_file (
@@ -287,17 +287,21 @@ WHERE ln ~ 'Startup Time';
 
 -- Two ordered STRING_AGGs with incompatible input orderings must retain the
 -- LagoDB wrapper after the partial aggregate is rebuilt inside each worker.
+-- The text sort keys of the ARRAY_AGG and the values of the DISTINCT count
+-- reach the final aggregate in lists.
 SELECT pg_temp.explain_text($$
 SELECT key,
        string_agg(label, ',' ORDER BY id) AS labels_by_id,
        string_agg(label, ',' ORDER BY value DESC NULLS LAST, id)
-           AS labels_by_value
+           AS labels_by_value,
+       array_agg(id ORDER BY label) AS ids_by_label,
+       count(DISTINCT label) AS labels
 FROM many_files
 GROUP BY key
 ORDER BY key
 $$, analyze_plan => true, mask_local_memory => true);
-                                                                     explain_text                                                                      
--------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                       explain_text                                                                                                        
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (LagoDB Query Offload) (actual rows=N loops=N)
    Engine: DataFusion
    Execution Mode: Parallel
@@ -310,7 +314,7 @@ $$, analyze_plan => true, mask_local_memory => true);
          Sort Key: key ASC NULLS LAST
          ->  Aggregate
                Group Key: key
-               Aggregates: STRING_AGG(label, ',' ORDER BY id ASC NULLS LAST), STRING_AGG(label, ',' ORDER BY value DESC NULLS LAST, id ASC NULLS LAST)
+               Aggregates: STRING_AGG(label, ',' ORDER BY id ASC NULLS LAST), STRING_AGG(label, ',' ORDER BY value DESC NULLS LAST, id ASC NULLS LAST), ARRAY_AGG(id ORDER BY label ASC NULLS LAST), COUNT(DISTINCT label)
                ->  Table Scan on many_files
                      Access Method: iceberg
                      Actual Input Batches: 33
@@ -324,16 +328,18 @@ $$, analyze_plan => true, mask_local_memory => true);
 SELECT key,
        string_agg(label, ',' ORDER BY id) AS labels_by_id,
        string_agg(label, ',' ORDER BY value DESC NULLS LAST, id)
-           AS labels_by_value
+           AS labels_by_value,
+       array_agg(id ORDER BY label) AS ids_by_label,
+       count(DISTINCT label) AS labels
 FROM many_files
 GROUP BY key
 ORDER BY key;
- key |                                 labels_by_id                                  |                                labels_by_value                                
------+-------------------------------------------------------------------------------+-------------------------------------------------------------------------------
-   0 | label-4,label-8,label-12,label-16,label-20,label-24,label-28,label-32         | label-32,label-28,label-24,label-16,label-12,label-8,label-4,label-20
-   1 | label-1,label-5,label-9,label-13,label-17,label-21,label-25,label-29,label-33 | label-33,label-29,label-21,label-17,label-13,label-9,label-1,label-5,label-25
-   2 | label-2,label-6,label-10,label-14,label-18,label-22,label-26,label-30         | label-26,label-22,label-18,label-14,label-6,label-2,label-10,label-30
-   3 | label-3,label-7,label-11,label-15,label-19,label-23,label-27,label-31         | label-31,label-27,label-23,label-19,label-11,label-7,label-3,label-15
+ key |                                 labels_by_id                                  |                                labels_by_value                                |       ids_by_label        | labels 
+-----+-------------------------------------------------------------------------------+-------------------------------------------------------------------------------+---------------------------+--------
+   0 | label-4,label-8,label-12,label-16,label-20,label-24,label-28,label-32         | label-32,label-28,label-24,label-16,label-12,label-8,label-4,label-20         | {12,16,20,24,28,32,4,8}   |      8
+   1 | label-1,label-5,label-9,label-13,label-17,label-21,label-25,label-29,label-33 | label-33,label-29,label-21,label-17,label-13,label-9,label-1,label-5,label-25 | {1,13,17,21,25,29,33,5,9} |      9
+   2 | label-2,label-6,label-10,label-14,label-18,label-22,label-26,label-30         | label-26,label-22,label-18,label-14,label-6,label-2,label-10,label-30         | {10,14,18,2,22,26,30,6}   |      8
+   3 | label-3,label-7,label-11,label-15,label-19,label-23,label-27,label-31         | label-31,label-27,label-23,label-19,label-11,label-7,label-3,label-15         | {11,15,19,23,27,3,31,7}   |      8
 (4 rows)
 
 -- The average of products capped at 38 digits is Decimal256, and doubling

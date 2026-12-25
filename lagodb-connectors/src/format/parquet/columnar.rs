@@ -55,7 +55,12 @@ impl ParquetColumnarBinding {
             else {
                 return Ok(None);
             };
-            fields.push(field);
+            // The engine reads top-level strings as views, as the scan
+            // decodes them (`ParquetScanFilterOptions::offload`).
+            fields.push(match field.data_type() {
+                DataType::Utf8 => field.with_data_type(DataType::Utf8View),
+                _ => field,
+            });
         }
         Ok(Some(Arc::new(Schema::new(fields))))
     }

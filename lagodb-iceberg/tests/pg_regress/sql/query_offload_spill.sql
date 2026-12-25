@@ -8,9 +8,9 @@
 -- bucket resplitting, hot-key sort-merge fallback, CollectLeft broadcast
 -- overflow, and batched-hash toggle), admission and overdraft of hash join
 -- builds close to hash_mem, materialized CTE spilling, grouped and
--- ungrouped aggregates, cross joins, limits on a window's rank,
--- lagodb.query_offload_spill, and temp_file_limit enforcement with session
--- recovery.
+-- ungrouped aggregates, long string group and sort keys, cross joins, limits
+-- on a window's rank, lagodb.query_offload_spill, and temp_file_limit
+-- enforcement with session recovery.
 --
 -- Scope vs. sibling regression suites:
 --   * query_offload_spill.sql covers work_mem/hash_mem spilling, overdrafts,
@@ -51,6 +51,14 @@ CREATE TABLE resplit (
     payload text
 ) USING iceberg;
 
+CREATE TABLE coded (
+    id integer,
+    a text COLLATE "C",
+    b text COLLATE "C",
+    c text COLLATE "C",
+    d text COLLATE "C"
+) USING iceberg;
+
 -- Thirty-three separately written data files form multiple source work groups,
 -- so the same table also drives the parallel spill cases. \gexec keeps each
 -- INSERT in its own statement/file boundary.
@@ -81,6 +89,17 @@ INSERT INTO resplit
 SELECT g, repeat(md5(g::text), 1328)
 FROM generate_series(1, 256) AS g;
 
+-- Each text column has 36 values of 256 bytes, a dictionary of 9kB that all rows
+-- of a batch share. Rows of one a have two values of b, those of one a and b two
+-- values of c, and those of one a, b and c two values of d.
+INSERT INTO coded
+SELECT g,
+       repeat(md5('a' || g % 36), 8),
+       repeat(md5('b' || (g + g / 36 % 2) % 36), 8),
+       repeat(md5('c' || (g + g / 72 % 2) % 36), 8),
+       repeat(md5('d' || (g + g / 144 % 2) % 36), 8)
+FROM generate_series(1, 12000) AS g;
+
 -- Populate stable row and width statistics so build/probe selection,
 -- decorrelated group estimates, and parallel Partitioned vs. CollectLeft
 -- choices do not depend on autovacuum timing.
@@ -88,6 +107,7 @@ ANALYZE fact;
 ANALYZE dim;
 ANALYZE skew;
 ANALYZE resplit;
+ANALYZE coded;
 
 \i include/explain_text.sql
 
@@ -762,6 +782,31 @@ FROM (SELECT payload FROM wide
       UNION ALL
       SELECT payload FROM wide) AS replayed;
 
+-- The four dictionaries together exceed the 32kB a spilled batch may take with
+-- two references. A spilled batch holds only the strings of its rows, about 4MB
+-- for the 4000 rows, and not the dictionaries again.
+SELECT cte -> 'Metric: spill_count' AS cte_spills,
+       round((cte -> 'Metric: spilled_bytes')::numeric / 1048576) AS spilled_mb
+FROM pg_temp.explain_json($$
+WITH codes AS MATERIALIZED (
+    SELECT id, a, b, c, d FROM coded WHERE id <= 4000
+)
+SELECT count(*), sum(id), count(DISTINCT a || b || c || d) AS codes
+FROM (SELECT * FROM codes
+      UNION ALL
+      SELECT * FROM codes) AS replayed
+$$) AS document(plan),
+     jsonb_path_query_first(plan,
+         '$.** ? (@."Node Type" == "SerialCteExec")') AS cte;
+
+WITH codes AS MATERIALIZED (
+    SELECT id, a, b, c, d FROM coded WHERE id <= 4000
+)
+SELECT count(*), sum(id), count(DISTINCT a || b || c || d) AS codes
+FROM (SELECT * FROM codes
+      UNION ALL
+      SELECT * FROM codes) AS replayed;
+
 -- A grouped aggregate builds its 39600 groups once and emits them as five
 -- batch-sized slices of the same buffers, about 0.9 to 1.6MB. Serial
 -- execution sizes the pool by node: hash_mem for the aggregate and work_mem
@@ -845,6 +890,157 @@ SELECT 'missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) 
 ORDER BY 1, 2;
 SELECT count(*) AS group_count FROM spill_result;
 DROP TABLE spill_result;
+
+-- Groups with two long string keys. Merging them again takes more than work_mem
+-- for the bytes of the keys, serially and in every worker.
+SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AggregateExec"
+                   && @."Metric: spill_count" > 0)')
+           AS aggregate_spilled
+FROM pg_temp.explain_json($$
+SELECT payload, payload || '-second' AS second_key, count(*) AS n, sum(id) AS total
+FROM fact
+GROUP BY 1, 2
+$$) AS document(plan);
+
+CREATE TEMP TABLE spill_result AS
+SELECT payload, payload || '-second' AS second_key, count(*) AS n, sum(id) AS total
+FROM fact
+GROUP BY 1, 2;
+
+SET lagodb.query_offload_parallel_min_scan_rows = 0;
+SET max_parallel_workers_per_gather = 2;
+SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "AggregateExec"
+                   && @."Metric: spill_count" > 0)')
+           AS aggregate_spilled
+FROM pg_temp.explain_json($$
+SELECT payload, payload || '-second' AS second_key, count(*) AS n, sum(id) AS total
+FROM fact
+GROUP BY 1, 2
+$$) AS document(plan);
+
+CREATE TEMP TABLE parallel_result AS
+SELECT payload, payload || '-second' AS second_key, count(*) AS n, sum(id) AS total
+FROM fact
+GROUP BY 1, 2;
+RESET max_parallel_workers_per_gather;
+RESET lagodb.query_offload_parallel_min_scan_rows;
+
+WITH expected(payload, second_key, n, total) AS (
+    SELECT repeat('x', 40) || g, repeat('x', 40) || g || '-second',
+           1::bigint, g::bigint
+    FROM generate_series(1, 39600) AS g
+)
+SELECT 'serial extra' AS kind, * FROM (TABLE spill_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'serial missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) AS m
+UNION ALL
+SELECT 'parallel extra' AS kind, * FROM (TABLE parallel_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'parallel missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE parallel_result) AS m
+ORDER BY 1, 5;
+SELECT (SELECT count(*) FROM spill_result) AS serial_groups,
+       (SELECT count(*) FROM parallel_result) AS parallel_groups;
+DROP TABLE spill_result;
+DROP TABLE parallel_result;
+
+-- Sorting long strings that repeat. The sort holds a copy of the string for
+-- every row, about 3MB, and spills them.
+SELECT jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "SortExec"
+                   && @."Metric: spill_count" > 0)')
+           AS sort_spilled
+FROM pg_temp.explain_json($$
+SELECT id, a, row_number() OVER (PARTITION BY a ORDER BY id DESC) AS position
+FROM coded
+$$) AS document(plan);
+
+CREATE TEMP TABLE spill_result AS
+SELECT id, a, row_number() OVER (PARTITION BY a ORDER BY id DESC) AS position
+FROM coded;
+
+WITH expected(id, a, "position") AS (
+    SELECT g, repeat(md5('a' || g % 36), 8), ((12000 - g) / 36 + 1)::bigint
+    FROM generate_series(1, 12000) AS g
+)
+SELECT 'extra' AS kind, * FROM (TABLE spill_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) AS m
+ORDER BY 1, 2;
+SELECT count(*) AS sorted_rows FROM spill_result;
+DROP TABLE spill_result;
+
+-- Four long string sort keys that repeat. The keys of one batch of rows take
+-- more than work_mem, their distinct strings only 36kB, so the sort must count
+-- the strings of every row, serially and in every worker.
+SET work_mem = '4MB';
+SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "SortExec"
+                   && @."Metric: spill_count" > 0)')
+           AS sort_spilled
+FROM pg_temp.explain_json($$
+SELECT f.id, c.a,
+       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
+FROM fact AS f
+JOIN coded AS c ON c.id = f.key
+$$) AS document(plan);
+
+CREATE TEMP TABLE spill_result AS
+SELECT f.id, c.a,
+       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
+FROM fact AS f
+JOIN coded AS c ON c.id = f.key;
+
+SET lagodb.query_offload_parallel_min_scan_rows = 0;
+SET max_parallel_workers_per_gather = 2;
+SELECT plan #>> '{0,Plan,Execution Mode}' AS execution_mode,
+       jsonb_path_exists(plan,
+           '$.** ? (@."Node Type" == "SortExec"
+                   && @."Metric: spill_count" > 0)')
+           AS sort_spilled
+FROM pg_temp.explain_json($$
+SELECT f.id, c.a,
+       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
+FROM fact AS f
+JOIN coded AS c ON c.id = f.key
+$$) AS document(plan);
+
+CREATE TEMP TABLE parallel_result AS
+SELECT f.id, c.a,
+       row_number() OVER (PARTITION BY c.a ORDER BY c.b DESC, c.c, c.d, f.id) AS position
+FROM fact AS f
+JOIN coded AS c ON c.id = f.key;
+RESET max_parallel_workers_per_gather;
+RESET lagodb.query_offload_parallel_min_scan_rows;
+SET work_mem = '64kB';
+
+WITH expected(id, a, "position") AS (
+    SELECT g, repeat(md5('a' || key % 36), 8),
+           row_number() OVER (
+               PARTITION BY key % 36
+               ORDER BY md5('b' || (key + key / 36 % 2) % 36) COLLATE "C" DESC,
+                        md5('c' || (key + key / 72 % 2) % 36) COLLATE "C",
+                        md5('d' || (key + key / 144 % 2) % 36) COLLATE "C",
+                        g)
+    FROM generate_series(1, 39600) AS g, LATERAL (SELECT g % 20000 AS key) AS k
+    WHERE key BETWEEN 1 AND 12000
+)
+SELECT 'serial extra' AS kind, * FROM (TABLE spill_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'serial missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE spill_result) AS m
+UNION ALL
+SELECT 'parallel extra' AS kind, * FROM (TABLE parallel_result EXCEPT ALL TABLE expected) AS e
+UNION ALL
+SELECT 'parallel missing' AS kind, * FROM (TABLE expected EXCEPT ALL TABLE parallel_result) AS m
+ORDER BY 1, 2;
+SELECT (SELECT count(*) FROM spill_result) AS serial_rows,
+       (SELECT count(*) FROM parallel_result) AS parallel_rows;
+DROP TABLE spill_result;
+DROP TABLE parallel_result;
 
 -- An ungrouped aggregate has no spill path in DataFusion; AggregateStream
 -- overdrafts work_mem without failing while reading all 39600 rows.

@@ -40,7 +40,7 @@ CREATE TABLE many_files (
     id integer,
     key integer,
     value integer,
-    label text,
+    label text COLLATE "C",
     amount numeric(15,2)
 ) USING iceberg;
 
@@ -154,11 +154,15 @@ WHERE ln ~ 'Startup Time';
 
 -- Two ordered STRING_AGGs with incompatible input orderings must retain the
 -- LagoDB wrapper after the partial aggregate is rebuilt inside each worker.
+-- The text sort keys of the ARRAY_AGG and the values of the DISTINCT count
+-- reach the final aggregate in lists.
 SELECT pg_temp.explain_text($$
 SELECT key,
        string_agg(label, ',' ORDER BY id) AS labels_by_id,
        string_agg(label, ',' ORDER BY value DESC NULLS LAST, id)
-           AS labels_by_value
+           AS labels_by_value,
+       array_agg(id ORDER BY label) AS ids_by_label,
+       count(DISTINCT label) AS labels
 FROM many_files
 GROUP BY key
 ORDER BY key
@@ -167,7 +171,9 @@ $$, analyze_plan => true, mask_local_memory => true);
 SELECT key,
        string_agg(label, ',' ORDER BY id) AS labels_by_id,
        string_agg(label, ',' ORDER BY value DESC NULLS LAST, id)
-           AS labels_by_value
+           AS labels_by_value,
+       array_agg(id ORDER BY label) AS ids_by_label,
+       count(DISTINCT label) AS labels
 FROM many_files
 GROUP BY key
 ORDER BY key;

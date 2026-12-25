@@ -151,6 +151,8 @@ SELECT count(*) FILTER (WHERE value_bool IS NOT FALSE) AS boolean_test_rows,
        count(*) FILTER (WHERE value_text LIKE '%ph%') AS like_rows,
        count(*) FILTER (WHERE value_text NOT LIKE '_eta') AS not_like_rows,
        count(replace(value_text, 'a', 'A')) AS replaced_rows,
+       string_agg(replace(value_text, 'a', 'A') || repeat(value_text, 2), ','
+                  ORDER BY id) AS replaced_text,
        sum(abs(value_i8)) AS abs_i8_sum,
        sum(abs(value_f8)) AS abs_f8_sum
 FROM expression_basic;
@@ -168,6 +170,8 @@ SELECT count(*) FILTER (WHERE value_bool IS NOT FALSE) AS boolean_test_rows,
        count(*) FILTER (WHERE value_text LIKE '%ph%') AS like_rows,
        count(*) FILTER (WHERE value_text NOT LIKE '_eta') AS not_like_rows,
        count(replace(value_text, 'a', 'A')) AS replaced_rows,
+       string_agg(replace(value_text, 'a', 'A') || repeat(value_text, 2), ','
+                  ORDER BY id) AS replaced_text,
        sum(abs(value_i8)) AS abs_i8_sum,
        sum(abs(value_f8)) AS abs_f8_sum
 FROM expression_basic;

@@ -14,9 +14,8 @@ use arrow_array::types::{
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeStringArray, ListArray, StringArray,
-    StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
-    TimestampNanosecondArray,
+    Int64Array, LargeBinaryArray, ListArray, StructArray, Time64MicrosecondArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
@@ -31,8 +30,8 @@ use super::binding::{ReadBinding, ReadNodeKind, ScalarReadKind};
 
 use super::list::{NativeListRead, NativeListReader};
 use super::scalar::{
-    ValidatedJsonInput, bytea_datum_from_slice, copy_prevalidated_json_text,
-    is_null_unchecked,
+    StringColumn, ValidatedJsonInput, bytea_datum_from_slice,
+    copy_prevalidated_json_text, is_null_unchecked,
 };
 use crate::error::ArrowConversionResult;
 use crate::jsonb::{JsonbArrayReader, JsonbReadBinding};
@@ -189,43 +188,17 @@ impl ColumnRead {
                 array.as_primitive::<TimestampNanosecondType>().clone(),
             ),
             Self::Uuid => R::Uuid(array.as_fixed_size_binary().clone()),
-            Self::Text(codec) => match array.data_type() {
-                DataType::LargeUtf8 => {
-                    R::LargeText(array.as_string::<i64>().clone(), *codec)
-                }
-                _ => R::Text(array.as_string::<i32>().clone(), *codec),
-            },
-            Self::Name(codec) => match array.data_type() {
-                DataType::LargeUtf8 => {
-                    R::LargeName(array.as_string::<i64>().clone(), *codec)
-                }
-                _ => R::Name(array.as_string::<i32>().clone(), *codec),
-            },
-            Self::ValidatedJsonText(input) => match array.data_type() {
-                DataType::LargeUtf8 => R::ValidatedLargeJsonText(
-                    array.as_string::<i64>().clone(),
-                    input.clone(),
-                ),
-                _ => R::ValidatedJsonText(
-                    array.as_string::<i32>().clone(),
-                    input.clone(),
-                ),
-            },
-            Self::PrevalidatedJsonCopy => match array.data_type() {
-                DataType::LargeUtf8 => {
-                    R::PrevalidatedLargeJsonText(array.as_string::<i64>().clone())
-                }
-                _ => R::PrevalidatedJsonText(array.as_string::<i32>().clone()),
-            },
-            Self::PgTextInput(io) => match array.data_type() {
-                DataType::LargeUtf8 => R::LargePgTextInput {
-                    array: array.as_string::<i64>().clone(),
-                    io: Rc::clone(io),
-                },
-                _ => R::PgTextInput {
-                    array: array.as_string::<i32>().clone(),
-                    io: Rc::clone(io),
-                },
+            Self::Text(codec) => R::Text(StringColumn::bind(array), *codec),
+            Self::Name(codec) => R::Name(StringColumn::bind(array), *codec),
+            Self::ValidatedJsonText(input) => {
+                R::ValidatedJsonText(StringColumn::bind(array), input.clone())
+            }
+            Self::PrevalidatedJsonCopy => {
+                R::PrevalidatedJsonText(StringColumn::bind(array))
+            }
+            Self::PgTextInput(io) => R::PgTextInput {
+                array: StringColumn::bind(array),
+                io: Rc::clone(io),
             },
             Self::Bytea(oid) => match array.data_type() {
                 DataType::Binary => R::Binary(array.as_binary::<i32>().clone(), *oid),
@@ -308,20 +281,12 @@ pub(super) enum ArrayReader {
     TimestampMicros(TimestampMicrosecondArray),
     TimestampNanos(TimestampNanosecondArray),
     Uuid(FixedSizeBinaryArray),
-    Text(StringArray, BoundColumnDatumCodec),
-    LargeText(LargeStringArray, BoundColumnDatumCodec),
-    Name(StringArray, BoundColumnDatumCodec),
-    LargeName(LargeStringArray, BoundColumnDatumCodec),
-    ValidatedJsonText(StringArray, ValidatedJsonInput),
-    ValidatedLargeJsonText(LargeStringArray, ValidatedJsonInput),
-    PrevalidatedJsonText(StringArray),
-    PrevalidatedLargeJsonText(LargeStringArray),
+    Text(StringColumn, BoundColumnDatumCodec),
+    Name(StringColumn, BoundColumnDatumCodec),
+    ValidatedJsonText(StringColumn, ValidatedJsonInput),
+    PrevalidatedJsonText(StringColumn),
     PgTextInput {
-        array: StringArray,
-        io: Rc<PgTextIo>,
-    },
-    LargePgTextInput {
-        array: LargeStringArray,
+        array: StringColumn,
         io: Rc<PgTextIo>,
     },
     Binary(BinaryArray, pg_sys::Oid),
@@ -367,6 +332,14 @@ impl ArrayReader {
                 $datum
             }};
         }
+        macro_rules! text {
+            ($array:expr, |$value:ident| $datum:expr) => {{
+                let Some($value) = (unsafe { $array.get_unchecked(row) }) else {
+                    return Ok(None);
+                };
+                $datum
+            }};
+        }
 
         let datum = match self {
             Self::NativeList(reader) => return unsafe { reader.read_datum(row) },
@@ -401,34 +374,19 @@ impl ArrayReader {
                 pg_sys::Datum::from(uuid)
             }),
             Self::Text(a, codec) => {
-                present!(a, |v| unsafe { codec.text_datum_from_str_unchecked(v) }?)
-            }
-            Self::LargeText(a, codec) => {
-                present!(a, |v| unsafe { codec.text_datum_from_str_unchecked(v) }?)
+                text!(a, |v| unsafe { codec.text_datum_from_str_unchecked(v) }?)
             }
             Self::Name(a, codec) => {
-                present!(a, |v| unsafe { codec.name_datum_from_str_unchecked(v) }?)
-            }
-            Self::LargeName(a, codec) => {
-                present!(a, |v| unsafe { codec.name_datum_from_str_unchecked(v) }?)
+                text!(a, |v| unsafe { codec.name_datum_from_str_unchecked(v) }?)
             }
             Self::ValidatedJsonText(a, input) => {
-                present!(a, |v| unsafe { input.decode(v) }?)
-            }
-            Self::ValidatedLargeJsonText(a, input) => {
-                present!(a, |v| unsafe { input.decode(v) }?)
+                text!(a, |v| unsafe { input.decode(v) }?)
             }
             Self::PrevalidatedJsonText(a) => {
-                present!(a, |v| unsafe { copy_prevalidated_json_text(v) }?)
-            }
-            Self::PrevalidatedLargeJsonText(a) => {
-                present!(a, |v| unsafe { copy_prevalidated_json_text(v) }?)
+                text!(a, |v| unsafe { copy_prevalidated_json_text(v) }?)
             }
             Self::PgTextInput { array, io } => {
-                present!(array, |v| unsafe { io.input(v) })
-            }
-            Self::LargePgTextInput { array, io } => {
-                present!(array, |v| unsafe { io.input(v) })
+                text!(array, |v| unsafe { io.input(v) })
             }
             Self::Binary(a, oid) => {
                 present!(a, |v| unsafe { bytea_datum_from_slice(v, *oid) }?)

@@ -3,7 +3,7 @@
 use std::ptr;
 use std::sync::Arc;
 
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{DataType, Schema as ArrowSchema};
 use iceberg_lite::spec::Schema as IcebergSchema;
 use pgrx::pg_sys;
 
@@ -105,14 +105,21 @@ impl StorageProjection {
         })
     }
 
-    pub(crate) fn to_arrow_schema(&self) -> IcebergResult<ArrowSchema> {
+    /// The Arrow schema of the batches a query-offload scan returns: the
+    /// projected fields, with top-level strings as `Utf8View`.
+    pub(crate) fn to_engine_schema(&self) -> IcebergResult<ArrowSchema> {
         let fields = self
             .field_ids
             .iter()
             .map(|field_id| {
-                self.schema
+                let field = self
+                    .schema
                     .require_field_by_id(*field_id)?
-                    .to_projection_field()
+                    .to_projection_field()?;
+                Ok(match field.data_type() {
+                    DataType::Utf8 => field.with_data_type(DataType::Utf8View),
+                    _ => field,
+                })
             })
             .collect::<IcebergResult<Vec<_>>>()?;
         Ok(ArrowSchema::new(fields))

@@ -117,7 +117,9 @@ impl<'a> DataFusionLogicalPlanCompiler<'a> {
                 let aggregates = aggregate
                     .aggregates()
                     .iter()
-                    .map(|aggregate| Self::aggregate(aggregate, expressions))
+                    .map(|aggregate| {
+                        Self::aggregate(aggregate, input.schema(), expressions)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 // Parents read only the node's own outputs, so DataFusion
                 // adds no input column that the keys functionally determine

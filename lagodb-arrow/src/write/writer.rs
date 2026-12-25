@@ -118,16 +118,16 @@ impl ColumnWriter {
                 ScalarWriteKind::Float64 => {
                     Self::Float64(PrimitiveColumnWriter::with_capacity(capacity))
                 }
-                ScalarWriteKind::Text { large } => {
-                    Self::Text(StringColumnWriter::with_capacity(*large, capacity))
+                ScalarWriteKind::Text(layout) => {
+                    Self::Text(StringColumnWriter::with_capacity(*layout, capacity))
                 }
-                ScalarWriteKind::Name { large } => {
-                    Self::Name(StringColumnWriter::with_capacity(*large, capacity))
+                ScalarWriteKind::Name(layout) => {
+                    Self::Name(StringColumnWriter::with_capacity(*layout, capacity))
                 }
-                ScalarWriteKind::PgTextOutput { large } => {
+                ScalarWriteKind::PgTextOutput(layout) => {
                     Self::TextIo(TextIoColumnWriter::with_capacity(
                         binding.base_type,
-                        *large,
+                        *layout,
                         capacity,
                     ))
                 }

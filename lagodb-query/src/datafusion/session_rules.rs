@@ -16,8 +16,8 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use super::join_planning::JoinSessionRules;
 use super::memory::QueryExecutionLimits;
 use super::physical_plan::{
-    EagerAggregateRule, GroupingCascadeRule, RunningWindowRule, SerialCteRule,
-    WindowTopNRule,
+    EagerAggregateRule, GroupingCascadeRule, PlainStringSortRule, RunningWindowRule,
+    SerialCteRule, WindowTopNRule,
 };
 use super::table_scan::PublishedBuildKeys;
 use crate::plan::QueryFragment;
@@ -129,6 +129,10 @@ impl<'a> QuerySessionRules<'a> {
         }
         if state.config().target_partitions() == 1 {
             Self::combine_serial_aggregates(&mut physical_rules);
+        }
+        // After the rules that plan or inspect DataFusion's sort node.
+        if self.limits.spill_enabled() {
+            physical_rules.push(Arc::new(PlainStringSortRule));
         }
         // After the rules that plan DataFusion's window node.
         if let Some(running) = RunningWindowRule::for_windows(&windows) {

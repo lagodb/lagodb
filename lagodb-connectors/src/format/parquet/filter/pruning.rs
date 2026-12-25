@@ -239,7 +239,10 @@ impl PruningNode {
             },
             FileNode::StartsWith {
                 column: name,
-                prefix: FileValue::Utf8(prefix) | FileValue::LargeUtf8(prefix),
+                prefix:
+                    FileValue::Utf8(prefix)
+                    | FileValue::LargeUtf8(prefix)
+                    | FileValue::Utf8View(prefix),
             } => match column(&name)? {
                 Some(column) => Self::StartsWith {
                     column,
@@ -575,7 +578,7 @@ impl FileValue {
                 Statistics::Int64(typed),
             ) => RangeOrdering::of(typed, value, |bound| bound),
             (
-                Self::Utf8(value) | Self::LargeUtf8(value),
+                Self::Utf8(value) | Self::LargeUtf8(value) | Self::Utf8View(value),
                 Statistics::ByteArray(typed),
             ) => RangeOrdering::of(typed, value.as_bytes(), |bound| bound.data()),
             (

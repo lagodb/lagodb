@@ -37,10 +37,11 @@ use super::reader::{ParquetObjectReader, ParquetPushReader};
 /// COPY, ANALYZE, and FDW scans use [`Default`] (`row_filter_enabled = true`,
 /// no compact Decimal widening, no external row filters). Query offload uses
 /// [`Self::offload`] (`row_filter_enabled = false`, `compact_decimal_enabled =
-/// true`, plus engine-owned dynamic row filters).
+/// true`, strings decoded as views, plus engine-owned dynamic row filters).
 pub(crate) struct ParquetScanFilterOptions {
     row_filter_enabled: bool,
     compact_decimal_enabled: bool,
+    string_views_enabled: bool,
     output_schema: Option<SchemaRef>,
     external_row_filters: Box<[Arc<BackendLocalRowFilter>]>,
 }
@@ -50,6 +51,7 @@ impl Default for ParquetScanFilterOptions {
         Self {
             row_filter_enabled: true,
             compact_decimal_enabled: false,
+            string_views_enabled: false,
             output_schema: None,
             external_row_filters: Box::new([]),
         }
@@ -64,6 +66,7 @@ impl ParquetScanFilterOptions {
         Self {
             row_filter_enabled: false,
             compact_decimal_enabled: true,
+            string_views_enabled: true,
             output_schema: Some(output_schema),
             external_row_filters: external_row_filters
                 .into_iter()
@@ -75,6 +78,11 @@ impl ParquetScanFilterOptions {
     #[inline]
     pub(crate) const fn row_filter_enabled(&self) -> bool {
         self.row_filter_enabled
+    }
+
+    /// Whether top-level strings are decoded as `Utf8View`.
+    pub(crate) const fn string_views_enabled(&self) -> bool {
+        self.string_views_enabled
     }
 
     #[inline]

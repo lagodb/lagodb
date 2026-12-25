@@ -4,7 +4,9 @@
 use std::ffi::c_char;
 use std::rc::Rc;
 
-use arrow_array::Array;
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, LargeStringArray, StringArray, StringViewArray};
+use arrow_schema::DataType;
 use lagodb_core::datum::{DatumConversionError, PgTextIo, PgType};
 use pgrx::{IntoDatum, pg_sys};
 
@@ -15,6 +17,51 @@ pub(super) unsafe fn is_null_unchecked(array: &impl Array, row_idx: usize) -> bo
     array
         .nulls()
         .is_some_and(|nulls| !unsafe { nulls.inner().value_unchecked(row_idx) })
+}
+
+/// A string column in any of Arrow's string layouts.
+pub(super) enum StringColumn {
+    Utf8(StringArray),
+    LargeUtf8(LargeStringArray),
+    Utf8View(StringViewArray),
+}
+
+impl StringColumn {
+    /// Whether the read bindings of string values accept `data_type`.
+    pub(super) const fn supports(data_type: &DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    }
+
+    /// `array` must have one of the types [`Self::supports`] accepts.
+    pub(super) fn bind(array: &dyn Array) -> Self {
+        match array.data_type() {
+            DataType::LargeUtf8 => Self::LargeUtf8(array.as_string::<i64>().clone()),
+            DataType::Utf8View => Self::Utf8View(array.as_string_view().clone()),
+            _ => Self::Utf8(array.as_string::<i32>().clone()),
+        }
+    }
+
+    /// The value of `row`, or `None` when it is NULL.
+    ///
+    /// # Safety
+    /// `row` must be within the array.
+    #[inline]
+    pub(super) unsafe fn get_unchecked(&self, row: usize) -> Option<&str> {
+        macro_rules! value {
+            ($array:expr) => {
+                (!unsafe { is_null_unchecked($array, row) })
+                    .then(|| unsafe { $array.value_unchecked(row) })
+            };
+        }
+        match self {
+            Self::Utf8(array) => value!(array),
+            Self::LargeUtf8(array) => value!(array),
+            Self::Utf8View(array) => value!(array),
+        }
+    }
 }
 
 /// Bound JSON/JSONB text validator that reuses a column-scoped `PgTextIo`

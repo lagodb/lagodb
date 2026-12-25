@@ -12,7 +12,7 @@ use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array,
     Int64Array, LargeBinaryArray, LargeStringArray, Scalar, StringArray,
-    TimestampMicrosecondArray, TimestampNanosecondArray,
+    StringViewArray, TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, Schema, TimeUnit};
 
@@ -40,6 +40,7 @@ pub(super) enum FileValue {
     },
     Utf8(Box<str>),
     LargeUtf8(Box<str>),
+    Utf8View(Box<str>),
     Binary(Box<[u8]>),
     LargeBinary(Box<[u8]>),
     FixedSizeBinary(Box<[u8]>),
@@ -146,6 +147,9 @@ impl BoundNode {
                     }
                     (BoundValue::String(prefix), DataType::LargeUtf8) => {
                         FileValue::LargeUtf8(prefix.clone())
+                    }
+                    (BoundValue::String(prefix), DataType::Utf8View) => {
+                        FileValue::Utf8View(prefix.clone())
                     }
                     _ => return Err(FileSchema::incompatible(column)),
                 };
@@ -259,6 +263,9 @@ impl BoundValue {
             (Self::String(value), DataType::Utf8) => FileValue::Utf8(value.clone()),
             (Self::String(value), DataType::LargeUtf8) => {
                 FileValue::LargeUtf8(value.clone())
+            }
+            (Self::String(value), DataType::Utf8View) => {
+                FileValue::Utf8View(value.clone())
             }
             (Self::Binary(value), DataType::Binary) => {
                 FileValue::Binary(value.clone())
@@ -432,6 +439,9 @@ impl FileValue {
             Self::Utf8(value) => Arc::new(StringArray::from(vec![value.as_ref()])),
             Self::LargeUtf8(value) => {
                 Arc::new(LargeStringArray::from(vec![value.as_ref()]))
+            }
+            Self::Utf8View(value) => {
+                Arc::new(StringViewArray::from(vec![value.as_ref()]))
             }
             Self::Binary(value) => Arc::new(BinaryArray::from(vec![value.as_ref()])),
             Self::LargeBinary(value) => {

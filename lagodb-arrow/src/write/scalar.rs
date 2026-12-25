@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_array::builder::{
     ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal128Builder,
     FixedSizeBinaryBuilder, LargeBinaryBuilder, LargeStringBuilder, PrimitiveBuilder,
-    StringBuilder,
+    StringBuilder, StringViewBuilder,
 };
 use arrow_array::types::{
     ArrowTimestampType, TimestampMicrosecondType, TimestampNanosecondType,
@@ -94,20 +94,44 @@ impl<T: ArrowPrimitiveType> PrimitiveColumnWriter<T> {
     }
 }
 
-/// UTF-8 Arrow builder supporting both `Utf8` (`i32` offsets) and `LargeUtf8`
-/// (`i64` offsets) so write bindings preserve the target schema's physical
-/// string type.
+/// Arrow's string layouts, as the target schema fixes one for its column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StringLayout {
+    Utf8,
+    LargeUtf8,
+    Utf8View,
+}
+
+impl StringLayout {
+    pub(super) const fn of(data_type: &DataType) -> Option<Self> {
+        match data_type {
+            DataType::Utf8 => Some(Self::Utf8),
+            DataType::LargeUtf8 => Some(Self::LargeUtf8),
+            DataType::Utf8View => Some(Self::Utf8View),
+            _ => None,
+        }
+    }
+}
+
+/// UTF-8 Arrow builder of the target schema's [`StringLayout`].
 pub(super) enum StringColumnWriter {
     Utf8(StringBuilder),
     LargeUtf8(LargeStringBuilder),
+    Utf8View(StringViewBuilder),
 }
 
 impl StringColumnWriter {
-    pub(super) fn with_capacity(large: bool, capacity: usize) -> Self {
-        if large {
-            Self::LargeUtf8(LargeStringBuilder::with_capacity(capacity, 1024))
-        } else {
-            Self::Utf8(StringBuilder::with_capacity(capacity, 1024))
+    pub(super) fn with_capacity(layout: StringLayout, capacity: usize) -> Self {
+        match layout {
+            StringLayout::Utf8 => {
+                Self::Utf8(StringBuilder::with_capacity(capacity, 1024))
+            }
+            StringLayout::LargeUtf8 => {
+                Self::LargeUtf8(LargeStringBuilder::with_capacity(capacity, 1024))
+            }
+            StringLayout::Utf8View => {
+                Self::Utf8View(StringViewBuilder::with_capacity(capacity))
+            }
         }
     }
 
@@ -116,6 +140,7 @@ impl StringColumnWriter {
         match self {
             Self::Utf8(builder) => builder.append_value(value),
             Self::LargeUtf8(builder) => builder.append_value(value),
+            Self::Utf8View(builder) => builder.append_value(value),
         }
         value.len()
     }
@@ -145,6 +170,7 @@ impl StringColumnWriter {
         match self {
             Self::Utf8(builder) => builder.append_null(),
             Self::LargeUtf8(builder) => builder.append_null(),
+            Self::Utf8View(builder) => builder.append_null(),
         }
     }
 
@@ -152,6 +178,7 @@ impl StringColumnWriter {
         match self {
             Self::Utf8(builder) => Arc::new(builder.finish()),
             Self::LargeUtf8(builder) => Arc::new(builder.finish()),
+            Self::Utf8View(builder) => Arc::new(builder.finish()),
         }
     }
 
@@ -163,6 +190,9 @@ impl StringColumnWriter {
             Self::LargeUtf8(builder) => {
                 builder.finish();
             }
+            Self::Utf8View(builder) => {
+                builder.finish();
+            }
         }
     }
 
@@ -170,6 +200,7 @@ impl StringColumnWriter {
         match self {
             Self::Utf8(builder) => builder.len(),
             Self::LargeUtf8(builder) => builder.len(),
+            Self::Utf8View(builder) => builder.len(),
         }
     }
 }
@@ -180,10 +211,14 @@ pub(super) struct TextIoColumnWriter {
 }
 
 impl TextIoColumnWriter {
-    pub(super) fn with_capacity(ty: PgType, large: bool, capacity: usize) -> Self {
+    pub(super) fn with_capacity(
+        ty: PgType,
+        layout: StringLayout,
+        capacity: usize,
+    ) -> Self {
         Self {
             io: PgTextIo::bind(ty),
-            builder: StringColumnWriter::with_capacity(large, capacity),
+            builder: StringColumnWriter::with_capacity(layout, capacity),
         }
     }
 

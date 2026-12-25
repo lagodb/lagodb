@@ -279,6 +279,7 @@ impl WorkerSource {
             .with_batch_size(batch_size)
             .with_static_filter_execution_mode(StaticFilterExecutionMode::PostDecode)
             .with_compact_decimal_enabled(true)
+            .with_string_views_enabled(true)
             .with_external_row_filters(external_row_filters)
             .build();
         // One task at a time, as the serial stream reads under an evolving

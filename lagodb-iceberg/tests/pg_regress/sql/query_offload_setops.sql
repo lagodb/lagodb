@@ -110,6 +110,40 @@ FROM (
 GROUP BY channel, item_id
 ORDER BY channel, item_id;
 
+-- The engine stores the strings of an ARRAY_AGG and of an array column in
+-- different layouts; UNION ALL returns both as one text[] column.
+CREATE TABLE delivery (
+    item_id integer,
+    places text[] COLLATE "C"
+) USING iceberg;
+INSERT INTO delivery VALUES
+    (10, ARRAY['harbour', NULL, 'central railway depot']),
+    (11, NULL);
+
+EXPLAIN (COSTS OFF)
+SELECT u.item_id, u.places
+FROM (
+    SELECT item_id, array_agg(warehouse ORDER BY stock_date) AS places
+    FROM inventory
+    GROUP BY item_id
+    UNION ALL
+    SELECT item_id, places
+    FROM delivery
+) AS u
+ORDER BY u.item_id;
+
+SELECT u.item_id, u.places
+FROM (
+    SELECT item_id, array_agg(warehouse ORDER BY stock_date) AS places
+    FROM inventory
+    GROUP BY item_id
+    UNION ALL
+    SELECT item_id, places
+    FROM delivery
+) AS u
+ORDER BY u.item_id;
+DROP TABLE delivery;
+
 -- A UNION ALL member that joins stays a subquery planned on its own; the
 -- combined rows join an outer relation.
 EXPLAIN (COSTS OFF)

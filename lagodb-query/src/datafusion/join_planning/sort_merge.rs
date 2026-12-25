@@ -11,18 +11,25 @@ use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 
+use crate::datafusion::physical_plan::PlainStringSortExec;
+
 /// Sort `input` for a sort-merge join. Key order is free because the join only
-/// tests equality, so both sides use the default options.
+/// tests equality, so both sides use the default options. This sort is created at
+/// run time, after `PlainStringSortRule` ran.
 fn sorted<'a>(
     keys: impl Iterator<Item = &'a Arc<dyn PhysicalExpr>>,
     input: Arc<dyn ExecutionPlan>,
-) -> Arc<dyn ExecutionPlan> {
+) -> Result<Arc<dyn ExecutionPlan>> {
     let ordering =
         LexOrdering::new(keys.map(|key| {
             PhysicalSortExpr::new(Arc::clone(key), SortOptions::default())
         }))
         .expect("a hash join has at least one key");
-    Arc::new(SortExec::new(ordering, input))
+    let sort = SortExec::new(ordering, input);
+    Ok(match PlainStringSortExec::try_new(&sort)? {
+        Some(plain) => Arc::new(plain),
+        None => Arc::new(sort),
+    })
 }
 
 /// The join `hash_join` describes, over single-partition `left` and `right`
@@ -35,8 +42,8 @@ pub(super) fn sort_merge_join(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let on = hash_join.on();
     let merge: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
-        sorted(on.iter().map(|(key, _)| key), left),
-        sorted(on.iter().map(|(_, key)| key), right),
+        sorted(on.iter().map(|(key, _)| key), left)?,
+        sorted(on.iter().map(|(_, key)| key), right)?,
         on.to_vec(),
         hash_join.filter().cloned(),
         *hash_join.join_type(),

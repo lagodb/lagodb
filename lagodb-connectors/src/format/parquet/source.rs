@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Fields, Schema};
 use lagodb_arrow::BoundBatch;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::PageIndexPolicy;
@@ -182,8 +182,38 @@ impl<S: ParquetSplits, B: ParquetBatchBinding> ParquetBatchSource<S, B> {
             arrow_options =
                 arrow_options.with_offset_index_policy(PageIndexPolicy::Optional);
         }
-        let metadata = object.load_metadata(arrow_options)?;
+        let mut metadata = object.load_metadata(arrow_options)?;
+        if self.filter_options.string_views_enabled() {
+            metadata = Self::with_string_views(metadata)?;
+        }
         Ok((object, metadata, range))
+    }
+
+    /// Decode the top-level string columns of a file as `Utf8View`.
+    fn with_string_views(
+        metadata: ArrowReaderMetadata,
+    ) -> Result<ArrowReaderMetadata, ConnectorError> {
+        let schema = metadata.schema();
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| match field.data_type() {
+                DataType::Utf8 | DataType::LargeUtf8 => {
+                    let field = field.as_ref().clone();
+                    Arc::new(field.with_data_type(DataType::Utf8View))
+                }
+                _ => Arc::clone(field),
+            })
+            .collect::<Fields>();
+        if fields == *schema.fields() {
+            return Ok(metadata);
+        }
+        let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+        let options = ArrowReaderOptions::new().with_schema(Arc::new(schema));
+        Ok(ArrowReaderMetadata::try_new(
+            Arc::clone(metadata.metadata()),
+            options,
+        )?)
     }
 
     fn open_next_reader(&mut self) -> Result<bool, S::Error> {

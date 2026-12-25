@@ -7,9 +7,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int16Type, Int32Type, Int64Type};
 use arrow_array::{
     Array, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, LargeStringArray, ListArray, StringArray,
+    Int64Array, ListArray,
 };
-use arrow_schema::DataType;
 use lagodb_core::datum::{
     ArrayDatumBuffer, ArrayDatumLayout, BoundColumnDatumCodec, ColumnDatumTarget,
 };
@@ -17,7 +16,7 @@ use pgrx::pg_sys;
 
 use super::binding::NativeListElementKind;
 use super::scalar::{
-    ValidatedJsonInput, copy_prevalidated_json_text, is_null_unchecked,
+    StringColumn, ValidatedJsonInput, copy_prevalidated_json_text, is_null_unchecked,
 };
 use crate::ArrowConversionResult;
 
@@ -84,7 +83,6 @@ impl NativeListRead {
     pub(super) unsafe fn bind(&self, array: &dyn Array) -> NativeListReader {
         let array = array.as_list::<i32>();
         let values = array.values().as_ref();
-        let is_large_str = matches!(values.data_type(), DataType::LargeUtf8);
         let values = match &self.kind {
             NativeListReadKind::Bool => {
                 BoundListValues::Bool(values.as_boolean().clone())
@@ -107,37 +105,20 @@ impl NativeListRead {
             NativeListReadKind::Float64 => {
                 BoundListValues::Float64(values.as_primitive::<Float64Type>().clone())
             }
-            NativeListReadKind::Text(codec) if is_large_str => {
-                BoundListValues::LargeText(values.as_string::<i64>().clone(), *codec)
-            }
             NativeListReadKind::Text(codec) => {
-                BoundListValues::Text(values.as_string::<i32>().clone(), *codec)
-            }
-            NativeListReadKind::Name(codec) if is_large_str => {
-                BoundListValues::LargeName(values.as_string::<i64>().clone(), *codec)
+                BoundListValues::Text(StringColumn::bind(values), *codec)
             }
             NativeListReadKind::Name(codec) => {
-                BoundListValues::Name(values.as_string::<i32>().clone(), *codec)
-            }
-            NativeListReadKind::ValidatedJson(input) if is_large_str => {
-                BoundListValues::ValidatedLargeJson(
-                    values.as_string::<i64>().clone(),
-                    input.clone(),
-                )
+                BoundListValues::Name(StringColumn::bind(values), *codec)
             }
             NativeListReadKind::ValidatedJson(input) => {
                 BoundListValues::ValidatedJson(
-                    values.as_string::<i32>().clone(),
+                    StringColumn::bind(values),
                     input.clone(),
                 )
             }
-            NativeListReadKind::PrevalidatedJson if is_large_str => {
-                BoundListValues::PrevalidatedLargeJson(
-                    values.as_string::<i64>().clone(),
-                )
-            }
             NativeListReadKind::PrevalidatedJson => {
-                BoundListValues::PrevalidatedJson(values.as_string::<i32>().clone())
+                BoundListValues::PrevalidatedJson(StringColumn::bind(values))
             }
         };
         NativeListReader {
@@ -156,14 +137,10 @@ enum BoundListValues {
     Int64(Int64Array),
     Float32(Float32Array),
     Float64(Float64Array),
-    Text(StringArray, BoundColumnDatumCodec),
-    LargeText(LargeStringArray, BoundColumnDatumCodec),
-    Name(StringArray, BoundColumnDatumCodec),
-    LargeName(LargeStringArray, BoundColumnDatumCodec),
-    ValidatedJson(StringArray, ValidatedJsonInput),
-    ValidatedLargeJson(LargeStringArray, ValidatedJsonInput),
-    PrevalidatedJson(StringArray),
-    PrevalidatedLargeJson(LargeStringArray),
+    Text(StringColumn, BoundColumnDatumCodec),
+    Name(StringColumn, BoundColumnDatumCodec),
+    ValidatedJson(StringColumn, ValidatedJsonInput),
+    PrevalidatedJson(StringColumn),
 }
 
 pub(super) struct NativeListReader {
@@ -226,6 +203,16 @@ impl BoundListValues {
                 }
             }};
         }
+        // The layout is matched once per list, not per element.
+        macro_rules! push_text {
+            ($column:expr, |$v:ident| $datum:expr) => {
+                match $column {
+                    StringColumn::Utf8(a) => push_fallible!(a, |$v| $datum),
+                    StringColumn::LargeUtf8(a) => push_fallible!(a, |$v| $datum),
+                    StringColumn::Utf8View(a) => push_fallible!(a, |$v| $datum),
+                }
+            };
+        }
 
         match self {
             Self::Bool(a) => push_infallible!(a, |v| pg_sys::Datum::from(v)),
@@ -241,29 +228,17 @@ impl BoundListValues {
             Self::Float64(a) => {
                 push_infallible!(a, |v| pg_sys::Datum::from(v.to_bits()))
             }
-            Self::Text(a, codec) => push_fallible!(a, |v| unsafe {
-                codec.text_datum_from_str_unchecked(v)
-            }),
-            Self::LargeText(a, codec) => push_fallible!(a, |v| unsafe {
-                codec.text_datum_from_str_unchecked(v)
-            }),
-            Self::Name(a, codec) => push_fallible!(a, |v| unsafe {
-                codec.name_datum_from_str_unchecked(v)
-            }),
-            Self::LargeName(a, codec) => push_fallible!(a, |v| unsafe {
-                codec.name_datum_from_str_unchecked(v)
-            }),
-            Self::ValidatedJson(a, input) => {
-                push_fallible!(a, |v| unsafe { input.decode(v) })
+            Self::Text(a, codec) => {
+                push_text!(a, |v| unsafe { codec.text_datum_from_str_unchecked(v) })
             }
-            Self::ValidatedLargeJson(a, input) => {
-                push_fallible!(a, |v| unsafe { input.decode(v) })
+            Self::Name(a, codec) => {
+                push_text!(a, |v| unsafe { codec.name_datum_from_str_unchecked(v) })
+            }
+            Self::ValidatedJson(a, input) => {
+                push_text!(a, |v| unsafe { input.decode(v) })
             }
             Self::PrevalidatedJson(a) => {
-                push_fallible!(a, |v| unsafe { copy_prevalidated_json_text(v) })
-            }
-            Self::PrevalidatedLargeJson(a) => {
-                push_fallible!(a, |v| unsafe { copy_prevalidated_json_text(v) })
+                push_text!(a, |v| unsafe { copy_prevalidated_json_text(v) })
             }
         }
         Ok(())

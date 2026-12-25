@@ -171,12 +171,12 @@ impl QueryOutputDecoder {
             (pg_sys::INT2OID, DataType::Int32) => ReadRepresentation::Int32AsInt2,
             (
                 pg_sys::JSONOID | pg_sys::JSONBOID,
-                DataType::Utf8 | DataType::LargeUtf8,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             ) => ReadRepresentation::PrevalidatedJsonText,
             (_, DataType::Timestamp(TimeUnit::Nanosecond, _)) => {
                 ReadRepresentation::TimestampNanosFloor
             }
-            (_, DataType::Utf8 | DataType::LargeUtf8)
+            (_, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
                 if !Self::is_native_scalar(base) =>
             {
                 ReadRepresentation::PgTextInput

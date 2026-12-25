@@ -104,11 +104,11 @@ impl TaskMemoryPool {
 
     /// Publishes the limit the decoded plan earns.
     fn publish(&self, plan: &Arc<dyn ExecutionPlan>) -> DataFusionResult<()> {
-        let bytes = self.deferred.limits.pool_bytes(plan)?;
+        let budget = self.deferred.limits.plan_budget(plan)?;
         let _ = self
             .deferred
             .pool
-            .set(self.deferred.limits.memory_pool(bytes));
+            .set(self.deferred.limits.memory_pool(budget));
         Ok(())
     }
 

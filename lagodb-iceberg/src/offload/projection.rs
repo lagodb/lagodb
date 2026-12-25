@@ -42,7 +42,7 @@ impl PlanProjection {
             &layout,
             attnos.iter().copied(),
         )?;
-        Ok(Arc::new(projection.to_arrow_schema()?))
+        Ok(Arc::new(projection.to_engine_schema()?))
     }
 
     const fn plan_kind(&self) -> i32 {

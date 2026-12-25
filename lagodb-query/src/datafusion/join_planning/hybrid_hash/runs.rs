@@ -83,7 +83,7 @@ impl BucketedInput {
     /// alignment, so each range starts with that allowance.
     pub(super) fn groups(&self, limit_bytes: usize) -> Result<Vec<BucketGroup>> {
         // A group is read back as batches that share no buffer, so their
-        // concatenated copy is as large as they are.
+        // concatenated copy is at most as large as they are.
         let fits = |rows, bytes| {
             StagedBuild::table_bytes(bytes, bytes, rows)
                 .map(|table_bytes| table_bytes <= limit_bytes)

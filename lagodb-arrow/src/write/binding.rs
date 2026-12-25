@@ -1,8 +1,8 @@
 //! PostgreSQL → Arrow column/field bindings (`WriteBinding`) and explicit
 //! storage representations (`WriteRepresentation`).
 //!
-//! `WriteBinding` retains the full target `FieldRef` (including `Utf8` vs
-//! `LargeUtf8`, `Binary` vs `LargeBinary`, and exact `Timestamp` timezone
+//! `WriteBinding` retains the full target `FieldRef` (including the string
+//! layout, `Binary` vs `LargeBinary`, and exact `Timestamp` timezone
 //! strings) and binds explicit storage representations supplied by providers.
 
 use std::sync::Arc;
@@ -14,6 +14,8 @@ use pgrx::pg_sys;
 use crate::error::{ArrowConversionError, ArrowConversionResult};
 use crate::interval::is_interval_struct_i64;
 use crate::jsonb::JsonbWriteBinding;
+
+use super::scalar::StringLayout;
 
 /// Explicit write-side storage representation selected by the owning provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,11 +31,11 @@ pub enum WriteRepresentation {
     /// Encodes PostgreSQL `interval` into a 3-field `(months, days, microseconds)`
     /// non-null `Int64` Arrow `Struct`.
     IntervalStructI64,
-    /// Formats a PostgreSQL datum via its type output function into `Utf8` or
-    /// `LargeUtf8`.
+    /// Formats a PostgreSQL datum via its type output function into any Arrow
+    /// string layout.
     PgTextOutput,
-    /// Writes PostgreSQL `json` or `jsonb` as JSON text into `Utf8` or
-    /// `LargeUtf8`.
+    /// Writes PostgreSQL `json` or `jsonb` as JSON text into any Arrow
+    /// string layout.
     JsonText,
     /// Scales PostgreSQL microsecond `timestamp` / `timestamptz` by 1000 into
     /// an external `Timestamp(Nanosecond, tz)` target field.
@@ -77,9 +79,9 @@ pub(super) enum ScalarWriteKind {
     OidAsInt64,
     Float32,
     Float64,
-    Text { large: bool },
-    Name { large: bool },
-    PgTextOutput { large: bool },
+    Text(StringLayout),
+    Name(StringLayout),
+    PgTextOutput(StringLayout),
     Binary { large: bool },
     FixedBinary { len: usize },
     Uuid,
@@ -194,23 +196,23 @@ impl WriteBinding {
                 })
             }
             WriteRepresentation::PgTextOutput => {
-                let large = Self::string_width(field.data_type())
+                let layout = StringLayout::of(field.data_type())
                     .ok_or_else(|| Self::incompatible(&field, pg_type))?;
                 Ok(Self {
                     pg_type,
                     base_type: base,
                     field,
-                    node: WriteNodeKind::Scalar(ScalarWriteKind::PgTextOutput {
-                        large,
-                    }),
+                    node: WriteNodeKind::Scalar(ScalarWriteKind::PgTextOutput(
+                        layout,
+                    )),
                 })
             }
             WriteRepresentation::JsonText => {
-                let large = Self::string_width(field.data_type())
+                let layout = StringLayout::of(field.data_type())
                     .ok_or_else(|| Self::incompatible(&field, pg_type))?;
                 let scalar = match base.oid {
-                    pg_sys::JSONOID => ScalarWriteKind::Text { large },
-                    pg_sys::JSONBOID => ScalarWriteKind::PgTextOutput { large },
+                    pg_sys::JSONOID => ScalarWriteKind::Text(layout),
+                    pg_sys::JSONBOID => ScalarWriteKind::PgTextOutput(layout),
                     _ => return Err(Self::incompatible(&field, pg_type)),
                 };
                 Ok(Self {
@@ -386,11 +388,18 @@ impl WriteBinding {
             ScalarWriteKind::Int64 => NativeListElementKind::Int64,
             ScalarWriteKind::Float32 => NativeListElementKind::Float32,
             ScalarWriteKind::Float64 => NativeListElementKind::Float64,
-            ScalarWriteKind::Text { large } => {
-                NativeListElementKind::VarlenaString { large: *large }
+            // List writers build offset layouts only.
+            ScalarWriteKind::Text(StringLayout::Utf8) => {
+                NativeListElementKind::VarlenaString { large: false }
             }
-            ScalarWriteKind::Name { large } => {
-                NativeListElementKind::NameString { large: *large }
+            ScalarWriteKind::Text(StringLayout::LargeUtf8) => {
+                NativeListElementKind::VarlenaString { large: true }
+            }
+            ScalarWriteKind::Name(StringLayout::Utf8) => {
+                NativeListElementKind::NameString { large: false }
+            }
+            ScalarWriteKind::Name(StringLayout::LargeUtf8) => {
+                NativeListElementKind::NameString { large: true }
             }
             _ => return None,
         })
@@ -420,13 +429,14 @@ impl WriteBinding {
                 Ok(ScalarWriteKind::Float64)
             }
             DataType::Float64 => Err(Self::incompatible(field, declared)),
-            DataType::Utf8 | DataType::LargeUtf8 => {
-                let large = matches!(dt, DataType::LargeUtf8);
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                let layout = StringLayout::of(dt)
+                    .ok_or_else(|| Self::incompatible(field, declared))?;
                 match oid {
                     pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::BPCHAROID => {
-                        Ok(ScalarWriteKind::Text { large })
+                        Ok(ScalarWriteKind::Text(layout))
                     }
-                    pg_sys::NAMEOID => Ok(ScalarWriteKind::Name { large }),
+                    pg_sys::NAMEOID => Ok(ScalarWriteKind::Name(layout)),
                     _ => Err(Self::incompatible(field, declared)),
                 }
             }
@@ -517,14 +527,6 @@ impl WriteBinding {
             other => Err(ArrowConversionError::unsupported_column(format!(
                 "{other:?}"
             ))),
-        }
-    }
-
-    fn string_width(dt: &DataType) -> Option<bool> {
-        match dt {
-            DataType::Utf8 => Some(false),
-            DataType::LargeUtf8 => Some(true),
-            _ => None,
         }
     }
 

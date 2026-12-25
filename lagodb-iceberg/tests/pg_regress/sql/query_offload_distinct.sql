@@ -87,7 +87,8 @@ SELECT count(DISTINCT value_bool) AS bool_values,
        array_agg(DISTINCT value_i4 ORDER BY value_i4) AS ordered_i4,
        array_agg(DISTINCT value_i4 ORDER BY value_i4)
            FILTER (WHERE id <= 4) AS filtered_ordered_i4,
-       string_agg(DISTINCT value_text_c, ',' ORDER BY value_text_c) AS ordered_text
+       string_agg(DISTINCT value_text_c, ',' ORDER BY value_text_c) AS ordered_text,
+       array_agg(DISTINCT value_text_c ORDER BY value_text_c) AS ordered_texts
 FROM distinct_basic;
 
 SELECT count(DISTINCT value_bool) AS bool_values,
@@ -111,7 +112,8 @@ SELECT count(DISTINCT value_bool) AS bool_values,
        array_agg(DISTINCT value_i4 ORDER BY value_i4) AS ordered_i4,
        array_agg(DISTINCT value_i4 ORDER BY value_i4)
            FILTER (WHERE id <= 4) AS filtered_ordered_i4,
-       string_agg(DISTINCT value_text_c, ',' ORDER BY value_text_c) AS ordered_text
+       string_agg(DISTINCT value_text_c, ',' ORDER BY value_text_c) AS ordered_text,
+       array_agg(DISTINCT value_text_c ORDER BY value_text_c) AS ordered_texts
 FROM distinct_basic;
 
 -- ============================================================================

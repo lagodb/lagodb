@@ -14,6 +14,8 @@ use crate::error::{ArrowConversionError, ArrowConversionResult};
 use crate::interval::is_interval_struct_i64;
 use crate::jsonb::JsonbReadBinding;
 
+use super::scalar::StringColumn;
+
 /// Explicit read-side representation selected by the owning provider or
 /// execution boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,14 +32,14 @@ pub enum ReadRepresentation {
     /// 3-field `(months, days, microseconds)` non-null `Int64` `Struct`
     /// restored to PostgreSQL `interval`.
     IntervalStructI64,
-    /// Producer-guaranteed NUL-free PostgreSQL type-output string (`Utf8` or
-    /// `LargeUtf8`) parsed through cached `PgTextIo::input`.
+    /// Producer-guaranteed NUL-free PostgreSQL type-output string (any
+    /// Arrow string layout) parsed through cached `PgTextIo::input`.
     PgTextInput,
-    /// External UTF-8 JSON text (`Utf8` or `LargeUtf8`) targeting `json` or
+    /// External UTF-8 JSON text (any Arrow string layout) targeting `json` or
     /// `jsonb`: rejects interior NUL bytes and parses via PostgreSQL's JSON
     /// input function while reusing a bound buffer.
     ValidatedJsonText,
-    /// Producer-guaranteed valid, NUL-free JSON text (`Utf8` or `LargeUtf8`)
+    /// Producer-guaranteed valid, NUL-free JSON text (any Arrow string layout)
     /// targeting `json` or `jsonb`.
     PrevalidatedJsonText,
     /// External `Timestamp(Nanosecond, tz)` floored to PostgreSQL microsecond
@@ -215,8 +217,7 @@ impl ReadBinding {
                 })
             }
             ReadRepresentation::PgTextInput => {
-                if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
-                {
+                if !StringColumn::supports(field.data_type()) {
                     return Err(Self::incompatible(&field, pg_type));
                 }
                 Ok(Self {
@@ -227,7 +228,7 @@ impl ReadBinding {
                 })
             }
             ReadRepresentation::ValidatedJsonText => {
-                if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                if !StringColumn::supports(field.data_type())
                     || !matches!(base.oid, pg_sys::JSONOID | pg_sys::JSONBOID)
                 {
                     return Err(Self::incompatible(&field, pg_type));
@@ -240,7 +241,7 @@ impl ReadBinding {
                 })
             }
             ReadRepresentation::PrevalidatedJsonText => {
-                if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                if !StringColumn::supports(field.data_type())
                     || !matches!(base.oid, pg_sys::JSONOID | pg_sys::JSONBOID)
                 {
                     return Err(Self::incompatible(&field, pg_type));
@@ -540,7 +541,7 @@ impl ReadBinding {
                 Ok(ScalarReadKind::Float64)
             }
             DataType::Float64 => Err(Self::incompatible(field, declared)),
-            DataType::Utf8 | DataType::LargeUtf8 => match oid {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => match oid {
                 pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::BPCHAROID => {
                     Ok(ScalarReadKind::Text)
                 }

@@ -63,7 +63,7 @@ impl DataFusionExpressionCompiler<'_> {
         semantics: PgBpcharSemantics,
     ) -> Result<ScalarValue, DataFusionPlanError> {
         if value.is_null() {
-            return Ok(ScalarValue::Utf8(None));
+            return Ok(ScalarValue::Utf8View(None));
         }
         let invalid = || DataFusionPlanError::InvalidRuntimeValue {
             oid: value.metadata().value_type.type_oid,
@@ -74,7 +74,7 @@ impl DataFusionExpressionCompiler<'_> {
             // Admission requires a UTF-8 server encoding for Arrow strings.
             PgBpcharValue::Canonical(canonical) => {
                 unsafe { String::from_datum(canonical.as_datum(), false) }
-                    .map(|text| ScalarValue::Utf8(Some(text)))
+                    .map(|text| ScalarValue::Utf8View(Some(text)))
                     .ok_or_else(invalid)
             }
             // Planning folded every constant wider than the column.

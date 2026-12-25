@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::utils::memory::{
     RecordBatchMemoryCounter, estimate_memory_size,
 };
@@ -30,8 +30,8 @@ pub(super) struct StagedBuild {
     /// Bytes the batches hold, a buffer they share counted once.
     batch_bytes: usize,
     /// Bytes of the single batch they are concatenated into. It copies every
-    /// batch, so batches sharing buffers, as the references to one materialized
-    /// CTE do, take more than `batch_bytes`.
+    /// batch, string buffers apart, so batches sharing buffers, as the references
+    /// to one materialized CTE do, may take more than `batch_bytes`.
     copy_bytes: usize,
     counter: RecordBatchMemoryCounter,
     reservation: MemoryReservation,
@@ -103,7 +103,7 @@ impl StagedBuild {
         let total_bytes = self.batch_bytes + batch_bytes;
         let mut copy_bytes = self.copy_bytes;
         for column in batch.columns() {
-            copy_bytes += column.to_data().get_slice_memory_size()?;
+            copy_bytes += Self::concat_bytes(column)?;
         }
         // A single batch is hashed as it is.
         let copied = if self.batches.is_empty() {
@@ -122,6 +122,20 @@ impl StagedBuild {
         self.reservation.resize(self.batch_bytes);
         self.batches.push((batch, 0));
         Ok(false)
+    }
+
+    /// Bytes `column` adds to the array it is concatenated into, by the rule the
+    /// join reserves the copy with (`estimate_concat_allocation`,
+    /// datafusion-physical-plan `joins/hash_join/exec.rs`): views are copied and
+    /// keep sharing the string buffers `batch_bytes` already holds.
+    fn concat_bytes(column: &ArrayRef) -> Result<usize> {
+        Ok(match column.data_type() {
+            DataType::Utf8View | DataType::BinaryView => {
+                let nulls = column.nulls().map_or(0, |_| column.len().div_ceil(8));
+                column.len() * size_of::<u128>() + nulls
+            }
+            _ => column.to_data().get_slice_memory_size()?,
+        })
     }
 
     /// Bytes a hash join over `rows` build rows is admitted by: its input, the

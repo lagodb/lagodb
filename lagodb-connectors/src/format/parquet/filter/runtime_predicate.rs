@@ -191,7 +191,7 @@ impl<'a> RuntimeNodeTranslator<'a> {
                     semantics,
                 }
             }
-            (DataType::Utf8, None, RuntimePredicateValue::String(value)) => {
+            (DataType::Utf8View, None, RuntimePredicateValue::String(value)) => {
                 BoundValue::String(value.as_ref().into())
             }
             (
@@ -389,7 +389,7 @@ impl<'predicate>
         };
         self.column_test(
             value,
-            |data_type| matches!(data_type, DataType::Utf8),
+            |data_type| matches!(data_type, DataType::Utf8View),
             |column| BoundNode::StartsWith {
                 column,
                 prefix: BoundValue::String(prefix.as_ref().into()),
